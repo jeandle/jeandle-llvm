@@ -1,4 +1,5 @@
 ; RUN: opt -S -passes='require<partial-escape-analysis>,partial-escape-transform' -jeandle-vm-callback-log=%S/../string-intrinsics/Inputs/symbolic-holder.cblog -verify-each %s | FileCheck %s
+; RUN: sed 's/i32 1, i1 false, i1 false)/i32 1, i1 true, i1 false)/' %s | opt -S -passes='require<partial-escape-analysis>,partial-escape-transform' -jeandle-vm-callback-log=%S/../string-intrinsics/Inputs/symbolic-holder.cblog -verify-each | FileCheck %s
 ;
 ; Rejection of the destination must retry analysis from original IR. A scalar
 ; alias of the conversion result stored in another object must refer to the

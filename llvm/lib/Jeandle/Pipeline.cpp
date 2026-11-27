@@ -405,6 +405,10 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // Keep round semantic until inlining and high-tier propagation have exposed
   // exact integer inputs; unfold the remaining calls before general O3.
   PM.addPass(createModuleToFunctionPassAdaptor(NumericIntrinsicFoldingPass()));
+  // Keep short runtime loops out of PEA and the high-tier fixpoint. Their
+  // unsigned length guard bounds execution to at most seven iterations.
+  PM.addPass(createModuleToFunctionPassAdaptor(CharacterIntrinsicSpecialization(
+      /*ExpandLargeArrays=*/false, /*ExpandDynamic=*/true)));
   PM.addPass(JavaOperationLower(1));
   PM.addPass(std::move(PB.buildPerModuleDefaultPipeline(Level)));
   // Second LibmIdentityFolding run: catch dpow exponents the O3 pipeline

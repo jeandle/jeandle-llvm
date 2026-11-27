@@ -16,10 +16,12 @@ namespace llvm {
 class CharacterIntrinsicSpecialization
     : public PassInfoMixin<CharacterIntrinsicSpecialization> {
   bool ExpandLargeArrays;
+  bool ExpandDynamic;
 
 public:
-  explicit CharacterIntrinsicSpecialization(bool ExpandLargeArrays = true)
-      : ExpandLargeArrays(ExpandLargeArrays) {}
+  explicit CharacterIntrinsicSpecialization(bool ExpandLargeArrays = true,
+                                            bool ExpandDynamic = false)
+      : ExpandLargeArrays(ExpandLargeArrays), ExpandDynamic(ExpandDynamic) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 } // namespace llvm

@@ -8,6 +8,7 @@ target datalayout = "e-p:64:64-p1:64:64"
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc i32 @jeandle.encode_array(ptr addrspace(1), i32, ptr addrspace(1), i32, i32, i1, i1)
 declare i32 @personality(...)
+declare void @clobber(ptr addrspace(1))
 ; LE-LABEL: @byte_store_forwarding(
 ; LE-NOT: load atomic
 ; LE: ret i32 74
@@ -49,3 +50,37 @@ u:
   resume i64 %lp
 }
 !java-method-compilation = !{}
+
+; Nearby byte stores are only a forwarding opportunity. A clobber between
+; initialization and conversion must leave the actual source reads in place.
+; LE-LABEL: @clobbered_byte_stores(
+; LE: call void @clobber
+; LE: load atomic i8
+; LE: load atomic i8
+; LE-NOT: @jeandle.encode_array
+; LE: ret i32 %
+; BE-LABEL: @clobbered_byte_stores(
+; BE: call void @clobber
+; BE: load atomic i8
+; BE: load atomic i8
+; BE-NOT: @jeandle.encode_array
+; BE: ret i32 %
+define i32 @clobbered_byte_stores(ptr addrspace(1) %src) gc "hotspotgc" personality ptr @personality {
+entry:
+  %dst = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 1, i32 24, i32 16, i32 100, i1 false, i1 false) to label %body unwind label %u
+body:
+  %p0 = getelementptr i8, ptr addrspace(1) %src, i64 16
+  %p1 = getelementptr i8, ptr addrspace(1) %src, i64 17
+  store atomic i8 65, ptr addrspace(1) %p0 unordered, align 1
+  store atomic i8 0, ptr addrspace(1) %p1 unordered, align 1
+  call void @clobber(ptr addrspace(1) %src)
+  %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %src, i32 0, ptr addrspace(1) %dst, i32 0, i32 1, i1 true, i1 false)
+  %d = getelementptr i8, ptr addrspace(1) %dst, i64 16
+  %b = load atomic i8, ptr addrspace(1) %d unordered, align 1
+  %w = zext i8 %b to i32
+  %result = add i32 %w, %r
+  ret i32 %result
+u:
+  %lp = landingpad i64 cleanup
+  resume i64 %lp
+}

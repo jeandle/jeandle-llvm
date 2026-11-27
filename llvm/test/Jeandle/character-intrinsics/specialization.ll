@@ -25,10 +25,9 @@ define i32 @ascii_prefix(ptr addrspace(1) %src, ptr addrspace(1) %dst) {
 }
 
 ; CHECK-LABEL: @byte_utf16(
-; CHECK: load atomic i8
-; CHECK: icmp eq i8 {{.*}}, 0
+; CHECK: load atomic i16
+; CHECK: icmp ugt i16 {{.*}}, 255
 ; CHECK: br i1
-; CHECK: load atomic i8
 ; CHECK: store atomic i8
 ; CHECK-NOT: @jeandle.encode_array
 ; CHECK: ret i32

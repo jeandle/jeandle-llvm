@@ -291,7 +291,7 @@ define i32 @chars8(ptr addrspace(1) %external, ptr addrspace(1) %dst) {
 }
 
 ; CHECK-LABEL: @bytes8(
-; CHECK: load atomic i8
+; CHECK: load atomic i16
 ; CHECK: call hotspotcc i32 @jeandle.encode_array
 ; CHECK-NOT: call hotspotcc i32 @jeandle.count_positives({{.*}}i32 0, i32 0)
 ; CHECK: %[[ZERO:[a-zA-Z0-9_.]+]] = phi i32 [ 0, %
