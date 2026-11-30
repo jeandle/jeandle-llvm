@@ -397,8 +397,8 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(JavaOperationLower(1));
   // TODO: Investigate aliasing, barrier memory effects and unroll costs that
   // inhibit field-load hoisting and profitable unrolling in cache setter loops.
-  // Preserve safepoint coverage and lower raw oop-derived barrier addresses only
-  // after O3/RS4GC.
+  // Preserve safepoint coverage and lower raw oop-derived barrier addresses
+  // only after O3/RS4GC.
   PM.addPass(std::move(PB.buildPerModuleDefaultPipeline(Level)));
   // Second LibmIdentityFolding run: catch dpow exponents the O3 pipeline
   // revealed as constants (see the first run above).
