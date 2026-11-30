@@ -181,6 +181,9 @@ static void removeDeadWrappers(CallBase &Allocation) {
   }
 }
 
+// TODO: Eliminate dynamic temporary arrays retained only by deopt state after
+// size/length folding, using valid rematerialization or reexecution. Preserve
+// negative-length exceptions and evaluation order.
 static bool canRemoveUnusedArray(CallBase &CB) {
   if (!CB.use_empty() || !jeandle::pea::isJeandleNewArrayCall(&CB) ||
       (!isa<CallInst>(CB) && !isa<InvokeInst>(CB)) ||
