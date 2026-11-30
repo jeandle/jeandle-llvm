@@ -11,16 +11,21 @@
 
 #include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopedHashTable.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MustExecute.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -69,7 +74,200 @@ class LengthCSE {
   ScopedHashTable<Value *, Value *> Available;
   DominatorTree &DT;
   LoopInfo &LI;
+  AssumptionCache &AC;
   unsigned MergeAttempts = 0;
+  std::optional<bool> ReducibleCFG;
+
+  struct LengthExpr {
+    Value *Length;
+    SelectInst *Choice = nullptr;
+    unsigned True = 0;
+    unsigned False = 0;
+  };
+
+  // Only a successful edge of an equality guard supplies a constant fact.
+  // Conjunctions on true edges and disjunctions on false edges establish both
+  // operands. Other boolean forms are deliberately left to ValueTracking.
+  ConstantInt *guardConstant(Value *Cond, bool Taken, Value *Length,
+                             unsigned &Budget, unsigned Depth = 0) {
+    if (!Budget || Depth == 8)
+      return nullptr;
+    --Budget;
+    if (auto *Cmp = dyn_cast<ICmpInst>(Cond)) {
+      if ((Taken && Cmp->getPredicate() == ICmpInst::ICMP_EQ) ||
+          (!Taken && Cmp->getPredicate() == ICmpInst::ICMP_NE)) {
+        if (Cmp->getOperand(0) == Length)
+          return dyn_cast<ConstantInt>(Cmp->getOperand(1));
+        if (Cmp->getOperand(1) == Length)
+          return dyn_cast<ConstantInt>(Cmp->getOperand(0));
+      }
+    }
+    if (auto *BO = dyn_cast<BinaryOperator>(Cond)) {
+      if ((Taken && BO->getOpcode() == Instruction::And) ||
+          (!Taken && BO->getOpcode() == Instruction::Or)) {
+        if (auto *C = guardConstant(BO->getOperand(0), Taken, Length, Budget,
+                                    Depth + 1))
+          return C;
+        return guardConstant(BO->getOperand(1), Taken, Length, Budget,
+                             Depth + 1);
+      }
+    }
+    return nullptr;
+  }
+
+  Value *knownLength(Value *Length, Instruction *Use, unsigned &Budget) {
+    ConstantRange CR = computeConstantRange(Length, false, true, &AC, Use, &DT);
+    if (const APInt *C = CR.getSingleElement())
+      return ConstantInt::get(Length->getType(), *C);
+    auto *Node = DT.getNode(Use->getParent());
+    for (unsigned Depth = 0; Node && Depth != 64;
+         ++Depth, Node = Node->getIDom()) {
+      if (!Budget)
+        break;
+      --Budget;
+      auto *BI = dyn_cast<BranchInst>(Node->getBlock()->getTerminator());
+      if (!BI || !BI->isConditional())
+        continue;
+      for (unsigned I = 0; I != 2; ++I)
+        if (DT.dominates(BasicBlockEdge(BI->getParent(), BI->getSuccessor(I)),
+                         Use->getParent()))
+          if (auto *C =
+                  guardConstant(BI->getCondition(), I == 0, Length, Budget))
+            return C;
+    }
+    return Length;
+  }
+
+  bool hasSupportedCycles(Function &F) {
+    if (ReducibleCFG)
+      return *ReducibleCFG;
+    ReducibleCFG = false;
+    // LoopInfo does not describe irreducible cycles. Bound the one-time CFG
+    // query as well as the receiver slice, and leave such functions alone.
+    unsigned Budget = 512;
+    for (BasicBlock &BB : F) {
+      if (!Budget)
+        return false;
+      --Budget;
+      for (BasicBlock *Succ : successors(&BB)) {
+        (void)Succ;
+        if (!Budget)
+          return false;
+        --Budget;
+      }
+    }
+    ReversePostOrderTraversal<const Function *> RPOT(&F);
+    ReducibleCFG = !containsIrreducibleCFG<const BasicBlock *>(RPOT, LI);
+    return *ReducibleCFG;
+  }
+
+  // A visited cycle is not evidence. Every reachable outside source must have
+  // an available length, and at least one such source must ground the graph.
+  Value *commonLength(Value *Array, Instruction *Use, unsigned &Budget) {
+    if (!hasSupportedCycles(*Use->getFunction()))
+      return nullptr;
+    SmallVector<std::pair<Value *, unsigned>, 16> Pending{{Array, 0}};
+    SmallVector<std::pair<Value *, Value *>, 8> Sources;
+    SmallPtrSet<Value *, 32> Visited;
+    SmallPtrSet<Loop *, 4> CarrierLoops;
+    while (!Pending.empty()) {
+      auto [V, Depth] = Pending.pop_back_val();
+      V = getArrayIdentity(V);
+      if (!Visited.insert(V).second)
+        continue;
+      if (!Budget || Visited.size() > 64 || Depth == 16)
+        return nullptr;
+      --Budget;
+      if (auto *PN = dyn_cast<PHINode>(V)) {
+        if (Loop *L = LI.getLoopFor(PN->getParent())) {
+          while (L->getParentLoop())
+            L = L->getParentLoop();
+          CarrierLoops.insert(L);
+        }
+      }
+      if (Value *Length = Available.lookup(V)) {
+        Sources.emplace_back(V, Length);
+      } else if (auto *PN = dyn_cast<PHINode>(V)) {
+        for (Value *Input : PN->incoming_values())
+          Pending.emplace_back(Input, Depth + 1);
+      } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+        if (!jeandle::isProvenDefined(SI->getCondition()))
+          return nullptr;
+        Pending.emplace_back(SI->getTrueValue(), Depth + 1);
+        Pending.emplace_back(SI->getFalseValue(), Depth + 1);
+      } else {
+        return nullptr;
+      }
+    }
+    Value *Common = nullptr;
+    for (auto [Receiver, Length] : Sources) {
+      // A backedge denotes an earlier iteration's object. Current-iteration
+      // dominance and guards cannot supply that object's historical length.
+      // Both the receiver and its evidence must survive every traversed loop.
+      for (Loop *L : CarrierLoops) {
+        if (!Budget)
+          return nullptr;
+        --Budget;
+        if (!L->isLoopInvariant(Receiver) || !L->isLoopInvariant(Length))
+          return nullptr;
+      }
+      Length = knownLength(Length, Use, Budget);
+      if (Common && Common != Length)
+        return nullptr;
+      Common = Length;
+    }
+    return Common;
+  }
+
+  std::optional<unsigned> planLength(Value *Array, Instruction *Use,
+                                     SmallVectorImpl<LengthExpr> &Exprs,
+                                     unsigned &Budget, unsigned Depth = 0) {
+    if (!Budget || Depth == 16 || Exprs.size() >= 64)
+      return std::nullopt;
+    --Budget;
+    Array = getArrayIdentity(Array);
+    if (Value *Length = Available.lookup(Array)) {
+      Exprs.push_back({Length});
+      return Exprs.size() - 1;
+    }
+    if (auto *SI = dyn_cast<SelectInst>(Array)) {
+      if (!jeandle::isProvenDefined(SI->getCondition()))
+        return std::nullopt;
+      auto T = planLength(SI->getTrueValue(), Use, Exprs, Budget, Depth + 1);
+      if (!T)
+        return std::nullopt;
+      auto F = planLength(SI->getFalseValue(), Use, Exprs, Budget, Depth + 1);
+      if (!F || Exprs.size() >= 64)
+        return std::nullopt;
+      Exprs.push_back({nullptr, SI, *T, *F});
+      return Exprs.size() - 1;
+    }
+    if (isa<PHINode>(Array))
+      if (Value *Length = commonLength(Array, Use, Budget)) {
+        Exprs.push_back({Length});
+        return Exprs.size() - 1;
+      }
+    return std::nullopt;
+  }
+
+  Value *relatedLength(CallInst *CI, Value *Array) {
+    if (!isa<SelectInst, PHINode>(Array))
+      return nullptr;
+    SmallVector<LengthExpr, 8> Exprs;
+    unsigned Budget = 512;
+    auto Root = planLength(Array, CI, Exprs, Budget);
+    if (!Root)
+      return nullptr;
+    // No IR is created until every arm has been certified. Build in postorder
+    // and reuse identical arms without manufacturing redundant selects.
+    IRBuilder<> Builder(CI);
+    for (LengthExpr &E : Exprs)
+      if (E.Choice)
+        E.Length =
+            Builder.CreateSelect(E.Choice->getCondition(), Exprs[E.True].Length,
+                                 Exprs[E.False].Length, "array.length");
+    return Exprs[*Root].Length;
+  }
 
   Value *translateArray(Value *Array, BasicBlock *BB, BasicBlock *Pred) {
     auto *PN = dyn_cast<PHINode>(Array);
@@ -152,8 +350,6 @@ class LengthCSE {
   }
 
   Value *mergeAvailable(CallInst *CI, Value *Array) {
-    if (MergeAttempts++ >= 128)
-      return nullptr;
     BasicBlock *BB = CI->getParent();
     if (BB->isEHPad() || pred_empty(BB))
       return nullptr;
@@ -168,7 +364,8 @@ class LengthCSE {
   }
 
 public:
-  LengthCSE(DominatorTree &DT, LoopInfo &LI) : DT(DT), LI(LI) {}
+  LengthCSE(DominatorTree &DT, LoopInfo &LI, AssumptionCache &AC)
+      : DT(DT), LI(LI), AC(AC) {}
 
   bool visit(DomTreeNode *Node, unsigned Depth = 0) {
     if (Depth == 256)
@@ -186,8 +383,11 @@ public:
         continue;
       Value *Array = getArrayIdentity(Operand);
       Value *Earlier = Available.lookup(Array);
-      if (!Earlier)
-        Earlier = mergeAvailable(CI, Array);
+      if (!Earlier && MergeAttempts++ < 128) {
+        Earlier = relatedLength(CI, Array);
+        if (!Earlier)
+          Earlier = mergeAvailable(CI, Array);
+      }
       if (Earlier) {
         Available.insert(Array, Earlier);
         CI->replaceAllUsesWith(Earlier);
@@ -244,7 +444,7 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
       }
     }
   }
-  Changed |= LengthCSE(DT, LI).visit(DT.getRootNode());
+  Changed |= LengthCSE(DT, LI, AC).visit(DT.getRootNode());
   if (!Changed)
     return PreservedAnalyses::all();
   // Reusing a length can introduce uses across loop boundaries, including

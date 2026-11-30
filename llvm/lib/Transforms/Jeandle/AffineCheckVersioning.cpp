@@ -13,6 +13,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/SimplifyQuery.h"
@@ -129,6 +130,70 @@ struct MathRange {
             *llvm::max_element(Products, Less)};
   }
 };
+
+struct StartOffset {
+  Value *Base;
+  APInt Offset;
+};
+
+// Compare starts in the signed mathematical domain, rather than subtracting
+// narrow SCEVs: a modular constant difference alone does not prove ordering.
+StartOffset getStartOffset(Value *First, const SimplifyQuery &Q) {
+  if (auto *C = dyn_cast<ConstantInt>(First))
+    return {nullptr, C->getValue().sext(128)};
+  auto *Add = dyn_cast<BinaryOperator>(First);
+  if (Add && Add->getOpcode() == Instruction::Add) {
+    Value *Base = Add->getOperand(0);
+    auto *C = dyn_cast<ConstantInt>(Add->getOperand(1));
+    if (!C) {
+      C = dyn_cast<ConstantInt>(Base);
+      Base = Add->getOperand(1);
+    }
+    if (C) {
+      APInt Offset = C->getValue().sext(128);
+      MathRange Sum = MathRange::get(Base, true, Q) + MathRange{Offset, Offset};
+      unsigned Bits = First->getType()->getIntegerBitWidth();
+      if (Sum.Min.sge(APInt::getSignedMinValue(Bits).sext(128)) &&
+          Sum.Max.sle(APInt::getSignedMaxValue(Bits).sext(128)))
+        return {Base, Offset};
+    }
+  }
+  return {First, APInt(128, 0)};
+}
+
+struct GuardRange {
+  const ExpandedRange *Min;
+  const ExpandedRange *Max;
+  StartOffset Low;
+  APInt High;
+};
+
+SmallVector<GuardRange, 4> groupRanges(ArrayRef<ExpandedRange> Ranges,
+                                       const SimplifyQuery &Q) {
+  SmallVector<GuardRange, 4> Groups;
+  for (const ExpandedRange &R : Ranges) {
+    StartOffset Start = getStartOffset(R.First, Q);
+    auto It = llvm::find_if(Groups, [&](const GuardRange &G) {
+      return R.Check->Step == G.Min->Check->Step &&
+             R.Check->Length == G.Min->Check->Length &&
+             R.First->getType() == G.Min->First->getType() &&
+             Start.Base == G.Low.Base;
+    });
+    if (It == Groups.end()) {
+      Groups.push_back({&R, &R, Start, Start.Offset});
+      continue;
+    }
+    if (Start.Offset.slt(It->Low.Offset)) {
+      It->Min = &R;
+      It->Low.Offset = Start.Offset;
+    }
+    if (Start.Offset.sgt(It->High)) {
+      It->Max = &R;
+      It->High = Start.Offset;
+    }
+  }
+  return Groups;
+}
 
 unsigned getGuardWidth(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
                        const SimplifyQuery &Q, bool &CheckMin, bool &CheckMax) {
@@ -436,10 +501,20 @@ Value *getLength(Value *V, Loop *L, DominatorTree &DT, AssumptionCache &AC,
   return V;
 }
 
+void emitMissed(OptimizationRemarkEmitter &ORE, Loop *L, const char *Name,
+                StringRef Message) {
+  ORE.emit([&]() {
+    return OptimizationRemarkMissed("jeandle-affine-check-versioning", Name,
+                                    L->getHeader()->getTerminator())
+           << Message;
+  });
+}
+
 void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
                        ScalarEvolution &SE, DominatorTree &DT,
                        AssumptionCache &AC, SCEVExpander &Expander,
-                       SmallVectorImpl<RangeCheck> &Checks) {
+                       SmallVectorImpl<RangeCheck> &Checks,
+                       OptimizationRemarkEmitter &ORE) {
   if (!Cmp->getOperand(0)->getType()->isIntegerTy() ||
       Cmp->getOperand(0)->getType()->getIntegerBitWidth() > 64)
     return;
@@ -455,7 +530,9 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
   if (!Success)
     Pred = ICmpInst::getInversePredicate(Pred);
   if (!Length || (Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_SLT))
-    return;
+    return emitMissed(
+        ORE, L, "Length",
+        "range length is not available or the comparison is unsupported");
 
   // InstCombine folds (x < 2^k) && (y < 2^k) into (x | y) < 2^k.
   // Every operand must satisfy the endpoint proof before replacing this leaf.
@@ -476,7 +553,8 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
     }
     const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(V));
     if (!AR || AR->getLoop() != L || !AR->isAffine())
-      return;
+      return emitMissed(ORE, L, "NonAffine",
+                        "index is not an affine recurrence in this loop");
     DefinedStartRewriter Rewriter(V, L, At, SE, AC, DT);
     const SCEV *Start = Rewriter.visit(AR->getStart());
     const SCEV *Step = Rewriter.visit(AR->getStepRecurrence(SE));
@@ -484,40 +562,50 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
         !isDefinedStart(Step, L, At, AC, DT) ||
         !Expander.isSafeToExpandAt(Start, At) ||
         !Expander.isSafeToExpandAt(Step, At))
-      return;
+      return emitMissed(
+          ORE, L, "UnsafeStart",
+          "index start or step cannot be safely expanded at loop entry");
     Ranges.push_back({Cmp, V, Start, Step, Length, Success});
   }
   // Bound both entry work and the number of conditions removed per version.
   if (Checks.size() + Ranges.size() <= 8)
     append_range(Checks, Ranges);
+  else
+    emitMissed(ORE, L, "RangeBudget", "affine range budget exceeded");
 }
 
 void collectCondition(Value *V, bool Success, Loop *L, ScalarEvolution &SE,
                       DominatorTree &DT, AssumptionCache &AC,
                       SCEVExpander &Expander, VersionPlan &Plan,
-                      CheckCondition &Condition,
-                      SmallPtrSetImpl<Value *> &Seen) {
+                      CheckCondition &Condition, SmallPtrSetImpl<Value *> &Seen,
+                      OptimizationRemarkEmitter &ORE) {
   if (Seen.size() == 64 || !Seen.insert(V).second)
     return;
   Value *X, *Y;
   if ((Success && match(V, m_LogicalAnd(m_Value(X), m_Value(Y)))) ||
       (!Success && match(V, m_LogicalOr(m_Value(X), m_Value(Y))))) {
-    collectCondition(X, Success, L, SE, DT, AC, Expander, Plan, Condition,
-                     Seen);
-    collectCondition(Y, Success, L, SE, DT, AC, Expander, Plan, Condition,
-                     Seen);
+    collectCondition(X, Success, L, SE, DT, AC, Expander, Plan, Condition, Seen,
+                     ORE);
+    collectCondition(Y, Success, L, SE, DT, AC, Expander, Plan, Condition, Seen,
+                     ORE);
     Condition.Nodes.push_back(cast<Instruction>(V));
   } else if (match(V, m_Not(m_Value(X)))) {
     collectCondition(X, !Success, L, SE, DT, AC, Expander, Plan, Condition,
-                     Seen);
+                     Seen, ORE);
     Condition.Nodes.push_back(cast<Instruction>(V));
   } else if (auto *Cmp = dyn_cast<ICmpInst>(V)) {
-    collectRangeCheck(Cmp, Success, L, SE, DT, AC, Expander, Plan.Checks);
+    collectRangeCheck(Cmp, Success, L, SE, DT, AC, Expander, Plan.Checks, ORE);
   }
 }
 
 std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
-                                       DominatorTree &DT, AssumptionCache &AC) {
+                                       DominatorTree &DT, AssumptionCache &AC,
+                                       OptimizationRemarkEmitter &ORE) {
+  auto Miss = [&](const char *Name,
+                  StringRef Message) -> std::optional<VersionPlan> {
+    emitMissed(ORE, L, Name, Message);
+    return std::nullopt;
+  };
   if (!L->isInnermost() || !L->isLoopSimplifyForm() || !L->isLCSSAForm(DT) ||
       findOptionMDForLoop(L, VersionedMD))
     return std::nullopt;
@@ -531,7 +619,8 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   // profile already predicts too few iterations to amortize that work.
   if (auto Trips = getLoopEstimatedTripCount(L))
     if (*Trips < MinVersionedTripCount)
-      return std::nullopt;
+      return Miss("TripCount",
+                  "estimated trip count is too small for loop versioning");
   unsigned Size = 0;
   for (BasicBlock *BB : L->blocks()) {
     if (BB->isEHPad() || BB->hasAddressTaken())
@@ -539,7 +628,8 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
     for (Instruction &I : *BB) {
       if (++Size > 200 || isa<IndirectBrInst, CallBrInst>(I) ||
           I.getType()->isTokenTy())
-        return std::nullopt;
+        return Miss("LoopBudget",
+                    "loop size or instruction shape prevents versioning");
       if (auto *CB = dyn_cast<CallBase>(&I))
         if (CB->cannotDuplicate() || CB->isConvergent())
           return std::nullopt;
@@ -549,10 +639,12 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   PHINode *IV = L->getInductionVariable(SE);
   if (!Bounds || !IV || !IV->getType()->isIntegerTy() ||
       IV->getType()->getIntegerBitWidth() > 64)
-    return std::nullopt;
+    return Miss("ControllerShape",
+                "unsupported induction variable or loop bounds");
   auto Step = jeandle::getConstantAddStep(&Bounds->getStepInst(), IV);
   if (!Step || Step->isZero())
-    return std::nullopt;
+    return Miss("ControllerStep",
+                "requires a constant nonzero controller step");
   auto *Br = dyn_cast<BranchInst>(L->getLoopLatch()->getTerminator());
   auto *Cmp = Br && Br->isConditional() ? dyn_cast<ICmpInst>(Br->getCondition())
                                         : nullptr;
@@ -602,7 +694,7 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
     SmallPtrSet<Value *, 32> Seen;
     size_t Before = Plan.Checks.size();
     collectCondition(Check->getCondition(), Success, L, SE, DT, AC, Expander,
-                     Plan, Condition, Seen);
+                     Plan, Condition, Seen, ORE);
     if (Plan.Checks.size() != Before)
       Plan.Conditions.push_back(std::move(Condition));
   }
@@ -750,17 +842,34 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     }
   }
   Value *LastIteration = B.CreateSub(Trips, ConstantInt::get(Wide, 1));
-  for (const ExpandedRange &R : Ranges) {
+  DenseMap<const SCEV *, Value *> Advances;
+  DenseMap<Value *, Value *> Lengths;
+  for (const GuardRange &G : groupRanges(Ranges, Q)) {
+    const ExpandedRange &R = *G.Min;
+    Value *&Advance = Advances[R.Check->Step];
+    if (!Advance) {
+      Value *IndexStep = B.CreateIntCast(R.Step, Wide, true, "affine.step");
+      Advance = B.CreateMul(LastIteration, IndexStep, "affine.advance");
+    }
     Value *First = B.CreateIntCast(R.First, Wide, true, "affine.first");
-    Value *IndexStep = B.CreateIntCast(R.Step, Wide, true, "affine.step");
-    Value *Last = B.CreateAdd(First, B.CreateMul(LastIteration, IndexStep),
-                              "affine.last");
-    Value *Length =
-        B.CreateIntCast(R.Check->Length, Wide, false, "affine.length");
-    // Unsigned bounds reject negative endpoints too. With exact arithmetic,
-    // both endpoints in range imply every affine index between them is safe.
-    Value *Safe = B.CreateAnd(B.CreateICmpULT(First, Length),
-                              B.CreateICmpULT(Last, Length), "affine.range");
+    Value *Last = B.CreateAdd(First, Advance, "affine.last");
+    Value *Low = First;
+    Value *High = Last;
+    if (G.Min != G.Max) {
+      Value *MaxFirst =
+          B.CreateIntCast(G.Max->First, Wide, true, "affine.first");
+      Value *MaxLast = B.CreateAdd(MaxFirst, Advance, "affine.last");
+      Value *Negative = B.CreateICmpSLT(Advance, ConstantInt::get(Wide, 0));
+      Low = B.CreateSelect(Negative, Last, First, "affine.min");
+      High = B.CreateSelect(Negative, MaxFirst, MaxLast, "affine.max");
+    }
+    Value *&Length = Lengths[R.Check->Length];
+    if (!Length)
+      Length = B.CreateIntCast(R.Check->Length, Wide, false, "affine.length");
+    // A group's smallest and largest endpoints cover every original range.
+    // An ungrouped range uses its two endpoints regardless of step direction.
+    Value *Safe = B.CreateAnd(B.CreateICmpULT(Low, Length),
+                              B.CreateICmpULT(High, Length), "affine.range");
     Guard = B.CreateAnd(Guard, Safe, "affine.safe");
   }
 
@@ -828,10 +937,11 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
     auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+    auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
     bool Versioned = false;
     SmallVector<Loop *, 8> Loops = LI.getLoopsInPreorder();
     for (Loop *L : reverse(Loops)) {
-      auto Plan = planVersion(L, SE, DT, AC);
+      auto Plan = planVersion(L, SE, DT, AC, ORE);
       if (!Plan)
         continue;
       applyVersion(*Plan, SE, DT, LI, AC);

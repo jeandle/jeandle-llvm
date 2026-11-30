@@ -1,0 +1,83 @@
+# REQUIRES: native
+# RUN: %python %s opt lli %t | FileCheck %s
+# CHECK: 528 grouped-range and wrap cases passed
+
+from pathlib import Path
+import subprocess
+import sys
+
+opt, lli, directory = sys.argv[1:]
+directory = Path(directory)
+directory.mkdir(parents=True, exist_ok=True)
+header = r'''@effects = global i32 0
+@fmt = private constant [7 x i8] c"%d:%d\0A\00"
+declare i32 @printf(ptr, ...)
+define void @effect(i32 %x) {
+  %old = load i32, ptr @effects
+  %scaled = mul i32 %old, 17
+  %new = add i32 %scaled, %x
+  store i32 %new, ptr @effects
+  ret void
+}
+'''
+functions = []
+for name, start in [('bounded', '%bounded'), ('wrapping', '%offset')]:
+    functions.append(f'''define i32 @{name}(i32 noundef %offset, i32 noundef %scale, i32 noundef %count) {{
+entry:
+  %bounded = and i32 %offset, 15
+  %second = add i32 {start}, 2
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %x = phi i32 [ {start}, %entry ], [ %xn, %body ]
+  %y = phi i32 [ %second, %entry ], [ %yn, %body ]
+  %sum = phi i32 [ 0, %entry ], [ %newsum, %body ]
+  call void @effect(i32 %i)
+  %cx = icmp ult i32 %x, 32
+  br i1 %cx, label %second.check, label %fail
+second.check:
+  call void @effect(i32 %x)
+  %cy = icmp ult i32 %y, 32
+  br i1 %cy, label %body, label %fail
+body:
+  call void @effect(i32 %y)
+  %pair = add i32 %x, %y
+  %newsum = add i32 %sum, %pair
+  %xn = add i32 %x, %scale
+  %yn = add i32 %y, %scale
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %count
+  br i1 %more, label %loop, label %exit
+fail:
+  %bad = phi i32 [ %x, %loop ], [ %y, %second.check ]
+  %result = xor i32 %sum, %bad
+  ret i32 %result
+exit:
+  ret i32 %newsum
+}}
+''')
+cases = [(name, offset, scale, count)
+         for name in ['bounded', 'wrapping']
+         for offset in [-2147483648, -2147483647, -1, 0, 15, 29, 30, 31, 32, 2147483646, 2147483647]
+         for scale in [-2147483648, -3, -1, 0, 1, 2147483647]
+         for count in [1, 2, 9, 40]]
+main = ['define i32 @main() {', 'entry:']
+for number, (name, offset, scale, count) in enumerate(cases):
+    main += ['  store i32 0, ptr @effects',
+             f'  %r{number} = call i32 @{name}(i32 {offset}, i32 {scale}, i32 {count})',
+             f'  %e{number} = load i32, ptr @effects',
+             f'  %p{number} = call i32 (ptr, ...) @printf(ptr @fmt, i32 %r{number}, i32 %e{number})']
+main += ['  ret i32 0', '}']
+source = directory / 'input.ll'
+output = directory / 'output.ll'
+source.write_text(header + '\n'.join(functions + main) + '\n!java-method-compilation = !{}\n')
+subprocess.run([opt, '-passes=loop-simplify,lcssa,jeandle-affine-check-versioning',
+                '-verify-each', '-S', str(source), '-o', str(output)], check=True)
+ir = output.read_text()
+bounded = ir.split('define i32 @bounded(')[1].split('define i32 @wrapping(')[0]
+assert 'affine.min' in bounded and 'affine.max' in bounded, bounded
+before = subprocess.check_output([lli, str(source)])
+after = subprocess.check_output([lli, str(output)])
+assert before == after, (before, after)
+assert len(before.splitlines()) == len(cases)
+print(f'{len(cases)} grouped-range and wrap cases passed')
