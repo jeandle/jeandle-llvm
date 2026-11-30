@@ -78,13 +78,13 @@ u:
   resume i64 %lp
 }
 
-; A local UTF16 byte array beyond the physical element limit can still feed
-; a scalar destination. Its ordinary byte stores can forward to the reads.
+; A local source beyond the physical element limit remains real. A symbolic
+; initializer cannot justify replacing its native encoding with byte-cell reads.
 ; CHECK-LABEL: @local_utf1665(
 ; CHECK: @jeandle.new_array{{.*}}i32 130,
-; CHECK-NOT: @jeandle.new_array
-; CHECK: load atomic i8
-; CHECK-NOT: @jeandle.encode_array
+; CHECK: @jeandle.new_array{{.*}}i32 65,
+; CHECK-NOT: pea.copy.elem
+; CHECK: @jeandle.encode_array
 ; CHECK: ret i32
 
 define i32 @local_utf1665(i8 %value, i32 %index) gc "hotspotgc" personality ptr @personality {

@@ -69,7 +69,7 @@ define i32 @external129(ptr addrspace(1) %src, ptr addrspace(1) %dst) {
 ; CAP-LABEL: @local17(
 ; CAP: call hotspotcc i32 @jeandle.encode_array
 define i32 @local17(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10002 to ptr), i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %local, i32 0, ptr addrspace(1) %external, i32 0, i32 17, i1 false, i1 true)
   ret i32 %r
 }
@@ -80,7 +80,7 @@ define i32 @local17(ptr addrspace(1) %external) {
 ; CAP-LABEL: @local128(
 ; CAP: call hotspotcc i32 @jeandle.encode_array
 define i32 @local128(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 128, i32 272, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10002 to ptr), i32 128, i32 272, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %local, i32 0, ptr addrspace(1) %external, i32 0, i32 128, i1 false, i1 true)
   ret i32 %r
 }
@@ -89,7 +89,7 @@ define i32 @local128(ptr addrspace(1) %external) {
 ; CHECK: call hotspotcc i32 @jeandle.encode_array
 ; CHECK: ret i32
 define i32 @local129(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 129, i32 274, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10002 to ptr), i32 129, i32 274, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %local, i32 0, ptr addrspace(1) %external, i32 0, i32 129, i1 false, i1 true)
   ret i32 %r
 }
@@ -100,7 +100,7 @@ define i32 @local129(ptr addrspace(1) %external) {
 ; CAP-LABEL: @utf16local64(
 ; CAP: call hotspotcc i32 @jeandle.encode_array
 define i32 @utf16local64(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 128, i32 272, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 128, i32 272, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %local, i32 0, ptr addrspace(1) %external, i32 0, i32 64, i1 true, i1 true)
   ret i32 %r
 }
@@ -109,7 +109,7 @@ define i32 @utf16local64(ptr addrspace(1) %external) {
 ; CHECK: call hotspotcc i32 @jeandle.encode_array
 ; CHECK: ret i32
 define i32 @utf16local65(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 130, i32 276, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 130, i32 276, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %local, i32 0, ptr addrspace(1) %external, i32 0, i32 65, i1 true, i1 true)
   ret i32 %r
 }
@@ -122,7 +122,7 @@ define i32 @utf16local65(ptr addrspace(1) %external) {
 ; CAP-LABEL: @localDestination17(
 ; CAP: call hotspotcc i32 @jeandle.encode_array
 define i32 @localDestination17(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %external, i32 0, ptr addrspace(1) %local, i32 0, i32 17, i1 false, i1 true)
   ret i32 %r
 }
@@ -131,7 +131,7 @@ define i32 @localDestination17(ptr addrspace(1) %external) {
 ; CHECK: call hotspotcc i32 @jeandle.encode_array
 ; CHECK: ret i32
 define i32 @localDynamic(ptr addrspace(1) %external, i32 %n) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10002 to ptr), i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %local, i32 0, ptr addrspace(1) %external, i32 0, i32 %n, i1 false, i1 true)
   ret i32 %r
 }
@@ -144,7 +144,7 @@ define i32 @localDynamic(ptr addrspace(1) %external, i32 %n) {
 ; CAP-LABEL: @localScan17(
 ; CAP: call hotspotcc i32 @jeandle.count_positives
 define i32 @localScan17() {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 17, i32 33, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 17, i32 33, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.count_positives(ptr addrspace(1) %local, i32 0, i32 17)
   ret i32 %r
 }
@@ -153,7 +153,7 @@ define i32 @localScan17() {
 ; CHECK: call hotspotcc i32 @jeandle.encode_array
 ; CHECK: ret i32
 define i32 @mixedSource17(ptr addrspace(1) %external, ptr addrspace(1) %dst, i1 %select) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10002 to ptr), i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
   %src = select i1 %select, ptr addrspace(1) %local, ptr addrspace(1) %external
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %src, i32 0, ptr addrspace(1) %dst, i32 0, i32 17, i1 false, i1 true)
   ret i32 %r
@@ -164,7 +164,7 @@ define i32 @mixedSource17(ptr addrspace(1) %external, ptr addrspace(1) %dst, i1 
 ; CHECK: call hotspotcc i32 @jeandle.encode_array
 ; CHECK: ret i32
 define i32 @functionBudget(ptr addrspace(1) %dst) {
-  %src = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
+  %src = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10002 to ptr), i32 17, i32 50, i32 16, i32 100, i1 false, i1 false)
   %r0 = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %src, i32 0, ptr addrspace(1) %dst, i32 0, i32 17, i1 false, i1 true)
   %r1 = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %src, i32 0, ptr addrspace(1) %dst, i32 0, i32 17, i1 false, i1 true)
   %r2 = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %src, i32 0, ptr addrspace(1) %dst, i32 0, i32 17, i1 false, i1 true)
@@ -207,7 +207,7 @@ define i32 @functionBudget(ptr addrspace(1) %dst) {
 ; CHECK: ret ptr addrspace(1) %local
 
 define ptr addrspace(1) @escapingDestination64(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %external, i32 0, ptr addrspace(1) %local, i32 0, i32 64, i1 false, i1 true)
   ret ptr addrspace(1) %local
 }
@@ -222,7 +222,7 @@ declare void @opaque(ptr addrspace(1) nocapture)
 ; CHECK: ret i32
 
 define i32 @observedDestination64(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %external, i32 0, ptr addrspace(1) %local, i32 0, i32 64, i1 false, i1 true)
   call void @opaque(ptr addrspace(1) %local)
   ret i32 %r
@@ -237,7 +237,7 @@ declare ptr addrspace(1) @llvm.launder.invariant.group.p1(ptr addrspace(1))
 ; CHECK: ret ptr addrspace(1)
 
 define ptr addrspace(1) @escapingAlias64(ptr addrspace(1) %external) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %external, i32 0, ptr addrspace(1) %local, i32 0, i32 64, i1 false, i1 true)
   %alias = call ptr addrspace(1) @llvm.launder.invariant.group.p1(ptr addrspace(1) %local)
   ret ptr addrspace(1) %alias
@@ -252,7 +252,7 @@ define ptr addrspace(1) @escapingAlias64(ptr addrspace(1) %external) {
 ; CHECK: ret i32
 
 define i32 @dynamicDestination64(ptr addrspace(1) %external, i32 %index) {
-  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr null, i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
+  %local = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 64, i32 80, i32 16, i32 100, i1 false, i1 false)
   %r = call hotspotcc i32 @jeandle.encode_array(ptr addrspace(1) %external, i32 0, ptr addrspace(1) %local, i32 0, i32 64, i1 false, i1 true)
   %bounded = and i32 %index, 63
   %wide = zext i32 %bounded to i64

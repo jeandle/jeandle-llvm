@@ -395,9 +395,10 @@ bool isElementIndexedCopyKind(JeandleCopyPseudoKind Kind);
 bool isCopyPseudoValidated(const CallBase *CB);
 
 /// Bounded profitability query for expanding array operations to expose
-/// scalar replacement. Deopt state and character operations do not publish
-/// the allocation; unknown uses conservatively count as escapes. Concrete
-/// sources may disable scalar-access requirements: their memory remains real.
+/// scalar replacement. Candidates must satisfy PEA's static eligibility and
+/// configured physical array length cap. Deopt state and character operations
+/// do not publish the allocation; unknown uses conservatively count as escapes.
+/// Before loop unrolling, callers may allow symbolic element accesses.
 bool hasNonEscapingLocalArray(Value *Array, const LoopInfo &LI,
                               unsigned MaxLength, unsigned MaxUsesToExplore,
                               bool RequireScalarAccesses = true);
@@ -573,9 +574,13 @@ uintptr_t extractAllocationKlass(const CallBase *AllocCB);
 // std::nullopt if non-constant.
 std::optional<uint32_t> extractInstanceSize(const CallBase *NewInstance);
 
-// Returns the constant length operand of jeandle.new_array.
-// std::nullopt if non-constant.
-std::optional<uint32_t> extractArrayLength(const CallBase *NewArray);
+// Configured maximum physical element count for array virtualization.
+unsigned getMaximumEscapeAnalysisArrayLength();
+
+// Returns the physical element count of a statically eligible new_array:
+// known klass, constant initialization flags, and a nonnegative i32 length
+// within the configured cap. Analysis state and uses may still prevent PEA.
+std::optional<uint32_t> getVirtualizableArrayLength(const CallBase *NewArray);
 
 } // namespace llvm::jeandle::pea
 

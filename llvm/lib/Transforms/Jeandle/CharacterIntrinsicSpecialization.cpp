@@ -14,6 +14,7 @@
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -21,6 +22,7 @@
 #include "llvm/IR/Jeandle/CharacterIntrinsics.h"
 #include "llvm/IR/Jeandle/VMConstants.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 #include "llvm/Transforms/Jeandle/PrePEAAllocationUnrollHints.h"
@@ -32,6 +34,9 @@ using namespace llvm;
 using namespace llvm::jeandle;
 
 namespace {
+constexpr StringLiteral ShortPrefixMetadata = "jeandle.character.short-prefix";
+constexpr unsigned ShortPrefixLimit = 8;
+
 unsigned dynamicScalarLimit(CharacterIntrinsic Op) { return Op.Scan ? 2 : 7; }
 
 void expand(CallInst &Call, CharacterIntrinsic Op, unsigned Count, bool UseLoop,
@@ -153,11 +158,92 @@ void expandDynamic(CallInst &Call, CharacterIntrinsic Op) {
   expand(*Scalar, Op, dynamicScalarLimit(Op), /*UseLoop=*/true, Count);
 }
 
-std::optional<uint64_t> expansionCost(CallBase &Call, CharacterIntrinsic Op,
-                                      unsigned Count, ConstantInt *SourceOffset,
-                                      ConstantInt *DestinationOffset,
-                                      const TargetTransformInfo &TTI,
-                                      bool PreserveByteCells = false) {
+void expandShortPrefix(CallInst &Call, CharacterIntrinsic Op) {
+  assert(!Op.Scan && "only encoding has a profiled short prefix");
+  Call.setMetadata(ShortPrefixMetadata, nullptr);
+  IRBuilder<> B(&Call);
+  Value *SourceOffset = Call.getArgOperand(1);
+  Value *DestinationOffset = Call.getArgOperand(3);
+  Value *Count = Call.getArgOperand(4);
+  BasicBlock *Head = Call.getParent();
+  BasicBlock *Native =
+      Head->splitBasicBlock(Call.getIterator(), "character.native");
+  BasicBlock *Join =
+      Native->splitBasicBlock(std::next(Call.getIterator()), "character.done");
+  BasicBlock *Prefix = BasicBlock::Create(
+      Call.getContext(), "character.short-prefix", Call.getFunction(), Native);
+  BasicBlock *Tail = BasicBlock::Create(Call.getContext(), "character.tail",
+                                        Call.getFunction(), Join);
+  bool DynamicCount = !isa<ConstantInt>(Count);
+  auto *Result = PHINode::Create(B.getInt32Ty(), DynamicCount ? 4 : 3,
+                                 "character.total", Join->begin());
+  Call.replaceAllUsesWith(Result);
+  Result->addIncoming(&Call, Native);
+
+  Head->getTerminator()->eraseFromParent();
+  B.SetInsertPoint(Head);
+  CallInst *ShortScalar = nullptr;
+  if (DynamicCount) {
+    BasicBlock *Dispatch = BasicBlock::Create(
+        Call.getContext(), "character.dispatch", Call.getFunction(), Prefix);
+    BasicBlock *Short = BasicBlock::Create(Call.getContext(), "character.short",
+                                           Call.getFunction(), Prefix);
+    BasicBlock *Long = BasicBlock::Create(Call.getContext(), "character.long",
+                                          Call.getFunction(), Prefix);
+    unsigned ShortLimit = dynamicScalarLimit(Op);
+    // Wrapping subtraction admits only medium positive lengths. Those inputs
+    // retain the original native operands and result after a single branch.
+    Value *MediumOffset = B.CreateSub(Count, B.getInt32(ShortLimit + 1));
+    B.CreateCondBr(
+        B.CreateICmpULE(MediumOffset,
+                        B.getInt32(CharacterScalarLimit - ShortLimit - 1)),
+        Native, Dispatch);
+    B.SetInsertPoint(Dispatch);
+    B.CreateCondBr(B.CreateICmpULT(Count, B.getInt32(ShortLimit + 1)), Short,
+                   Long);
+    B.SetInsertPoint(Short);
+    ShortScalar = cast<CallInst>(Call.clone());
+    B.Insert(ShortScalar);
+    B.CreateBr(Join);
+    Result->addIncoming(ShortScalar, Short);
+    B.SetInsertPoint(Long);
+  }
+  // Negative lengths retain the original native path.
+  B.CreateCondBr(B.CreateICmpSGT(Count, B.getInt32(CharacterScalarLimit)),
+                 Prefix, Native);
+
+  B.SetInsertPoint(Prefix);
+  auto *Scalar = cast<CallInst>(Call.clone());
+  Scalar->setArgOperand(4, B.getInt32(ShortPrefixLimit));
+  B.Insert(Scalar);
+  B.CreateCondBr(B.CreateICmpEQ(Scalar, B.getInt32(ShortPrefixLimit)), Tail,
+                 Join);
+  Result->addIncoming(Scalar, Prefix);
+
+  B.SetInsertPoint(Tail);
+  auto *NativeTail = cast<CallInst>(Call.clone());
+  NativeTail->setArgOperand(
+      1, B.CreateAdd(SourceOffset, B.getInt32(ShortPrefixLimit)));
+  NativeTail->setArgOperand(
+      3, B.CreateAdd(DestinationOffset, B.getInt32(ShortPrefixLimit)));
+  NativeTail->setArgOperand(4,
+                            B.CreateSub(Count, B.getInt32(ShortPrefixLimit)));
+  B.Insert(NativeTail);
+  Result->addIncoming(B.CreateAdd(NativeTail, B.getInt32(ShortPrefixLimit),
+                                  "character.tail.result"),
+                      Tail);
+  B.CreateBr(Join);
+  // Splitting the scalar blocks updates their outgoing PHI predecessors.
+  if (ShortScalar)
+    expand(*ShortScalar, Op, dynamicScalarLimit(Op), /*UseLoop=*/true, Count);
+  expand(*Scalar, Op, ShortPrefixLimit, /*UseLoop=*/true);
+}
+
+std::optional<uint64_t>
+expansionCost(CallBase &Call, CharacterIntrinsic Op, unsigned Count,
+              ConstantInt *SourceOffset, ConstantInt *DestinationOffset,
+              const TargetTransformInfo &TTI, bool PreserveByteCells = false,
+              bool ShortPrefix = false, ConstantInt *KnownCount = nullptr) {
   // Estimate the emitted accesses without changing the caller or its analyses.
   // Loop control and unsimplified address arithmetic make this conservative
   // for straight-line expansion, where constant indices fold immediately.
@@ -172,26 +258,76 @@ std::optional<uint64_t> expansionCost(CallBase &Call, CharacterIntrinsic Op,
   }
   if (SourceOffset)
     Arguments[1] = SourceOffset;
-  Arguments[Op.countIndex()] = B.getInt32(Count);
+  if (!ShortPrefix)
+    Arguments[Op.countIndex()] = B.getInt32(Count);
+  else if (KnownCount)
+    Arguments[Op.countIndex()] = KnownCount;
   if (!Op.Scan && DestinationOffset)
     Arguments[3] = DestinationOffset;
   CallInst *Candidate = B.CreateCall(Call.getCalledFunction(), Arguments);
   Candidate->setCallingConv(Call.getCallingConv());
   B.CreateRet(Candidate);
-  expand(*Candidate, Op, Count, /*UseLoop=*/true, nullptr, PreserveByteCells);
+  if (ShortPrefix)
+    expandShortPrefix(*Candidate, Op);
+  else
+    expand(*Candidate, Op, Count, /*UseLoop=*/true, nullptr, PreserveByteCells);
 
   std::optional<uint64_t> Cost;
   {
     DominatorTree DT(*Probe);
     LoopInfo LI(DT);
-    if (LI.getTopLevelLoops().size() == 1) {
+    unsigned ExpectedLoops =
+        ShortPrefix && !isa<ConstantInt>(Arguments[Op.countIndex()]) ? 2 : 1;
+    if (LI.getTopLevelLoops().size() == ExpectedLoops) {
       SmallPtrSet<const Value *, 1> EphemeralValues;
-      UnrollCostEstimator Estimate(*LI.begin(), TTI, EphemeralValues,
-                                   /*BEInsns=*/0);
-      if (Estimate.canUnroll()) {
+      Cost = 0;
+      for (Loop *L : LI) {
+        unsigned LoopCount = Count;
+        if (ShortPrefix) {
+          BasicBlock *LatchBlock = L->getLoopLatch();
+          auto *Latch = LatchBlock
+                            ? dyn_cast<BranchInst>(LatchBlock->getTerminator())
+                            : nullptr;
+          auto *LimitCheck = Latch && Latch->isConditional()
+                                 ? dyn_cast<ICmpInst>(Latch->getCondition())
+                                 : nullptr;
+          if (!LimitCheck || LimitCheck->getPredicate() != ICmpInst::ICMP_ULT) {
+            Cost = std::nullopt;
+            break;
+          }
+          Value *Limit = LimitCheck->getOperand(1);
+          if (Limit == Arguments[Op.countIndex()] && !isa<ConstantInt>(Limit))
+            LoopCount = dynamicScalarLimit(Op);
+          else if (auto *C = dyn_cast<ConstantInt>(Limit);
+                   !C || C->getZExtValue() != ShortPrefixLimit) {
+            Cost = std::nullopt;
+            break;
+          }
+        }
+        UnrollCostEstimator Estimate(L, TTI, EphemeralValues, /*BEInsns=*/0);
+        if (!Estimate.canUnroll()) {
+          Cost = std::nullopt;
+          break;
+        }
         TargetTransformInfo::UnrollingPreferences Preferences{};
         Preferences.BEInsns = 0;
-        Cost = Estimate.getUnrolledLoopSize(Preferences, Count);
+        Cost = SaturatingAdd(
+            *Cost, Estimate.getUnrolledLoopSize(Preferences, LoopCount));
+      }
+      if (Cost && ShortPrefix) {
+        // Charge both bounded loops, the wrapper, and the new native tail.
+        // The original native call and return are retained.
+        InstructionCost WrapperCost = 0;
+        for (Instruction &I : instructions(Probe))
+          if (!LI.getLoopFor(I.getParent()) && &I != Candidate &&
+              !isa<ReturnInst>(I))
+            WrapperCost +=
+                TTI.getInstructionCost(&I, TargetTransformInfo::TCK_CodeSize);
+        if (!WrapperCost.isValid() || WrapperCost < 0)
+          Cost = std::nullopt;
+        else
+          Cost = SaturatingAdd(*Cost,
+                               static_cast<uint64_t>(WrapperCost.getValue()));
       }
     }
   }
@@ -205,11 +341,12 @@ CharacterIntrinsicSpecialization::run(Function &F,
                                       FunctionAnalysisManager &AM) {
   if (F.getName().starts_with("jeandle."))
     return PreservedAnalyses::all();
+  enum class ExpansionKind { Constant, Dynamic, ShortPrefix };
   struct Plan {
     CallBase *Call;
     CharacterIntrinsic Op;
     unsigned Count;
-    bool Dynamic;
+    ExpansionKind Kind;
     bool PreserveByteCells;
     SmallVector<std::pair<unsigned, ConstantInt *>, 4> Constants;
   };
@@ -233,6 +370,32 @@ CharacterIntrinsicSpecialization::run(Function &F,
       return dyn_cast_or_null<ConstantInt>(LVI->getConstant(V, CB));
     };
     ConstantInt *Count = Constant(Op->countIndex());
+    if (Count && Count->isNegative())
+      continue;
+    if (ExpandDynamic && !Op->Scan && CB->getMetadata(ShortPrefixMetadata) &&
+        (!Count || Count->getZExtValue() > CharacterScalarLimit)) {
+      ConstantInt *SourceOffset = Constant(1);
+      ConstantInt *DestinationOffset = Constant(3);
+      if (!SourceOffset || !DestinationOffset) {
+        auto Cost = expansionCost(
+            *CB, *Op, ShortPrefixLimit, SourceOffset, DestinationOffset,
+            AM.getResult<TargetIRAnalysis>(F), /*PreserveByteCells=*/false,
+            /*ShortPrefix=*/true, Count);
+        if (!Cost || *Cost > PrePEAFullUnrollLoopBudget ||
+            *Cost > RemainingCost)
+          continue;
+        RemainingCost -= *Cost;
+        Plan P{CB,    *Op, ShortPrefixLimit, ExpansionKind::ShortPrefix,
+               false, {}};
+        for (auto [Arg, C] :
+             {std::pair(1u, SourceOffset), std::pair(3u, DestinationOffset),
+              std::pair(4u, Count)})
+          if (C)
+            P.Constants.emplace_back(Arg, C);
+        Plans.push_back(std::move(P));
+        continue;
+      }
+    }
     if (!Count) {
       if (!ExpandDynamic)
         continue;
@@ -248,13 +411,12 @@ CharacterIntrinsicSpecialization::run(Function &F,
       if (!Cost || *Cost > PrePEAFullUnrollLoopBudget || *Cost > RemainingCost)
         continue;
       RemainingCost -= *Cost;
-      Plans.push_back({CB, *Op, Limit, true, false, {{1, SourceOffset}}});
+      Plans.push_back(
+          {CB, *Op, Limit, ExpansionKind::Dynamic, false, {{1, SourceOffset}}});
       if (!Op->Scan)
         Plans.back().Constants.emplace_back(3, DestinationOffset);
       continue;
     }
-    if (Count->isNegative())
-      continue;
     if (Count->getZExtValue() > CharacterScalarLimit) {
       unsigned MaxCount = getPrePEAFullUnrollMaxCount();
       if (!ExpandLargeArrays || !isPEAEnabled() ||
@@ -263,7 +425,7 @@ CharacterIntrinsicSpecialization::run(Function &F,
       const LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
       if (!pea::hasNonEscapingLocalArray(CB->getArgOperand(0), LI, MaxCount,
                                          PrePEAFullUnrollFunctionBudget) &&
-          (Op->Scan ||
+          (Op->Scan || Op->SourceBytes ||
            !pea::hasNonEscapingLocalArray(CB->getArgOperand(2), LI, MaxCount,
                                           PrePEAFullUnrollFunctionBudget)))
         continue;
@@ -276,11 +438,14 @@ CharacterIntrinsicSpecialization::run(Function &F,
         continue;
     }
     bool PreserveByteCells = false;
-    if (Op->SourceBytes && !ExpandDynamic && !Count->isZero()) {
+    if (Op->SourceBytes && !ExpandDynamic && !Count->isZero() &&
+        isPEAEnabled()) {
       const LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
-      BatchAAResults AA(AM.getResult<AAManager>(F));
-      PreserveByteCells =
-          hasScalarArrayOpportunity(CB->getArgOperand(0), LI, AA);
+      // Initializer loops can expose scalar stores in the pre-PEA unroll
+      // cluster. The physical array must still fit PEA's configured cap.
+      PreserveByteCells = pea::hasNonEscapingLocalArray(
+          CB->getArgOperand(0), LI, pea::getMaximumEscapeAnalysisArrayLength(),
+          PrePEAFullUnrollFunctionBudget, /*RequireScalarAccesses=*/false);
     }
     if (!Count->isZero()) {
       auto Cost =
@@ -294,7 +459,7 @@ CharacterIntrinsicSpecialization::run(Function &F,
     Plan P{CB,
            *Op,
            static_cast<unsigned>(Count->getZExtValue()),
-           false,
+           ExpansionKind::Constant,
            PreserveByteCells,
            {}};
     for (unsigned Arg : {1u, Op->countIndex(), Op->Scan ? 1u : 3u})
@@ -310,7 +475,9 @@ CharacterIntrinsicSpecialization::run(Function &F,
     CallInst *Call = dyn_cast<CallInst>(P.Call);
     if (!Call)
       Call = changeToCall(cast<InvokeInst>(P.Call));
-    if (P.Dynamic)
+    if (P.Kind == ExpansionKind::ShortPrefix)
+      expandShortPrefix(*Call, P.Op);
+    else if (P.Kind == ExpansionKind::Dynamic)
       expandDynamic(*Call, P.Op);
     else
       expand(*Call, P.Op, P.Count, /*UseLoop=*/false, nullptr,

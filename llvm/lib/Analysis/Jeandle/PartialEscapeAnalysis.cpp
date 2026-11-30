@@ -184,13 +184,6 @@ static llvm::cl::opt<bool> JeandleAssumeStrictLockOrder(
                    "materialization). When unset, the value is queried from "
                    "the RequiresStrictLockOrder VM callback."));
 
-// Cap on array length for virtualization candidates (default 128). Hidden
-// cl::opt so tests can override without rebuilding.
-static llvm::cl::opt<unsigned> MaximumEscapeAnalysisArrayLength(
-    "jeandle-pea-max-array-length", llvm::cl::init(128), llvm::cl::Hidden,
-    llvm::cl::desc("PEA: cap on array length eligible for virtualization. "
-                   "Larger arrays bypass PEA. Default 128."));
-
 // Testing-only knob: when true, every top-level processLoop entry switches to
 // Mode::MaterializeAll for the whole fixpoint, exercising the deferred
 // end-of-block Materialize emission path without constructing a pathological
@@ -6012,18 +6005,6 @@ void Analyzer::processAllocation(CallBase *CB) {
     if (!InitialSlowTest || !InitialSlowTest->getType()->isIntegerTy(1) ||
         !InitialSlowTest->isZero())
       return;
-  } else {
-    if (!jeandle::pea::isJeandleNewArrayCall(CB))
-      return;
-    auto *Uninitialized = dyn_cast<ConstantInt>(CB->getArgOperand(5));
-    auto *Deferred = dyn_cast<ConstantInt>(CB->getArgOperand(6));
-    if (!Uninitialized || !Uninitialized->getType()->isIntegerTy(1) ||
-        !Deferred || !Deferred->getType()->isIntegerTy(1))
-      return;
-    // A fully eliminated Unsafe array may choose Java default values. A
-    // retained OrigAlloc cannot supply them; commit rejects that case after
-    // the final escape classification. The same restriction applies when a
-    // deferred copy owns initialization or publication.
   }
 
   // Refuse to virtualize identity-sensitive allocations.
@@ -6059,10 +6040,8 @@ void Analyzer::processAllocation(CallBase *CB) {
     VO->Klass = Klass;
     VO->SizeInBytes = *Size;
   } else {
-    auto Length = jeandle::pea::extractArrayLength(CB);
+    auto Length = jeandle::pea::getVirtualizableArrayLength(CB);
     if (!Length)
-      return;
-    if (*Length > MaximumEscapeAnalysisArrayLength)
       return;
     VO = std::make_unique<jeandle::VirtualObject>(
         jeandle::InvalidObjectID, jeandle::VirtualObject::Array, CB);
@@ -8013,22 +7992,19 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
   // Encoding consumes virtual fields without introducing per-character CFG.
   // Its work is bounded by the existing virtual-array limit; the separate
   // String and control-flow expansion limits remain unchanged.
-  unsigned Limit = PrefixResult ? MaximumEscapeAnalysisArrayLength.getValue()
-                                : StringScalarLimit;
+  unsigned Limit =
+      PrefixResult ? getMaximumEscapeAnalysisArrayLength() : StringScalarLimit;
   if (!N(1) || !N(3) || !N(4) || *N(4) > Limit ||
       (Left && !stringArrayRange(*Left, *N(1), *N(4), SrcUTF16, SrcChar)) ||
       !stringArrayRange(Right, *N(3), *N(4), DstUTF16, DstChar) ||
       Left == Right)
     return false;
-  // Large concrete reads need a local initialization opportunity. Arbitrary
-  // external contents retain the vector operation instead of becoming a
-  // predicated scalar conversion. UTF16 byte arrays count two physical bytes
-  // per character here without changing the virtualization length limit.
+  // Concrete byte pairs are useful only when bounded local byte stores can
+  // feed them. Remaining symbolic accesses require a physical source. Large
+  // conversions without this opportunity retain the native vector operation.
   if (!Left && *N(4) > CharacterScalarLimit &&
-      !hasNonEscapingLocalArray(
-          CB->getArgOperand(0), LI,
-          SaturatingMultiply(Limit, SrcUTF16 && !SrcChar ? 2u : 1u), 4096,
-          /*RequireScalarAccesses=*/false))
+      !hasNonEscapingLocalArray(CB->getArgOperand(0), LI,
+                                getMaximumEscapeAnalysisArrayLength(), 4096))
     return false;
 
   const VirtualObject &Dst = *Result.VirtualObjects[Right];
@@ -8314,7 +8290,7 @@ bool Analyzer::foldCharacterIntrinsic(CallBase *CB) {
       return false;
     if (!Left && (!pea::hasNonEscapingLocalArray(
                       CB->getArgOperand(2), LI,
-                      MaximumEscapeAnalysisArrayLength, 4096) ||
+                      pea::getMaximumEscapeAnalysisArrayLength(), 4096) ||
                   pea::resolveVirtualRef(CB->getArgOperand(0), CurrentState,
                                          Aliases, DL) ||
                   !pea::isProvablyDistinctFromVirtual(
