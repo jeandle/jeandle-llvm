@@ -8559,8 +8559,9 @@ static bool splitMergedValStore(StoreInst &SI, const DataLayout &DL,
   if (!DL.typeSizeEqualsStoreSize(SplitStoreType))
     return false;
 
-  // Don't split the store if it is volatile.
-  if (SI.isVolatile())
+  // Don't split the store if it is volatile or atomic. Splitting an atomic
+  // store would break the memory ordering and atomicity guarantees.
+  if (!SI.isSimple())
     return false;
 
   // Match the following patterns:
