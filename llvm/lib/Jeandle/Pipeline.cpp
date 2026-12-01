@@ -8,6 +8,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Jeandle/AtomicMergedStoreGuard.h"
 #include "llvm/Jeandle/Pipeline.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CommandLine.h"
@@ -438,6 +439,12 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   return PM;
 }
 
-void Pipeline::run(Module &M) { PM.run(M, MAM); }
+void Pipeline::run(Module &M) {
+  PM.run(M, MAM);
+
+  // Guard atomic merged stores after all IR transformations and before the
+  // generic CodeGenPrepare merged-store splitter runs.
+  guardAtomicMergedStores(M);
+}
 
 } // end namespace llvm::jeandle
