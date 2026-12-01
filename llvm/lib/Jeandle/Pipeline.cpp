@@ -436,15 +436,12 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(JavaOperationDeletion());
   PM.addPass(createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
   PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  // Guard atomic merged stores after all IR simplification and before the
+  // generic CodeGenPrepare merged-store splitter runs.
+  PM.addPass(createModuleToFunctionPassAdaptor(AtomicMergedStoreGuardPass()));
   return PM;
 }
 
-void Pipeline::run(Module &M) {
-  PM.run(M, MAM);
-
-  // Guard atomic merged stores after all IR transformations and before the
-  // generic CodeGenPrepare merged-store splitter runs.
-  guardAtomicMergedStores(M);
-}
+void Pipeline::run(Module &M) { PM.run(M, MAM); }
 
 } // end namespace llvm::jeandle

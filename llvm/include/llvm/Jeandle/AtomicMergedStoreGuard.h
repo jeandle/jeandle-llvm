@@ -11,15 +11,19 @@
 #ifndef JEANDLE_ATOMIC_MERGED_STORE_GUARD_H
 #define JEANDLE_ATOMIC_MERGED_STORE_GUARD_H
 
+#include "llvm/IR/PassManager.h"
+
 namespace llvm {
 
-class Module;
-
-/// Mark atomic merged stores as volatile after the Jeandle pipeline.
+/// Mark atomic merged stores as volatile at the end of the Jeandle pipeline.
 ///
 /// This prevents the generic CodeGenPrepare merged-store splitter from
 /// replacing one atomic memory operation with two ordinary stores.
-void guardAtomicMergedStores(Module &M);
+class AtomicMergedStoreGuardPass
+    : public PassInfoMixin<AtomicMergedStoreGuardPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
 
 } // namespace llvm
 

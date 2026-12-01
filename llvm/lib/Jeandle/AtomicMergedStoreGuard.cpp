@@ -12,7 +12,6 @@
 
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 
 using namespace llvm;
@@ -40,17 +39,20 @@ bool isMergedAtomicStore(StoreInst &SI) {
 
 } // namespace
 
-void llvm::guardAtomicMergedStores(Module &M) {
-  for (Function &F : M) {
-    for (Instruction &I : instructions(F)) {
-      auto *SI = dyn_cast<StoreInst>(&I);
-      if (!SI || !isMergedAtomicStore(*SI))
-        continue;
+PreservedAnalyses AtomicMergedStoreGuardPass::run(Function &F,
+                                                   FunctionAnalysisManager &) {
+  bool Changed = false;
+  for (Instruction &I : instructions(F)) {
+    auto *SI = dyn_cast<StoreInst>(&I);
+    if (!SI || !isMergedAtomicStore(*SI))
+      continue;
 
-      // Volatile is a conservative guard for an already-atomic store. The
-      // generic merged-store splitter respects volatile, while the store's
-      // atomic ordering and alignment remain unchanged.
-      SI->setVolatile(true);
-    }
+    // Volatile is a conservative guard for an already-atomic store. The
+    // generic merged-store splitter respects volatile, while the store's
+    // atomic ordering and alignment remain unchanged.
+    SI->setVolatile(true);
+    Changed = true;
   }
+
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

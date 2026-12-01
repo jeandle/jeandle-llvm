@@ -14,6 +14,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/SourceMgr.h"
 #include "gtest/gtest.h"
 
@@ -27,6 +28,23 @@ std::unique_ptr<Module> parseModule(const char *IR, LLVMContext &Context) {
   if (!M)
     Error.print("AtomicMergedStoreGuardTest", errs());
   return M;
+}
+
+void runGuard(Function &F) {
+  PassBuilder PB;
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  FunctionPassManager FPM;
+  FPM.addPass(AtomicMergedStoreGuardPass());
+  FPM.run(F, FAM);
 }
 
 StoreInst *findStore(Module &M, StringRef FunctionName) {
@@ -59,7 +77,7 @@ TEST(AtomicMergedStoreGuardTest, MarksMergedAtomicStoreVolatile) {
   ASSERT_TRUE(SI->isAtomic());
   ASSERT_FALSE(SI->isVolatile());
 
-  guardAtomicMergedStores(*M);
+  runGuard(*M->getFunction("test"));
 
   EXPECT_TRUE(SI->isAtomic());
   EXPECT_TRUE(SI->isVolatile());
@@ -86,7 +104,7 @@ TEST(AtomicMergedStoreGuardTest, KeepsPlainMergedStoreUnchanged) {
   ASSERT_FALSE(SI->isAtomic());
   ASSERT_FALSE(SI->isVolatile());
 
-  guardAtomicMergedStores(*M);
+  runGuard(*M->getFunction("test"));
 
   EXPECT_FALSE(SI->isAtomic());
   EXPECT_FALSE(SI->isVolatile());
@@ -107,7 +125,7 @@ TEST(AtomicMergedStoreGuardTest, KeepsDirectAtomicStoreUnchanged) {
   ASSERT_TRUE(SI->isAtomic());
   ASSERT_FALSE(SI->isVolatile());
 
-  guardAtomicMergedStores(*M);
+  runGuard(*M->getFunction("test"));
 
   EXPECT_TRUE(SI->isAtomic());
   EXPECT_FALSE(SI->isVolatile());
