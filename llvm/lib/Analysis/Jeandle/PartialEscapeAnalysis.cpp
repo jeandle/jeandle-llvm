@@ -6040,6 +6040,9 @@ void Analyzer::processAllocation(CallBase *CB) {
     VO->Klass = Klass;
     VO->SizeInBytes = *Size;
   } else {
+    // TODO: Support dynamic-length arrays used only for size/length queries
+    // without requiring per-element state. Preserve allocation exceptions and
+    // reconstruct the array correctly on deoptimization.
     auto Length = jeandle::pea::getVirtualizableArrayLength(CB);
     if (!Length)
       return;
