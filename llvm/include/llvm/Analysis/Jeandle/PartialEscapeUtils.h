@@ -33,6 +33,7 @@ class DataLayout;
 class Function;
 class GetElementPtrInst;
 class Instruction;
+class LoopInfo;
 class IntrinsicInst;
 class LLVMContext;
 class Type;
@@ -393,6 +394,15 @@ bool isElementIndexedCopyKind(JeandleCopyPseudoKind Kind);
 // arrays — source/destination element compatibility on the executed path.
 bool isCopyPseudoValidated(const CallBase *CB);
 
+/// Bounded profitability query for expanding array operations to expose
+/// scalar replacement. Candidates must satisfy PEA's static eligibility and
+/// configured physical array length cap. Deopt state and character operations
+/// do not publish the allocation; unknown uses conservatively count as escapes.
+/// Before loop unrolling, callers may allow symbolic element accesses.
+bool hasNonEscapingLocalArray(Value *Array, const LoopInfo &LI,
+                              unsigned MaxLength, unsigned MaxUsesToExplore,
+                              bool RequireScalarAccesses = true);
+
 // Whether processIntrinsic treats II's ordinary operands and non-deopt operand
 // bundles as non-escaping. Deopt bundles remain executable frame state and
 // require a surviving whole-pool rewrite.
@@ -564,9 +574,13 @@ uintptr_t extractAllocationKlass(const CallBase *AllocCB);
 // std::nullopt if non-constant.
 std::optional<uint32_t> extractInstanceSize(const CallBase *NewInstance);
 
-// Returns the constant length operand of jeandle.new_array.
-// std::nullopt if non-constant.
-std::optional<uint32_t> extractArrayLength(const CallBase *NewArray);
+// Configured maximum physical element count for array virtualization.
+unsigned getMaximumEscapeAnalysisArrayLength();
+
+// Returns the physical element count of a statically eligible new_array:
+// known klass, constant initialization flags, and a nonnegative i32 length
+// within the configured cap. Analysis state and uses may still prevent PEA.
+std::optional<uint32_t> getVirtualizableArrayLength(const CallBase *NewArray);
 
 } // namespace llvm::jeandle::pea
 
