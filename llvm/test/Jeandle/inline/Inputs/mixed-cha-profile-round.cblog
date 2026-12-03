@@ -1,0 +1,16 @@
+IsOkToInline -1 3 101 = true
+RecordInlineResult -1 3 101 0 = true
+GetCHAOptInfo 101 200 300 0 false 3 -1 = (0, 0, 0, "")
+GetCHAOptInfo 101 200 300 500 true 3 -1 = (500, 201, 100, "A_apply")
+UpdateCallSite 2 2 false 201 = true
+GetProfileDevirtualizationInfo 101 200 300 2 3 = ((600, 202, 100, "B_apply"), 100, 16, 1, (0, 0, 0, ""))
+UpdateToStaticOptVirtualCall 1 = true
+IsOkToInline 0 2 202 = true
+RecordInlineResult 0 2 202 0 = true
+IsOkToInline 0 9 201 = true
+RecordInlineResult 0 9 201 0 = true
+IsInterface 500 = false
+IsObjectKlass 500 = false
+GetSecondarySupers 500 = []
+IsSubtype 500 500 = true
+RecordInliningComplete = true
