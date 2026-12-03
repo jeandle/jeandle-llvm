@@ -1430,6 +1430,21 @@ private:
   DenseMap<AtomicCmpXchgInst *, AtomicResult> AtomicResults;
   DenseSet<jeandle::ObjectID> AtomicFoldOwners;
 
+  enum AtomicExpressionKind {
+    AtomicCurrentCast,
+    AtomicExpectedCast,
+    AtomicUpdateCast,
+    AtomicEqual,
+    AtomicValue,
+    AtomicExpressionCount
+  };
+  struct AtomicExpressions {
+    WeakTrackingVH Values[AtomicExpressionCount];
+  };
+  // One expression identity per site and role, independent of the changing
+  // field-PHI operands. Only the shells survive traversal rollback.
+  DenseMap<AtomicCmpXchgInst *, AtomicExpressions> AtomicExpressionCache;
+
   // Cache analysis-owned AS3 -> AS1 semantic casts by their exact access and
   // narrow SSA source. One Analyzer may revisit the same access while solving
   // an in-analysis loop fixpoint; reusing the unparented cast keeps those
@@ -6444,33 +6459,8 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
     if (!Equal && (Current.isVirtualRef() || Update->isVirtualRef()))
       return false;
   }
-  // Scalar expressions in a loop need stable per-site shells across its
-  // field-state fixpoint. Until those exist, use the ordinary materialization
-  // path for a dynamic outcome rather than growing a new expression per visit.
-  if (!Equal && LI.getLoopFor(CX->getParent()))
-    return false;
-
-  // Commit semantic scalar normalization only for the accepted fold. The
-  // same helper used by field stores supplies cached, analysis-owned AS1
-  // casts and deferred placement; no instruction is inserted during analysis.
-  auto NormalizeField = [&](FieldValue &FV) {
-    if (!FV.isScalar() || FV.getScalar()->getType() == SemanticTy)
-      return;
-    FV = FieldValue::scalar(getOrCreateSemanticOopCast(
-        CX, FV.getScalar(), cast<PointerType>(SemanticTy)));
-  };
-  NormalizeField(Current);
-  if (Update)
-    NormalizeField(*Update);
-  if (!Equal) {
-    NormalizeField(*Expected);
-    Left = Current.getScalar();
-    Right = Expected->getScalar();
-  }
-
+  const bool InLoop = LI.getLoopFor(CX->getParent());
   auto Place = [&](Instruction *I) -> Value * {
-    I->setDebugLoc(CX->getDebugLoc());
-    Result.OwnedInsts.emplace_back(I);
     auto E = std::make_unique<PlaceInstructionEffect>();
     E->Block = CX->getParent();
     E->Target = CX;
@@ -6479,13 +6469,75 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
     Result.addBlockEffect(std::move(E));
     return I;
   };
+  // Stable identities close the loop's field-state equations. Operands and
+  // placement are traversal-local: neither a previous witness nor a previous
+  // narrow representation may survive as the current operation's capture.
+  auto Expression = [&](AtomicExpressionKind Kind,
+                        function_ref<Instruction *()> Create,
+                        ArrayRef<Value *> Operands) -> Value * {
+    Instruction *I = nullptr;
+    if (InLoop) {
+      AtomicExpressions &Cached = AtomicExpressionCache[CX];
+      I = dyn_cast_or_null<Instruction>((Value *)Cached.Values[Kind]);
+      if (!I) {
+        I = Create();
+        Cached.Values[Kind] = I;
+        Result.OwnedAtomicExpressions.emplace_back(I);
+      }
+    } else {
+      I = Create();
+      Result.OwnedInsts.emplace_back(I);
+    }
+    assert(I->getNumOperands() == Operands.size());
+    for (unsigned Index = 0; Index < Operands.size(); ++Index)
+      I->setOperand(Index, Operands[Index]);
+    I->setDebugLoc(CX->getDebugLoc());
+    return Place(I);
+  };
+
+  // Commit semantic scalar normalization only for the accepted fold. The
+  // same helper used by field stores supplies cached, analysis-owned AS1
+  // casts and deferred placement; no instruction is inserted during analysis.
+  auto NormalizeField = [&](FieldValue &FV, AtomicExpressionKind Kind) {
+    if (!FV.isScalar() || FV.getScalar()->getType() == SemanticTy)
+      return;
+    Value *Narrow = FV.getScalar();
+    Value *Wide = InLoop ? Expression(Kind,
+                                      [&] {
+                                        return CastInst::Create(
+                                            Instruction::AddrSpaceCast, Narrow,
+                                            SemanticTy, "pea.cas.oop");
+                                      },
+                                      {Narrow})
+                         : getOrCreateSemanticOopCast(
+                               CX, Narrow, cast<PointerType>(SemanticTy));
+    FV = FieldValue::scalar(Wide);
+  };
+  NormalizeField(Current, AtomicCurrentCast);
+  if (Update)
+    NormalizeField(*Update, AtomicUpdateCast);
+  if (!Equal) {
+    NormalizeField(*Expected, AtomicExpectedCast);
+    Left = Current.getScalar();
+    Right = Expected->getScalar();
+  }
+
   Value *Success =
       Equal ? ConstantInt::get(Type::getInt1Ty(F.getContext()), *Equal)
-            : Place(new ICmpInst(ICmpInst::ICMP_EQ, Left, Right,
-                                 "pea.cas.equal"));
+            : Expression(AtomicEqual,
+                         [&] {
+                           return new ICmpInst(ICmpInst::ICMP_EQ, Left, Right,
+                                               "pea.cas.equal");
+                         },
+                         {Left, Right});
   if (!Equal)
-    Update = FieldValue::scalar(Place(SelectInst::Create(
-        Success, Update->getScalar(), Left, "pea.cas.value")));
+    Update = FieldValue::scalar(
+        Expression(AtomicValue,
+                   [&] {
+                     return SelectInst::Create(Success, Update->getScalar(),
+                                               Left, "pea.cas.value");
+                   },
+                   {Success, Update->getScalar(), Left}));
   if (!Equal || *Equal) {
     FieldStates[*BaseID][*Offset] = *Update;
     // A late rejection of this atomic owner triggers a fresh analysis with

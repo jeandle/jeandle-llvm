@@ -2209,7 +2209,7 @@ public:
 
   /// Returns the maximum atomic operation size (in bits) supported by
   /// the backend. Atomic operations greater than this size (as well
-  /// as ones that are not naturally aligned), will be expanded by
+  /// as ones whose alignment is unsupported), will be expanded by
   /// AtomicExpandPass into an __atomic_* library call.
   unsigned getMaxAtomicSizeInBitsSupported() const {
     return MaxAtomicSizeInBitsSupported;
@@ -2238,6 +2238,12 @@ public:
 
   /// Whether the target supports unaligned atomic operations.
   bool supportsUnalignedAtomics() const { return SupportsUnalignedAtomics; }
+
+  /// Whether this atomic can be lowered with less than natural alignment.
+  /// Any target-specific IR expansion must also support the given alignment.
+  virtual bool allowsMisalignedAtomic(const Instruction *I) const {
+    return false;
+  }
 
   /// Whether AtomicExpandPass should automatically insert fences and reduce
   /// ordering for this atomic. This should be true for most architectures with
@@ -2875,7 +2881,7 @@ protected:
 
   /// Set the maximum atomic operation size supported by the
   /// backend. Atomic operations greater than this size (as well as
-  /// ones that are not naturally aligned), will be expanded by
+  /// ones whose alignment is unsupported), will be expanded by
   /// AtomicExpandPass into an __atomic_* library call.
   void setMaxAtomicSizeInBitsSupported(unsigned SizeInBits) {
     MaxAtomicSizeInBitsSupported = SizeInBits;

@@ -722,7 +722,8 @@ static void destroyUnparentedOwnedInstructions(
     ArrayRef<WeakTrackingVH> Phis, ArrayRef<WeakTrackingVH> Insts,
     ArrayRef<WeakTrackingVH> LoopFieldPhis = {},
     ArrayRef<WeakTrackingVH> SyntheticReplayPhis = {},
-    ArrayRef<WeakTrackingVH> CopyLoads = {}) {
+    ArrayRef<WeakTrackingVH> CopyLoads = {},
+    ArrayRef<WeakTrackingVH> AtomicExpressions = {}) {
   SmallPtrSet<Instruction *, 16> Seen;
   SmallVector<Instruction *, 16> ToDelete;
   auto Collect = [&](ArrayRef<WeakTrackingVH> Values) {
@@ -735,6 +736,7 @@ static void destroyUnparentedOwnedInstructions(
   Collect(LoopFieldPhis);
   Collect(SyntheticReplayPhis);
   Collect(CopyLoads);
+  Collect(AtomicExpressions);
   Collect(Phis);
   Collect(Insts);
 
@@ -752,7 +754,8 @@ PEAResult::~PEAResult() {
   // that block's ilist owns it. WeakTrackingVH also auto-nulls when an
   // unrelated cleanup path has already deleted the value.
   destroyUnparentedOwnedInstructions(OwnedPhis, OwnedInsts, OwnedLoopFieldPhis,
-                                     OwnedSyntheticReplayPhis, OwnedCopyLoads);
+                                     OwnedSyntheticReplayPhis, OwnedCopyLoads,
+                                     OwnedAtomicExpressions);
 }
 
 void PEAResult::suspendOwnedUses() {
@@ -776,6 +779,7 @@ void PEAResult::suspendOwnedUses() {
   Suspend(OwnedLoopFieldPhis);
   Suspend(OwnedSyntheticReplayPhis);
   Suspend(OwnedCopyLoads);
+  Suspend(OwnedAtomicExpressions);
 }
 
 void PEAResult::resumeOwnedUses() {
@@ -794,6 +798,26 @@ void PEAResult::resumeOwnedUses() {
 
 void PEAResult::truncateOwnedTo(size_t PhisMark, size_t InstsMark) {
   assert(PhisMark <= OwnedPhis.size() && InstsMark <= OwnedInsts.size());
+  // A cached atomic shell can belong to an enclosing or subsequent loop and
+  // still name a coercion from the traversal being discarded. Detach those
+  // operands before deleting their definitions; every accepted atomic visit
+  // binds all of its shell operands again from the current state.
+  if (!OwnedAtomicExpressions.empty() &&
+      (PhisMark != OwnedPhis.size() || InstsMark != OwnedInsts.size())) {
+    SmallPtrSet<Value *, 16> Truncated;
+    for (const WeakTrackingVH &VH : ArrayRef(OwnedPhis).drop_front(PhisMark))
+      if (Value *V = VH)
+        Truncated.insert(V);
+    for (const WeakTrackingVH &VH : ArrayRef(OwnedInsts).drop_front(InstsMark))
+      if (Value *V = VH)
+        Truncated.insert(V);
+    for (const WeakTrackingVH &VH : OwnedAtomicExpressions)
+      if (auto *I = dyn_cast_or_null<Instruction>((Value *)VH))
+        if (!I->getParent())
+          for (unsigned Index = 0; Index < I->getNumOperands(); ++Index)
+            if (Value *V = I->getOperand(Index); Truncated.contains(V))
+              I->setOperand(Index, PoisonValue::get(V->getType()));
+  }
   destroyUnparentedOwnedInstructions(
       ArrayRef(OwnedPhis).drop_front(PhisMark),
       ArrayRef(OwnedInsts).drop_front(InstsMark));

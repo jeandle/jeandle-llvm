@@ -165,13 +165,14 @@ define i1 @unaligned(i64 %offset) gc "hotspotgc" {
 ; INPUT: cmpxchg
 ; CHECK-LABEL: @mixed_width(
 ; CHECK: call hotspotcc ptr addrspace(1) @jeandle.new_instance
+; CHECK: store atomic i32 7
 ; CHECK: cmpxchg
 ; CHECK: ret i1 %ok
 define i1 @mixed_width(i64 %offset) gc "hotspotgc" {
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23456 to ptr), i32 24, i1 false)
-  %p = getelementptr i8, ptr addrspace(1) %o, i64 12
+  %p = getelementptr i8, ptr addrspace(1) %o, i64 16
   store i32 7, ptr addrspace(1) %p, align 4
-  %pair = cmpxchg ptr addrspace(1) %p, i64 7, i64 11 seq_cst seq_cst, align 4
+  %pair = cmpxchg ptr addrspace(1) %p, i64 7, i64 11 seq_cst seq_cst, align 8
   %ok = extractvalue {i64, i1} %pair, 1
   ret i1 %ok
 }

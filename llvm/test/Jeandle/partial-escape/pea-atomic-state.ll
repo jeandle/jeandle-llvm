@@ -54,12 +54,15 @@ exit:
   ret i32 %value
 }
 
-; Dynamic loop outcomes use conservative materialization and retain ordering.
+; Dynamic outcomes become scalar loop-carried field state.
 ; INPUT-LABEL: @dynamic_loop(
 ; INPUT: cmpxchg
 ; CHECK-LABEL: @dynamic_loop(
-; CHECK: call hotspotcc ptr addrspace(1) @jeandle.new_instance
-; CHECK: cmpxchg {{.*}} seq_cst seq_cst
+; CHECK-NOT: @jeandle.new_instance
+; CHECK: phi i32
+; CHECK: icmp eq i32
+; CHECK: select i1
+; CHECK-NOT: cmpxchg
 ; CHECK: ret i32
 define i32 @dynamic_loop(i32 %limit, i32 %expected) gc "hotspotgc" {
 entry:

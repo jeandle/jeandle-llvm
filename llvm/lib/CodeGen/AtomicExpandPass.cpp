@@ -244,7 +244,7 @@ template <typename Inst>
 static bool atomicSizeSupported(const TargetLowering *TLI, Inst *I) {
   unsigned Size = getAtomicOpSize(I);
   Align Alignment = I->getAlign();
-  return Alignment >= Size &&
+  return (Alignment >= Size || TLI->allowsMisalignedAtomic(I)) &&
          Size <= TLI->getMaxAtomicSizeInBitsSupported() / 8;
 }
 

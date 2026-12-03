@@ -115,20 +115,23 @@ define i1 @dead_narrow_update(ptr addrspace(3) %update) gc "hotspotgc" {
   ret i1 %ok
 }
 
-; A dynamic result in a loop stays real and must not leave speculative
-; widenings of expected/update in either the IR or the deferred effect list.
+; A dynamic private loop uses an AS1 field PHI and stable semantic casts for
+; its narrow operands. The accepted fold is already valid before cleanup.
+; Iterative cleanup can discard the unused scalar field recurrence entirely.
 ; INPUT-LABEL: @unknown_narrow_loop(
 ; INPUT: cmpxchg
 ; CHECK-LABEL: @unknown_narrow_loop(
-; CHECK: @jeandle.new_instance
-; CHECK: cmpxchg {{.*}} seq_cst seq_cst
+; CHECK-NOT: @jeandle.new_instance
+; CHECK-NOT: cmpxchg
 ; CHECK: ret void
 ; DEFERRED-LABEL: @unknown_narrow_loop(
-; DEFERRED-NOT: addrspacecast ptr addrspace(3) %expected
-; DEFERRED-NOT: addrspacecast ptr addrspace(3) %update
-; DEFERRED: cmpxchg
-; DEFERRED-NOT: addrspacecast ptr addrspace(3) %expected
-; DEFERRED-NOT: addrspacecast ptr addrspace(3) %update
+; DEFERRED-NOT: @jeandle.new_instance
+; DEFERRED: %[[DFIELD:.*]] = phi ptr addrspace(1)
+; DEFERRED: %[[DUPDATE:.*]] = addrspacecast ptr addrspace(3) %update to ptr addrspace(1)
+; DEFERRED: %[[DEXPECTED:.*]] = addrspacecast ptr addrspace(3) %expected to ptr addrspace(1)
+; DEFERRED: %[[DEQUAL:.*]] = icmp eq ptr addrspace(1) %[[DFIELD]], %[[DEXPECTED]]
+; DEFERRED: select i1 %[[DEQUAL]], ptr addrspace(1) %[[DUPDATE]], ptr addrspace(1) %[[DFIELD]]
+; DEFERRED-NOT: cmpxchg
 ; DEFERRED: ret void
 define void @unknown_narrow_loop(ptr addrspace(3) %expected, ptr addrspace(3) %update, i32 %limit) gc "hotspotgc" {
 entry:
@@ -151,6 +154,12 @@ exit:
 ; CHECK-NOT: @jeandle.new_instance
 ; CHECK-NOT: cmpxchg
 ; CHECK: ret ptr addrspace(3) %update
+; DEFERRED-LABEL: @captured_narrow_loop(
+; DEFERRED-NOT: @jeandle.new_instance
+; DEFERRED: %[[CAPTURED:.*]] = addrspacecast ptr addrspace(3) %update to ptr addrspace(1)
+; DEFERRED-NOT: cmpxchg
+; DEFERRED: %[[NARROW:.*]] = addrspacecast ptr addrspace(1) %[[CAPTURED]] to ptr addrspace(3)
+; DEFERRED: ret ptr addrspace(3) %[[NARROW]]
 define ptr addrspace(3) @captured_narrow_loop(ptr addrspace(3) %initial, ptr addrspace(3) %update, i32 %limit) gc "hotspotgc" {
 entry:
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23456 to ptr), i32 24, i1 false)
