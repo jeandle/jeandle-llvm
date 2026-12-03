@@ -1422,8 +1422,16 @@ private:
   std::unordered_map<LoopPhiKey, WeakTrackingVH, LoopPhiKeyHash>
       LoopFieldPhiCache;
 
-  // Cache analysis-owned AS3 -> AS1 semantic casts by their exact store and
-  // narrow SSA source. One Analyzer may revisit the same store while solving
+  struct AtomicResult {
+    jeandle::ObjectID Owner;
+    jeandle::FieldValue Witness;
+    WeakTrackingVH Success;
+  };
+  DenseMap<AtomicCmpXchgInst *, AtomicResult> AtomicResults;
+  DenseSet<jeandle::ObjectID> AtomicFoldOwners;
+
+  // Cache analysis-owned AS3 -> AS1 semantic casts by their exact access and
+  // narrow SSA source. One Analyzer may revisit the same access while solving
   // an in-analysis loop fixpoint; reusing the unparented cast keeps those
   // visits from accumulating duplicate PlaceInstructionEffects. The cache is
   // intentionally scoped to this Analyzer. PartialEscapeIterative constructs
@@ -1431,16 +1439,16 @@ private:
   // searches NarrowOop's already-parented users to reuse a cast emitted by an
   // earlier round.
   struct SemanticOopCastKey {
-    StoreInst *Store;
+    Instruction *Access;
     Value *NarrowOop;
     bool operator==(const SemanticOopCastKey &O) const {
-      return Store == O.Store && NarrowOop == O.NarrowOop;
+      return Access == O.Access && NarrowOop == O.NarrowOop;
     }
   };
   struct SemanticOopCastKeyHash {
     size_t operator()(const SemanticOopCastKey &K) const {
       return static_cast<size_t>(
-          hash_combine(hash_value(K.Store), hash_value(K.NarrowOop)));
+          hash_combine(hash_value(K.Access), hash_value(K.NarrowOop)));
     }
   };
   std::unordered_map<SemanticOopCastKey, WeakTrackingVH, SemanticOopCastKeyHash>
@@ -1763,11 +1771,11 @@ private:
       int64_t SrcPos, int64_t DestPos, int64_t Len,
       SmallVectorImpl<std::pair<int64_t, jeandle::FieldValue>> &Values);
 
-  // Return an AS1 semantic view of a naked AS3 oop stored by SI. Reuse first
-  // an already-parented, dominating cast from an earlier outer round, then an
+  // Return an AS1 semantic view of a naked AS3 oop at an accepted access.
+  // Reuse a parented, dominating cast from an earlier outer round, then an
   // analysis-owned cast cached for the current Analyzer; otherwise create an
-  // unparented cast and schedule its placement before SI.
-  Instruction *getOrCreateSemanticOopCast(StoreInst *SI, Value *NarrowOop,
+  // unparented cast and schedule its placement before Access.
+  Instruction *getOrCreateSemanticOopCast(Instruction *Access, Value *NarrowOop,
                                           PointerType *WideTy);
 
   // Widen a sub-int scalar (i1/i8/i16) bound for a deopt descriptor field to
@@ -1944,6 +1952,8 @@ private:
     DenseMap<jeandle::ObjectID, DenseMap<int64_t, jeandle::FieldValue>>
         FieldStates;
     FieldDefinitionMap FieldDefinitions;
+    DenseMap<AtomicCmpXchgInst *, AtomicResult> AtomicResults;
+    DenseSet<jeandle::ObjectID> AtomicFoldOwners;
     DenseSet<StoreInst *> ObservedFieldStores;
     DenseMap<StoreInst *, jeandle::ObjectID> VirtualRefStoreTargets;
     DenseMap<jeandle::ObjectID, unsigned> LockCounts;
@@ -2018,6 +2028,8 @@ private:
   // VALUE-side virtual is not silently leaked to a global / non-virtual
   // pointer (e.g. `store ptr %virt, ptr @G`).
   bool processStore(StoreInst *SI);
+  bool processCmpXchg(AtomicCmpXchgInst *CX);
+  bool processAtomicExtract(ExtractValueInst *EV);
   // Fold a load from a virtual object's FieldStates (resolving the pointer
   // via resolveAccess and coercing the value via coerceToType), observing
   // the reaching store definitions. A non-virtual base needs no work (the
@@ -2050,10 +2062,7 @@ private:
   // there would be a false positive on legal bytecode.
   void checkRawHeaderAccess(const Instruction *I, Value *Ptr,
                             jeandle::ObjectID BaseID);
-  // TODO(unsafe-inliner): processAtomicRMW / processCmpXchg (re-add with the
-  // jeandle-jdk frontend inliner for Unsafe atomic intrinsics),
-  // processArrayCopy (System.arraycopy → llvm.memcpy/memmove), processMemSet
-  // (Arrays.fill → llvm.memset). Until then these shapes fall through to
+  // Unhandled atomicrmw, llvm.memcpy/memmove and llvm.memset shapes use
   // conservative materialization.
   // Dispatch one jeandle JavaOp call to its fold handler below. Returns true
   // iff the op was folded; an unrecognized op returns false so the caller
@@ -3172,15 +3181,15 @@ PHINode *Analyzer::getOrCreateSyntheticReplayIdentityPhi(jeandle::ObjectID ID) {
   return Replay;
 }
 
-// Construct an analysis-only AS3 -> AS1 cast for processStore when the
+// Construct an analysis-only AS3 -> AS1 cast for an accepted access when the
 // physical narrow value has no explicit frontend cast. The cast preserves
 // Java-reference semantics for PEA; ExpandNarrowOopCast lowers surviving
 // storage-boundary casts after the PEA fixpoint.
-Instruction *Analyzer::getOrCreateSemanticOopCast(StoreInst *SI,
+Instruction *Analyzer::getOrCreateSemanticOopCast(Instruction *Access,
                                                   Value *NarrowOop,
                                                   PointerType *WideTy) {
-  assert(SI && SI->getParent() && NarrowOop && WideTy &&
-         "semantic oop cast requires a valid store context");
+  assert(Access && Access->getParent() && NarrowOop && WideTy &&
+         "semantic oop cast requires a valid access context");
   assert(NarrowOop->getType()->isPointerTy() &&
          NarrowOop->getType()->getPointerAddressSpace() ==
              jeandle::AddrSpace::NarrowOopAddrSpace &&
@@ -3192,8 +3201,8 @@ Instruction *Analyzer::getOrCreateSemanticOopCast(StoreInst *SI,
   // the per-Analyzer cache below cannot by itself prevent a fresh AS3 -> AS1
   // cast from being scheduled on every round. Such churn keeps the transform
   // marked changed indefinitely (notably for loop-carried narrow loads).
-  // An existing cast is safe to reuse only when it dominates this store;
-  // otherwise the store could observe it before its definition.
+  // An existing cast is safe to reuse only when it dominates this access;
+  // otherwise the access could observe it before its definition.
   for (User *U : NarrowOop->users()) {
     auto *Existing = dyn_cast<AddrSpaceCastOperator>(U);
     if (!Existing || Existing->getType() != WideTy)
@@ -3201,15 +3210,15 @@ Instruction *Analyzer::getOrCreateSemanticOopCast(StoreInst *SI,
     auto *ExistingI = dyn_cast<Instruction>(Existing);
     if (!ExistingI || !ExistingI->getParent())
       continue;
-    if (DT.dominates(ExistingI, SI))
+    if (DT.dominates(ExistingI, Access))
       return ExistingI;
   }
 
-  // In-analysis tier: loop processing may revisit SI before the transform has
-  // parented the cast. Such an unparented instruction is already a NarrowOop
-  // user, but the tier above intentionally rejects it; recover it by the exact
-  // (store, source) key instead.
-  SemanticOopCastKey Key{SI, NarrowOop};
+  // In-analysis tier: loop processing may revisit Access before the transform
+  // has parented the cast. Such an unparented instruction is already a
+  // NarrowOop user, but the tier above intentionally rejects it; recover it by
+  // the exact (access, source) key instead.
+  SemanticOopCastKey Key{Access, NarrowOop};
   auto It = SemanticOopCastCache.find(Key);
   Instruction *Cast = nullptr;
   if (It != SemanticOopCastCache.end()) {
@@ -3220,16 +3229,17 @@ Instruction *Analyzer::getOrCreateSemanticOopCast(StoreInst *SI,
   }
 
   // Neither lifetime has a reusable cast. Create one analysis-owned value and
-  // let PlaceInstructionEffect insert it immediately before the observing SI.
+  // let PlaceInstructionEffect insert it immediately before the observing
+  // Access.
   Cast = CastInst::Create(Instruction::AddrSpaceCast, NarrowOop, WideTy,
                           "pea.semantic.oop", /*InsertBefore=*/nullptr);
-  Cast->setDebugLoc(SI->getDebugLoc());
+  Cast->setDebugLoc(Access->getDebugLoc());
   Result.OwnedInsts.emplace_back(Cast);
   SemanticOopCastCache.emplace(Key, Cast);
 
   auto Place = std::make_unique<jeandle::PlaceInstructionEffect>();
-  Place->Block = SI->getParent();
-  Place->Target = SI;
+  Place->Block = Access->getParent();
+  Place->Target = Access;
   Place->InstructionToPlace = Cast;
   Place->SeqNo = Result.nextSeqNo();
   Result.addBlockEffect(std::move(Place));
@@ -5640,9 +5650,13 @@ void Analyzer::processInstruction(Instruction *I) {
     return;
   }
 
-  // TODO(unsafe-inliner): see the access dispatch (processStore/processLoad).
-  // atomicrmw/cmpxchg falls through to the generic-escape path below,
-  // materializing conservatively.
+  if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
+    if (processCmpXchg(CX))
+      return;
+  } else if (auto *EV = dyn_cast<ExtractValueInst>(I)) {
+    if (processAtomicExtract(EV))
+      return;
+  }
 
   // Strict-lock cascade: under strict lock order, a REAL (non-virtualized)
   // monitorenter must first materialize every still-virtual object holding a
@@ -6261,6 +6275,283 @@ void Analyzer::checkRawHeaderAccess(const Instruction *I, Value *Ptr,
     llvm::report_fatal_error(MsgRef);
   else
     llvm::errs() << "PEA WARNING: " << MsgRef.drop_front(5) << "\n";
+}
+
+// A private cmpxchg is a field read followed by a conditional field update.
+// Keep the witness as a FieldValue: embedding a virtual identity in a scalar
+// aggregate would lose its alias and deoptimization semantics.
+bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
+  using namespace jeandle;
+  using namespace jeandle::pea;
+  AtomicResults.erase(CX);
+  auto BaseID =
+      resolveVirtualRef(CX->getPointerOperand(), CurrentState, Aliases, DL);
+  if (!BaseID)
+    return false;
+  if (!Eligible.lookup(*BaseID)) {
+    observeFieldDefinitions(*BaseID, FieldDefinitions);
+    return false;
+  }
+  if (CX->isVolatile())
+    return false;
+  for (User *U : CX->users()) {
+    auto *EV = dyn_cast<ExtractValueInst>(U);
+    if (!EV || EV->getNumIndices() != 1 || *EV->idx_begin() > 1)
+      return false;
+  }
+
+  Type *PhysicalTy = CX->getCompareOperand()->getType();
+  if (!PhysicalTy->isIntegerTy() && !PhysicalTy->isPointerTy())
+    return false;
+  auto Offset = resolveAccess(CX->getPointerOperand(), *BaseID, PhysicalTy);
+  if (!Offset)
+    return false;
+  uint64_t Bytes = DL.getTypeStoreSize(PhysicalTy).getFixedValue();
+  if (!Bytes || Bytes > 255 || *Offset % Bytes ||
+      CX->getAlign().value() < Bytes)
+    return false;
+  VirtualObject &VO = *Result.VirtualObjects[*BaseID];
+  if (VO.isArray() &&
+      (!VO.ArrayElementType || VO.ArrayIndexScale != Bytes ||
+       (*Offset - VO.ArrayBaseOffset) % VO.ArrayIndexScale ||
+       VO.ArrayElementType->isPointerTy() != PhysicalTy->isPointerTy()))
+    return false;
+  for (const auto &FD : activeFields(VO, FieldStates[*BaseID], DL)) {
+    auto Overlap = FD.overlaps(*Offset, Bytes);
+    if (!Overlap ||
+        (*Overlap && (FD.Offset != *Offset || FD.ByteSize != Bytes ||
+                      FD.IsReference != PhysicalTy->isPointerTy())))
+      return false;
+  }
+  if (!hasPrimitiveArrayGroups(VO) &&
+      VO.getOrCreateFieldIndex(*Offset, PhysicalTy, DL) < 0)
+    return false;
+
+  Type *SemanticTy = PhysicalTy;
+  if (PhysicalTy->isPointerTy()) {
+    unsigned AS = PhysicalTy->getPointerAddressSpace();
+    if (AS != AddrSpace::JavaHeapAddrSpace &&
+        AS != AddrSpace::NarrowOopAddrSpace)
+      return false;
+    SemanticTy = PointerType::get(F.getContext(), AddrSpace::JavaHeapAddrSpace);
+  }
+  auto Normalize = [&](Value *V) {
+    while (Value *A = Aliases.getScalarAlias(V))
+      V = A;
+    if (auto *ASC = dyn_cast<AddrSpaceCastOperator>(V))
+      if (ASC->getOperand(0)->getType() == SemanticTy)
+        V = ASC->getOperand(0);
+    return V;
+  };
+  auto AsField = [&](Value *V) -> std::optional<FieldValue> {
+    V = Normalize(V);
+    if (isa<UndefValue>(V))
+      return std::nullopt;
+    auto Identity = resolveVirtualIdentity(V, CurrentState, Aliases, DL,
+                                           VirtualIdentityMode::WholeObject);
+    if (Identity.isDefined()) {
+      ObjectID ID = Identity.getObjectID();
+      if (!Eligible.lookup(ID) || !SemanticTy->isPointerTy())
+        return std::nullopt;
+      return FieldValue::virtualRef(ID, SemanticTy);
+    }
+    if (resolveVirtualRef(V, CurrentState, Aliases, DL))
+      return std::nullopt;
+    // Preflight keeps narrow scalars local to the candidate. Widening them
+    // here would leave casts/effects behind when a later identity or loop
+    // check rejects the atomic. Published reference state is normalized only
+    // after every rejection check below has passed.
+    if (isa<ConstantPointerNull>(V))
+      V = ConstantPointerNull::get(cast<PointerType>(SemanticTy));
+    bool IsNarrowOop =
+        SemanticTy->isPointerTy() && V->getType()->isPointerTy() &&
+        V->getType()->getPointerAddressSpace() == AddrSpace::NarrowOopAddrSpace;
+    if (V->getType() != SemanticTy && !IsNarrowOop)
+      return std::nullopt;
+    return FieldValue::scalar(V);
+  };
+  FieldValue Current = FieldStates[*BaseID].lookup(*Offset);
+  if (Current.isUnknown())
+    Current = FieldValue::scalar(FieldValue::defaultFor(SemanticTy));
+  else if (!Current.isVirtualRef()) {
+    auto Normalized = AsField(Current.isScalar() ? Current.getScalar()
+                                                 : Current.getMaterialized());
+    if (!Normalized)
+      return false;
+    Current = *Normalized;
+  } else {
+    ObjectID ID = Current.getVirtualRef();
+    const ObjectState *OS = CurrentState.getObjectStateOptional(ID);
+    if (!Eligible.lookup(ID) || !OS || !OS->isVirtual())
+      return false;
+  }
+  auto Expected = AsField(CX->getCompareOperand());
+  if (!Expected)
+    return false;
+
+  // A virtual store may already have widened the same captured narrow SSA
+  // value. Compare its representation-independent source, while retaining
+  // the existing semantic cast in Current for replay and deoptimization.
+  auto ScalarSource = [&](Value *V) {
+    while (true) {
+      while (Value *A = Aliases.getScalarAlias(V))
+        V = A;
+      auto *ASC = dyn_cast<AddrSpaceCastOperator>(V);
+      if (!ASC)
+        return V;
+      unsigned From = ASC->getOperand(0)->getType()->getPointerAddressSpace();
+      unsigned To = ASC->getType()->getPointerAddressSpace();
+      if (!((From == AddrSpace::JavaHeapAddrSpace &&
+             To == AddrSpace::NarrowOopAddrSpace) ||
+            (From == AddrSpace::NarrowOopAddrSpace &&
+             To == AddrSpace::JavaHeapAddrSpace)))
+        return V;
+      V = ASC->getOperand(0);
+    }
+  };
+
+  std::optional<bool> Equal;
+  Value *Left = Current.isScalar() ? Current.getScalar() : nullptr;
+  Value *Right = Expected->isScalar() ? Expected->getScalar() : nullptr;
+  if (Current.isVirtualRef() && Expected->isVirtualRef()) {
+    Equal = Current.getVirtualRef() == Expected->getVirtualRef();
+  } else if (Current.isVirtualRef() || Expected->isVirtualRef()) {
+    ObjectID ID = Current.isVirtualRef() ? Current.getVirtualRef()
+                                         : Expected->getVirtualRef();
+    Value *Other = Left ? Left : Right;
+    if (isa<ConstantPointerNull>(Other) ||
+        isProvablyDistinctFromVirtual(Other, ID, CurrentState, Aliases, DL))
+      Equal = false;
+    else
+      return false;
+  } else if (ScalarSource(Left) == ScalarSource(Right)) {
+    Equal = true;
+  } else if (auto *LC = dyn_cast<Constant>(Left)) {
+    if (auto *RC = dyn_cast<Constant>(Right);
+        RC && LC->getType() == RC->getType())
+      if (auto *C = dyn_cast_or_null<ConstantInt>(
+              ConstantFoldCompareInstOperands(ICmpInst::ICMP_EQ, LC, RC, DL)))
+        Equal = !C->isZero();
+  }
+
+  // A nonconstant choice between distinct virtual identities cannot be a
+  // scalar select. Preserve all operands through the generic escape path.
+  std::optional<FieldValue> Update;
+  if (!Equal || *Equal) {
+    Update = AsField(CX->getNewValOperand());
+    if (!Update)
+      return false;
+    if (!Equal && (Current.isVirtualRef() || Update->isVirtualRef()))
+      return false;
+  }
+  // Scalar expressions in a loop need stable per-site shells across its
+  // field-state fixpoint. Until those exist, use the ordinary materialization
+  // path for a dynamic outcome rather than growing a new expression per visit.
+  if (!Equal && LI.getLoopFor(CX->getParent()))
+    return false;
+
+  // Commit semantic scalar normalization only for the accepted fold. The
+  // same helper used by field stores supplies cached, analysis-owned AS1
+  // casts and deferred placement; no instruction is inserted during analysis.
+  auto NormalizeField = [&](FieldValue &FV) {
+    if (!FV.isScalar() || FV.getScalar()->getType() == SemanticTy)
+      return;
+    FV = FieldValue::scalar(getOrCreateSemanticOopCast(
+        CX, FV.getScalar(), cast<PointerType>(SemanticTy)));
+  };
+  NormalizeField(Current);
+  if (Update)
+    NormalizeField(*Update);
+  if (!Equal) {
+    NormalizeField(*Expected);
+    Left = Current.getScalar();
+    Right = Expected->getScalar();
+  }
+
+  auto Place = [&](Instruction *I) -> Value * {
+    I->setDebugLoc(CX->getDebugLoc());
+    Result.OwnedInsts.emplace_back(I);
+    auto E = std::make_unique<PlaceInstructionEffect>();
+    E->Block = CX->getParent();
+    E->Target = CX;
+    E->InstructionToPlace = I;
+    E->SeqNo = Result.nextSeqNo();
+    Result.addBlockEffect(std::move(E));
+    return I;
+  };
+  Value *Success =
+      Equal ? ConstantInt::get(Type::getInt1Ty(F.getContext()), *Equal)
+            : Place(new ICmpInst(ICmpInst::ICMP_EQ, Left, Right,
+                                 "pea.cas.equal"));
+  if (!Equal)
+    Update = FieldValue::scalar(Place(SelectInst::Create(
+        Success, Update->getScalar(), Left, "pea.cas.value")));
+  if (!Equal || *Equal) {
+    FieldStates[*BaseID][*Offset] = *Update;
+    // A late rejection of this atomic owner triggers a fresh analysis with
+    // its allocation real, restoring both the atomic and its reaching stores.
+    FieldDefinitions[*BaseID][*Offset].clear();
+  }
+  AtomicResults[CX] = {*BaseID, Current, Success};
+  AtomicFoldOwners.insert(*BaseID);
+  auto E = std::make_unique<ReplaceLoadEffect>();
+  E->Block = CX->getParent();
+  E->Target = CX;
+  // Every surviving projection is replaced independently below. No virtual
+  // reference is placed in a scalar aggregate or exposed to a real consumer.
+  E->Replacement = PoisonValue::get(CX->getType());
+  E->SeqNo = Result.nextSeqNo();
+  E->setMutationOwner(*BaseID);
+  Result.addBlockEffect(std::move(E));
+  return true;
+}
+
+bool Analyzer::processAtomicExtract(ExtractValueInst *EV) {
+  auto *CX = dyn_cast<AtomicCmpXchgInst>(EV->getAggregateOperand());
+  auto It = AtomicResults.find(CX);
+  if (It == AtomicResults.end())
+    return false;
+  const AtomicResult &AR = It->second;
+  Value *Replacement = AR.Success;
+  std::optional<jeandle::ObjectID> VirtualID;
+  if (*EV->idx_begin() == 0) {
+    const jeandle::FieldValue &Witness = AR.Witness;
+    if (Witness.isVirtualRef()) {
+      auto ID = Witness.getVirtualRef();
+      const auto *OS = CurrentState.getObjectStateOptional(ID);
+      if (!Eligible.lookup(ID) || !OS) {
+        markIneligible(AR.Owner, /*FreshRetry=*/true);
+        return true;
+      }
+      if (OS->isVirtual()) {
+        const auto &VO = *Result.VirtualObjects[ID];
+        Replacement = VO.IsSynthetic ? static_cast<Value *>(VO.SyntheticPhi)
+                                     : static_cast<Value *>(VO.AllocationCall);
+        VirtualID = ID;
+      } else {
+        Replacement = OS->getMaterializedValue();
+      }
+    } else {
+      Replacement = Witness.getScalar();
+    }
+    if (!Replacement || !isValueAvailableAt(Replacement, EV) ||
+        !(Replacement = coerceToType(Replacement, EV->getType(), EV))) {
+      markIneligible(AR.Owner, /*FreshRetry=*/true);
+      return true;
+    }
+  }
+  auto E = std::make_unique<jeandle::ReplaceLoadEffect>();
+  E->Block = EV->getParent();
+  E->Target = EV;
+  E->Replacement = Replacement;
+  E->SeqNo = Result.nextSeqNo();
+  E->setMutationOwner(AR.Owner);
+  Result.addBlockEffect(std::move(E));
+  if (VirtualID)
+    Aliases.addVirtualAlias(EV, *VirtualID, /*IsWholeObject=*/true);
+  else
+    Aliases.addScalarAlias(EV, Replacement);
+  return true;
 }
 
 // Fold a store whose pointer operand bottoms out on a virtual base. On a
@@ -11731,7 +12022,7 @@ void Analyzer::commit() {
     // Rebuild their complete alias graph when a concrete read must survive;
     // dropping only the receiver's effects would leave a second source read.
     for (jeandle::ObjectID ID : IneligibleIDs)
-      if (HasFoldedVectorizedHashCode ||
+      if (HasFoldedVectorizedHashCode || AtomicFoldOwners.contains(ID) ||
           ConcreteCharacterFoldDestinations.contains(ID))
         collectRetryVirtualizationSites(ID);
     if (hasPendingRetry())
@@ -12756,6 +13047,8 @@ void Analyzer::takeLoopSnapshot(
   S.Aliases = Aliases.snapshot();
   S.FieldStates = FieldStates;
   S.FieldDefinitions = FieldDefinitions;
+  S.AtomicResults = AtomicResults;
+  S.AtomicFoldOwners = AtomicFoldOwners;
   S.ObservedFieldStores = ObservedFieldStores;
   S.VirtualRefStoreTargets = VirtualRefStoreTargets;
   S.LockCounts = LockCounts;
@@ -12838,6 +13131,8 @@ void Analyzer::restoreLoopSnapshot(
     Aliases.restore(S.Aliases);
   FieldStates = S.FieldStates;
   FieldDefinitions = S.FieldDefinitions;
+  AtomicResults = S.AtomicResults;
+  AtomicFoldOwners = S.AtomicFoldOwners;
   ObservedFieldStores = S.ObservedFieldStores;
   VirtualRefStoreTargets = S.VirtualRefStoreTargets;
   LockCounts = S.LockCounts;

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -28,6 +29,44 @@ class AtomicOopLowering {
   DenseMap<Value *, Components> Scalars;
 
 public:
+  void lowerAggregates(ArrayRef<Instruction *> Aggregates) {
+    // Every cycle in valid SSA passes through a PHI. Install all scalar PHIs
+    // before expanding any operands so each non-PHI is expanded exactly once.
+    for (Instruction *I : Aggregates) {
+      auto *PN = dyn_cast<PHINode>(I);
+      if (!PN)
+        continue;
+      auto *Ty = cast<StructType>(PN->getType());
+      auto *Old =
+          PHINode::Create(Ty->getElementType(0), PN->getNumIncomingValues(),
+                          PN->getName() + ".old", PN->getIterator());
+      auto *OK =
+          PHINode::Create(Ty->getElementType(1), PN->getNumIncomingValues(),
+                          PN->getName() + ".success", PN->getIterator());
+      Old->setDebugLoc(PN->getDebugLoc());
+      OK->setDebugLoc(PN->getDebugLoc());
+      Scalars[PN] = {Old, OK};
+    }
+
+    for (Instruction *I : Aggregates)
+      lower(I);
+
+    // Backedges can now refer to the unique scalar expansion of each value.
+    for (Instruction *I : Aggregates) {
+      auto *PN = dyn_cast<PHINode>(I);
+      if (!PN)
+        continue;
+      Components Result = Scalars.lookup(PN);
+      for (unsigned N = 0; N != PN->getNumIncomingValues(); ++N) {
+        Components Incoming = lower(PN->getIncomingValue(N));
+        cast<PHINode>(Result[0])->addIncoming(Incoming[0],
+                                              PN->getIncomingBlock(N));
+        cast<PHINode>(Result[1])->addIncoming(Incoming[1],
+                                              PN->getIncomingBlock(N));
+      }
+    }
+  }
+
   Components lower(Value *V) {
     auto It = Scalars.find(V);
     if (It != Scalars.end())
@@ -36,23 +75,7 @@ public:
       return {C->getAggregateElement(0U), C->getAggregateElement(1U)};
 
     auto *I = cast<Instruction>(V);
-    auto *Ty = cast<StructType>(V->getType());
-    if (auto *PN = dyn_cast<PHINode>(I)) {
-      auto *Old =
-          PHINode::Create(Ty->getElementType(0), PN->getNumIncomingValues(),
-                          PN->getName() + ".old", PN->getIterator());
-      auto *OK =
-          PHINode::Create(Ty->getElementType(1), PN->getNumIncomingValues(),
-                          PN->getName() + ".success", PN->getIterator());
-      Components Result = {Old, OK};
-      Scalars[V] = Result;
-      for (unsigned N = 0; N != PN->getNumIncomingValues(); ++N) {
-        Components Incoming = lower(PN->getIncomingValue(N));
-        Old->addIncoming(Incoming[0], PN->getIncomingBlock(N));
-        OK->addIncoming(Incoming[1], PN->getIncomingBlock(N));
-      }
-      return Result;
-    }
+    assert(!isa<PHINode>(I) && "scalar PHIs must already exist");
 
     IRBuilder<> Builder(I);
     Components Result;
@@ -142,8 +165,7 @@ PreservedAnalyses LowerAtomicOops::run(Function &F, FunctionAnalysisManager &) {
   }
 
   AtomicOopLowering Lowering;
-  for (Instruction *I : Aggregates)
-    Lowering.lower(I);
+  Lowering.lowerAggregates(Aggregates);
   for (ExtractValueInst *EV : Extracts) {
     assert(EV->getNumIndices() == 1 && "scalar cmpxchg component");
     EV->replaceAllUsesWith(
