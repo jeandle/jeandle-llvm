@@ -1151,6 +1151,24 @@ decodeDeoptValueEncoding(const Value *V) {
       BasicType};
 }
 
+bool isValidDeoptOopValue(const Value *V) {
+  if (!V)
+    return false;
+  auto *Ty = dyn_cast<PointerType>(V->getType());
+  if (!Ty || Ty->getAddressSpace() != AddrSpace::JavaHeapAddrSpace)
+    return false;
+  if (!isa<Constant>(V) || isa<ConstantPointerNull>(V))
+    return true;
+
+  // InstCombine can fold a forwarded compressed-field load's decode into a
+  // constant expression before narrow-oop lowering runs.
+  auto *Cast = dyn_cast<ConstantExpr>(V);
+  return Cast && Cast->getOpcode() == Instruction::AddrSpaceCast &&
+         Cast->getOperand(0)->getType()->getPointerAddressSpace() ==
+             AddrSpace::NarrowOopAddrSpace &&
+         isa<ConstantPointerNull>(Cast->getOperand(0));
+}
+
 namespace {
 
 // Recursive-descent parser for the record grammar of Jeandle's "deopt"
@@ -1542,7 +1560,7 @@ private:
       References.push_back({*Owner, Pos});
       recordCell(DeoptSemanticCellRole::MonitorOwner, Pos, true);
     } else {
-      if (!isValidWideOop(Inputs[Pos]))
+      if (!isValidDeoptOopValue(Inputs[Pos]))
         return failBool(DeoptBundleParseErrorCode::InvalidMonitor, Pos);
       recordCell(DeoptSemanticCellRole::MonitorOwner, Pos, false);
     }
@@ -1656,15 +1674,6 @@ private:
     return static_cast<int32_t>(CI->getZExtValue());
   }
 
-  // A wide oop is a JavaHeapAddrSpace pointer; the only permitted constant
-  // is null.
-  static bool isValidWideOop(Value *V) {
-    auto *Ty = dyn_cast<PointerType>(V->getType());
-    if (!Ty || Ty->getAddressSpace() != AddrSpace::JavaHeapAddrSpace)
-      return false;
-    return !isa<Constant>(V) || isa<ConstantPointerNull>(V);
-  }
-
   // Type-check a scalar value operand against its declared basic type.
   // T_ILLEGAL marks a dead slot and must be a zero constant.
   static bool isValidScalarValue(HotspotBasicType BasicType, Value *V) {
@@ -1679,7 +1688,7 @@ private:
     case T_DOUBLE:
       return Ty->isDoubleTy();
     case T_OBJECT:
-      return isValidWideOop(V);
+      return isValidDeoptOopValue(V);
     case T_ILLEGAL: {
       auto *CI = dyn_cast<ConstantInt>(V);
       return CI && CI->isZero();

@@ -134,9 +134,8 @@ serializeError(FinalDeoptPoolBundleErrorCode Code, uint64_t Subject = 0) {
 }
 
 // Wire-type compatibility of a scalar payload: sub-int integers widen to
-// T_INT; a T_OBJECT value must be a Java-heap pointer, and only a null
-// constant is accepted because other constants cannot be followed through a
-// tracking handle; T_ILLEGAL cells carry a zero constant.
+// T_INT; T_OBJECT uses the same wide-oop forms as the semantic bundle parser;
+// T_ILLEGAL cells carry a zero constant.
 bool isValidScalarValue(HotspotBasicType BasicType, Value *V) {
   if (!V)
     return false;
@@ -150,11 +149,8 @@ bool isValidScalarValue(HotspotBasicType BasicType, Value *V) {
     return Ty->isFloatTy();
   case T_DOUBLE:
     return Ty->isDoubleTy();
-  case T_OBJECT: {
-    auto *PT = dyn_cast<PointerType>(Ty);
-    return PT && PT->getAddressSpace() == AddrSpace::JavaHeapAddrSpace &&
-           (!isa<Constant>(V) || isa<ConstantPointerNull>(V));
-  }
+  case T_OBJECT:
+    return isValidDeoptOopValue(V);
   case T_ILLEGAL: {
     auto *CI = dyn_cast<ConstantInt>(V);
     return CI && CI->isZero();
