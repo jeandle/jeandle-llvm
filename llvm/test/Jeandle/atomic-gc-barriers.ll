@@ -73,6 +73,32 @@ define void @clear(ptr addrspace(1) %slot, ptr addrspace(1) %expected) {
   ret void
 }
 
+; A CAS with null expected can only overwrite null. A failed CAS overwrites
+; nothing, so neither outcome needs a SATB entry.
+define i1 @null_expected(ptr addrspace(1) %slot, ptr addrspace(1) %value) {
+; CHECK-LABEL: define i1 @null_expected(
+; CHECK-NOT: @jeandle.pre_barrier_loaded
+; CHECK: %pair = cmpxchg ptr addrspace(1) %slot, ptr addrspace(1) null, ptr addrspace(1) %value
+; CHECK: br i1
+; CHECK: call hotspotcc void @jeandle.post_barrier
+; CHECK: ret i1
+  %pair = cmpxchg ptr addrspace(1) %slot, ptr addrspace(1) null, ptr addrspace(1) %value seq_cst seq_cst, align 8
+  %success = extractvalue { ptr addrspace(1), i1 } %pair, 1
+  ret i1 %success
+}
+
+define ptr addrspace(3) @narrow_null_expected(ptr addrspace(1) %slot, ptr addrspace(3) %value) {
+; CHECK-LABEL: define ptr addrspace(3) @narrow_null_expected(
+; CHECK-NOT: @jeandle.pre_barrier_loaded
+; CHECK: %pair = cmpxchg weak ptr addrspace(1) %slot, ptr addrspace(3) null, ptr addrspace(3) %value
+; CHECK: br i1
+; CHECK: call hotspotcc void @jeandle.post_barrier
+; CHECK: ret ptr addrspace(3) %old
+  %pair = cmpxchg weak ptr addrspace(1) %slot, ptr addrspace(3) null, ptr addrspace(3) %value release monotonic, align 4
+  %old = extractvalue { ptr addrspace(3), i1 } %pair, 0
+  ret ptr addrspace(3) %old
+}
+
 define void @primitive_and_native(ptr addrspace(1) %heap, ptr %native, ptr addrspace(1) %value) {
 ; CHECK-LABEL: define void @primitive_and_native(
 ; CHECK-NOT: call

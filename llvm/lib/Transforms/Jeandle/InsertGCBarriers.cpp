@@ -117,9 +117,13 @@ PreservedAnalyses InsertGCBarriers::run(Function &F,
       auto *CX = dyn_cast<AtomicCmpXchgInst>(I);
       IRBuilder<> &Builder = CX ? PreBuilder : PostBuilder;
       Value *OldValue = CX ? CX->getCompareOperand() : I;
-      CallInst *PreCall =
-          Builder.CreateCall(LoadedPreBarrier, wideOop(Builder, OldValue));
-      PreCall->setCallingConv(CallingConv::Hotspot_JIT);
+      // A CAS with null expected either overwrites null or leaves the slot
+      // unchanged, so neither outcome contributes a SATB entry.
+      if (!isa<ConstantPointerNull>(OldValue)) {
+        CallInst *PreCall =
+            Builder.CreateCall(LoadedPreBarrier, wideOop(Builder, OldValue));
+        PreCall->setCallingConv(CallingConv::Hotspot_JIT);
+      }
     }
 
     // Insert post-barrier after the store.

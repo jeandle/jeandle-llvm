@@ -253,13 +253,13 @@ define i8 @packed_byte_array(i32 %initial) gc "hotspotgc" {
   ret i8 %old
 }
 
-; INPUT-LABEL: @array_width_mismatch(
+; INPUT-LABEL: @array_default_group(
 ; INPUT: atomicrmw xchg
-; CHECK-LABEL: @array_width_mismatch(
-; CHECK: @jeandle.new_array
-; CHECK: atomicrmw xchg
-; CHECK: ret i32 %old
-define i32 @array_width_mismatch() gc "hotspotgc" {
+; CHECK-LABEL: @array_default_group(
+; CHECK-NOT: @jeandle.new_array
+; CHECK-NOT: atomicrmw xchg
+; CHECK: ret i32 0
+define i32 @array_default_group() gc "hotspotgc" {
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12347 to ptr), i32 4, i32 24, i32 16, i32 100, i1 false, i1 false)
   %p = getelementptr i8, ptr addrspace(1) %o, i64 16
   %old = atomicrmw xchg ptr addrspace(1) %p, i32 17 seq_cst, align 4

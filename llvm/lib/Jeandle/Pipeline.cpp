@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Jeandle/Pipeline.h"
+#include "llvm/Analysis/Jeandle/JeandleRuntimeMemoryAA.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
@@ -88,6 +89,13 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
   // Register all the basic analyses with the managers.
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
+  // Extend AA only for production Jeandle compilation. The generic LLVM
+  // default pipeline retains its existing analyses.
+  FAM.registerPass([&] {
+    AAManager AA = PB.buildDefaultAAPipeline();
+    AA.registerFunctionAnalysis<JeandleRuntimeMemoryAA>();
+    return AA;
+  });
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);

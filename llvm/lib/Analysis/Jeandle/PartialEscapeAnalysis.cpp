@@ -6335,11 +6335,24 @@ bool Analyzer::processAtomic(Instruction *Atomic) {
   if (!Bytes || Bytes > 255 || *Offset % Bytes || Alignment.value() < Bytes)
     return false;
   VirtualObject &VO = *Result.VirtualObjects[*BaseID];
-  if (VO.isArray() &&
-      (!VO.ArrayElementType || VO.ArrayIndexScale != Bytes ||
-       (*Offset - VO.ArrayBaseOffset) % VO.ArrayIndexScale ||
-       VO.ArrayElementType->isPointerTy() != PhysicalTy->isPointerTy()))
-    return false;
+  if (VO.isArray()) {
+    if (!VO.ArrayElementType || !VO.ArrayIndexScale ||
+        VO.ArrayElementType->isPointerTy() != PhysicalTy->isPointerTy())
+      return false;
+    int64_t BaseOffset = static_cast<int64_t>(VO.ArrayBaseOffset);
+    auto ArrayEnd = checkedArrayElementOffset(BaseOffset, VO.ArrayLength,
+                                              VO.ArrayIndexScale);
+    auto AccessEnd = checkedOffsetAdd(*Offset, static_cast<int64_t>(Bytes));
+    // Primitive atomics use complete groups, including untouched defaults.
+    // Reference atomics retain one physical cell and its oop representation.
+    if (*Offset < BaseOffset || (*Offset - BaseOffset) % VO.ArrayIndexScale ||
+        Bytes % VO.ArrayIndexScale || !ArrayEnd || !AccessEnd ||
+        *AccessEnd > *ArrayEnd ||
+        (hasPrimitiveArrayGroups(VO)
+             ? !fieldForValue(VO, *Offset, PhysicalTy, DL)
+             : VO.ArrayIndexScale != Bytes))
+      return false;
+  }
   for (const auto &FD : activeFields(VO, FieldStates[*BaseID], DL)) {
     auto Overlap = FD.overlaps(*Offset, Bytes);
     if (!Overlap ||
