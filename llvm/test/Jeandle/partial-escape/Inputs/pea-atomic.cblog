@@ -3,6 +3,7 @@ HasFinalizer 23456 = false
 CanVirtualize 23456 = true
 ElementBasicTypeOfArrayKlass 12345 = 4
 ElementBasicTypeOfArrayKlass 12346 = 8
+ElementBasicTypeOfArrayKlass 12347 = 1
 HasFinalizer 23457 = false
 CanVirtualize 23457 = true
 IsValueBased 23457 = true

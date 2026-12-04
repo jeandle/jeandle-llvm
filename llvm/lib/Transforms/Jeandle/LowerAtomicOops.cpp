@@ -16,6 +16,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include <array>
 
 using namespace llvm;
@@ -25,7 +26,9 @@ namespace {
 // O3 can merge cmpxchg results before extracting their components. Scalarize
 // that use graph so only tracked scalar oops, including loop PHIs, reach RS4GC.
 class AtomicOopLowering {
-  using Components = std::array<Value *, 2>;
+  // Inserted components may themselves be extracts from this graph. Keep
+  // their scalar replacements current while the extracts are eliminated.
+  using Components = std::array<WeakTrackingVH, 2>;
   DenseMap<Value *, Components> Scalars;
 
 public:

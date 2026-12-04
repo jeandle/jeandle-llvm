@@ -1443,7 +1443,7 @@ private:
   };
   // One expression identity per site and role, independent of the changing
   // field-PHI operands. Only the shells survive traversal rollback.
-  DenseMap<AtomicCmpXchgInst *, AtomicExpressions> AtomicExpressionCache;
+  DenseMap<Instruction *, AtomicExpressions> AtomicExpressionCache;
 
   // Cache analysis-owned AS3 -> AS1 semantic casts by their exact access and
   // narrow SSA source. One Analyzer may revisit the same access while solving
@@ -2043,7 +2043,9 @@ private:
   // VALUE-side virtual is not silently leaked to a global / non-virtual
   // pointer (e.g. `store ptr %virt, ptr @G`).
   bool processStore(StoreInst *SI);
-  bool processCmpXchg(AtomicCmpXchgInst *CX);
+  bool processAtomic(Instruction *I);
+  bool replaceAtomicResult(Instruction *I, jeandle::ObjectID Owner,
+                           const jeandle::FieldValue &Value);
   bool processAtomicExtract(ExtractValueInst *EV);
   // Fold a load from a virtual object's FieldStates (resolving the pointer
   // via resolveAccess and coercing the value via coerceToType), observing
@@ -5665,8 +5667,8 @@ void Analyzer::processInstruction(Instruction *I) {
     return;
   }
 
-  if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
-    if (processCmpXchg(CX))
+  if (isa<AtomicCmpXchgInst>(I) || isa<AtomicRMWInst>(I)) {
+    if (processAtomic(I))
       return;
   } else if (auto *EV = dyn_cast<ExtractValueInst>(I)) {
     if (processAtomicExtract(EV))
@@ -6292,38 +6294,45 @@ void Analyzer::checkRawHeaderAccess(const Instruction *I, Value *Ptr,
     llvm::errs() << "PEA WARNING: " << MsgRef.drop_front(5) << "\n";
 }
 
-// A private cmpxchg is a field read followed by a conditional field update.
+// A private atomic is a field read followed by a possibly conditional update.
 // Keep the witness as a FieldValue: embedding a virtual identity in a scalar
 // aggregate would lose its alias and deoptimization semantics.
-bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
+bool Analyzer::processAtomic(Instruction *Atomic) {
   using namespace jeandle;
   using namespace jeandle::pea;
-  AtomicResults.erase(CX);
-  auto BaseID =
-      resolveVirtualRef(CX->getPointerOperand(), CurrentState, Aliases, DL);
+  auto *CX = dyn_cast<AtomicCmpXchgInst>(Atomic);
+  auto *RMW = dyn_cast<AtomicRMWInst>(Atomic);
+  if (CX)
+    AtomicResults.erase(CX);
+  else if (RMW->getOperation() != AtomicRMWInst::Add &&
+           RMW->getOperation() != AtomicRMWInst::Xchg)
+    return false;
+  Value *Ptr = CX ? CX->getPointerOperand() : RMW->getPointerOperand();
+  auto BaseID = resolveVirtualRef(Ptr, CurrentState, Aliases, DL);
   if (!BaseID)
     return false;
   if (!Eligible.lookup(*BaseID)) {
     observeFieldDefinitions(*BaseID, FieldDefinitions);
     return false;
   }
-  if (CX->isVolatile())
+  if (CX ? CX->isVolatile() : RMW->isVolatile())
     return false;
-  for (User *U : CX->users()) {
-    auto *EV = dyn_cast<ExtractValueInst>(U);
-    if (!EV || EV->getNumIndices() != 1 || *EV->idx_begin() > 1)
-      return false;
-  }
+  if (CX)
+    for (User *U : CX->users()) {
+      auto *EV = dyn_cast<ExtractValueInst>(U);
+      if (!EV || EV->getNumIndices() != 1 || *EV->idx_begin() > 1)
+        return false;
+    }
 
-  Type *PhysicalTy = CX->getCompareOperand()->getType();
+  Type *PhysicalTy = CX ? CX->getCompareOperand()->getType() : RMW->getType();
   if (!PhysicalTy->isIntegerTy() && !PhysicalTy->isPointerTy())
     return false;
-  auto Offset = resolveAccess(CX->getPointerOperand(), *BaseID, PhysicalTy);
+  auto Offset = resolveAccess(Ptr, *BaseID, PhysicalTy);
   if (!Offset)
     return false;
   uint64_t Bytes = DL.getTypeStoreSize(PhysicalTy).getFixedValue();
-  if (!Bytes || Bytes > 255 || *Offset % Bytes ||
-      CX->getAlign().value() < Bytes)
+  Align Alignment = CX ? CX->getAlign() : RMW->getAlign();
+  if (!Bytes || Bytes > 255 || *Offset % Bytes || Alignment.value() < Bytes)
     return false;
   VirtualObject &VO = *Result.VirtualObjects[*BaseID];
   if (VO.isArray() &&
@@ -6400,9 +6409,12 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
     if (!Eligible.lookup(ID) || !OS || !OS->isVirtual())
       return false;
   }
-  auto Expected = AsField(CX->getCompareOperand());
-  if (!Expected)
-    return false;
+  std::optional<FieldValue> Expected;
+  if (CX) {
+    Expected = AsField(CX->getCompareOperand());
+    if (!Expected)
+      return false;
+  }
 
   // A virtual store may already have widened the same captured narrow SSA
   // value. Compare its representation-independent source, while retaining
@@ -6425,45 +6437,48 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
     }
   };
 
-  std::optional<bool> Equal;
+  std::optional<bool> Equal = CX ? std::nullopt : std::optional<bool>(true);
   Value *Left = Current.isScalar() ? Current.getScalar() : nullptr;
-  Value *Right = Expected->isScalar() ? Expected->getScalar() : nullptr;
-  if (Current.isVirtualRef() && Expected->isVirtualRef()) {
-    Equal = Current.getVirtualRef() == Expected->getVirtualRef();
-  } else if (Current.isVirtualRef() || Expected->isVirtualRef()) {
-    ObjectID ID = Current.isVirtualRef() ? Current.getVirtualRef()
-                                         : Expected->getVirtualRef();
-    Value *Other = Left ? Left : Right;
-    if (isa<ConstantPointerNull>(Other) ||
-        isProvablyDistinctFromVirtual(Other, ID, CurrentState, Aliases, DL))
-      Equal = false;
-    else
-      return false;
-  } else if (ScalarSource(Left) == ScalarSource(Right)) {
-    Equal = true;
-  } else if (auto *LC = dyn_cast<Constant>(Left)) {
-    if (auto *RC = dyn_cast<Constant>(Right);
-        RC && LC->getType() == RC->getType())
-      if (auto *C = dyn_cast_or_null<ConstantInt>(
-              ConstantFoldCompareInstOperands(ICmpInst::ICMP_EQ, LC, RC, DL)))
-        Equal = !C->isZero();
+  Value *Right = nullptr;
+  if (CX) {
+    Right = Expected->isScalar() ? Expected->getScalar() : nullptr;
+    if (Current.isVirtualRef() && Expected->isVirtualRef()) {
+      Equal = Current.getVirtualRef() == Expected->getVirtualRef();
+    } else if (Current.isVirtualRef() || Expected->isVirtualRef()) {
+      ObjectID ID = Current.isVirtualRef() ? Current.getVirtualRef()
+                                           : Expected->getVirtualRef();
+      Value *Other = Left ? Left : Right;
+      if (isa<ConstantPointerNull>(Other) ||
+          isProvablyDistinctFromVirtual(Other, ID, CurrentState, Aliases, DL))
+        Equal = false;
+      else
+        return false;
+    } else if (ScalarSource(Left) == ScalarSource(Right)) {
+      Equal = true;
+    } else if (auto *LC = dyn_cast<Constant>(Left)) {
+      if (auto *RC = dyn_cast<Constant>(Right);
+          RC && LC->getType() == RC->getType())
+        if (auto *C = dyn_cast_or_null<ConstantInt>(
+                ConstantFoldCompareInstOperands(ICmpInst::ICMP_EQ, LC, RC, DL)))
+          Equal = !C->isZero();
+    }
   }
 
   // A nonconstant choice between distinct virtual identities cannot be a
   // scalar select. Preserve all operands through the generic escape path.
   std::optional<FieldValue> Update;
   if (!Equal || *Equal) {
-    Update = AsField(CX->getNewValOperand());
+    Update = AsField(CX ? CX->getNewValOperand() : RMW->getValOperand());
     if (!Update)
       return false;
     if (!Equal && (Current.isVirtualRef() || Update->isVirtualRef()))
       return false;
   }
-  const bool InLoop = LI.getLoopFor(CX->getParent());
+  const bool InLoop = LI.getLoopFor(Atomic->getParent());
   auto Place = [&](Instruction *I) -> Value * {
     auto E = std::make_unique<PlaceInstructionEffect>();
-    E->Block = CX->getParent();
-    E->Target = CX;
+    E->Block = Atomic->getParent();
+    E->Target = Atomic;
     E->InstructionToPlace = I;
     E->SeqNo = Result.nextSeqNo();
     Result.addBlockEffect(std::move(E));
@@ -6477,7 +6492,7 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
                         ArrayRef<Value *> Operands) -> Value * {
     Instruction *I = nullptr;
     if (InLoop) {
-      AtomicExpressions &Cached = AtomicExpressionCache[CX];
+      AtomicExpressions &Cached = AtomicExpressionCache[Atomic];
       I = dyn_cast_or_null<Instruction>((Value *)Cached.Values[Kind]);
       if (!I) {
         I = Create();
@@ -6491,7 +6506,7 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
     assert(I->getNumOperands() == Operands.size());
     for (unsigned Index = 0; Index < Operands.size(); ++Index)
       I->setOperand(Index, Operands[Index]);
-    I->setDebugLoc(CX->getDebugLoc());
+    I->setDebugLoc(Atomic->getDebugLoc());
     return Place(I);
   };
 
@@ -6506,11 +6521,11 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
                                       [&] {
                                         return CastInst::Create(
                                             Instruction::AddrSpaceCast, Narrow,
-                                            SemanticTy, "pea.cas.oop");
+                                            SemanticTy, "pea.atomic.oop");
                                       },
                                       {Narrow})
                          : getOrCreateSemanticOopCast(
-                               CX, Narrow, cast<PointerType>(SemanticTy));
+                               Atomic, Narrow, cast<PointerType>(SemanticTy));
     FV = FieldValue::scalar(Wide);
   };
   NormalizeField(Current, AtomicCurrentCast);
@@ -6538,14 +6553,26 @@ bool Analyzer::processCmpXchg(AtomicCmpXchgInst *CX) {
                                                Left, "pea.cas.value");
                    },
                    {Success, Update->getScalar(), Left}));
+  if (RMW && RMW->getOperation() == AtomicRMWInst::Add) {
+    Value *Old = Current.getScalar();
+    Value *Delta = Update->getScalar();
+    Update = FieldValue::scalar(Expression(
+        AtomicValue,
+        [&] {
+          return BinaryOperator::CreateAdd(Old, Delta, "pea.atomic.value");
+        },
+        {Old, Delta}));
+  }
   if (!Equal || *Equal) {
     FieldStates[*BaseID][*Offset] = *Update;
     // A late rejection of this atomic owner triggers a fresh analysis with
     // its allocation real, restoring both the atomic and its reaching stores.
     FieldDefinitions[*BaseID][*Offset].clear();
   }
-  AtomicResults[CX] = {*BaseID, Current, Success};
   AtomicFoldOwners.insert(*BaseID);
+  if (RMW)
+    return replaceAtomicResult(RMW, *BaseID, Current);
+  AtomicResults[CX] = {*BaseID, Current, Success};
   auto E = std::make_unique<ReplaceLoadEffect>();
   E->Block = CX->getParent();
   E->Target = CX;
@@ -6564,45 +6591,50 @@ bool Analyzer::processAtomicExtract(ExtractValueInst *EV) {
   if (It == AtomicResults.end())
     return false;
   const AtomicResult &AR = It->second;
-  Value *Replacement = AR.Success;
+  return replaceAtomicResult(EV, AR.Owner,
+                             *EV->idx_begin() == 0
+                                 ? AR.Witness
+                                 : jeandle::FieldValue::scalar(AR.Success));
+}
+
+bool Analyzer::replaceAtomicResult(Instruction *I, jeandle::ObjectID Owner,
+                                   const jeandle::FieldValue &Witness) {
+  Value *Replacement;
   std::optional<jeandle::ObjectID> VirtualID;
-  if (*EV->idx_begin() == 0) {
-    const jeandle::FieldValue &Witness = AR.Witness;
-    if (Witness.isVirtualRef()) {
-      auto ID = Witness.getVirtualRef();
-      const auto *OS = CurrentState.getObjectStateOptional(ID);
-      if (!Eligible.lookup(ID) || !OS) {
-        markIneligible(AR.Owner, /*FreshRetry=*/true);
-        return true;
-      }
-      if (OS->isVirtual()) {
-        const auto &VO = *Result.VirtualObjects[ID];
-        Replacement = VO.IsSynthetic ? static_cast<Value *>(VO.SyntheticPhi)
-                                     : static_cast<Value *>(VO.AllocationCall);
-        VirtualID = ID;
-      } else {
-        Replacement = OS->getMaterializedValue();
-      }
-    } else {
-      Replacement = Witness.getScalar();
-    }
-    if (!Replacement || !isValueAvailableAt(Replacement, EV) ||
-        !(Replacement = coerceToType(Replacement, EV->getType(), EV))) {
-      markIneligible(AR.Owner, /*FreshRetry=*/true);
+  if (Witness.isVirtualRef()) {
+    auto ID = Witness.getVirtualRef();
+    const auto *OS = CurrentState.getObjectStateOptional(ID);
+    if (!Eligible.lookup(ID) || !OS) {
+      markIneligible(Owner, /*FreshRetry=*/true);
       return true;
     }
+    if (OS->isVirtual()) {
+      const auto &VO = *Result.VirtualObjects[ID];
+      Replacement = VO.IsSynthetic ? static_cast<Value *>(VO.SyntheticPhi)
+                                   : static_cast<Value *>(VO.AllocationCall);
+      VirtualID = ID;
+    } else {
+      Replacement = OS->getMaterializedValue();
+    }
+  } else {
+    Replacement = Witness.getScalar();
+  }
+  if (!Replacement || !isValueAvailableAt(Replacement, I) ||
+      !(Replacement = coerceToType(Replacement, I->getType(), I))) {
+    markIneligible(Owner, /*FreshRetry=*/true);
+    return true;
   }
   auto E = std::make_unique<jeandle::ReplaceLoadEffect>();
-  E->Block = EV->getParent();
-  E->Target = EV;
+  E->Block = I->getParent();
+  E->Target = I;
   E->Replacement = Replacement;
   E->SeqNo = Result.nextSeqNo();
-  E->setMutationOwner(AR.Owner);
+  E->setMutationOwner(Owner);
   Result.addBlockEffect(std::move(E));
   if (VirtualID)
-    Aliases.addVirtualAlias(EV, *VirtualID, /*IsWholeObject=*/true);
+    Aliases.addVirtualAlias(I, *VirtualID, /*IsWholeObject=*/true);
   else
-    Aliases.addScalarAlias(EV, Replacement);
+    Aliases.addScalarAlias(I, Replacement);
   return true;
 }
 
