@@ -31913,22 +31913,6 @@ bool X86TargetLowering::needsCmpXchgNb(Type *MemType) const {
   return false;
 }
 
-bool X86TargetLowering::allowsMisalignedAtomic(const Instruction *I) const {
-  using namespace llvm::PatternMatch;
-  // Locked word instructions and memory XCHG are atomic regardless of
-  // alignment. Limit this to operations lowered directly, without introducing a
-  // potentially tearing unaligned load in an IR expansion.
-  if (auto *CI = dyn_cast<AtomicCmpXchgInst>(I))
-    return CI->getCompareOperand()->getType()->isIntegerTy(16);
-  if (auto *AI = dyn_cast<AtomicRMWInst>(I))
-    return AI->getType()->isIntegerTy(16) &&
-           (AI->getOperation() == AtomicRMWInst::Add ||
-            AI->getOperation() == AtomicRMWInst::Xchg ||
-            (AI->getOperation() == AtomicRMWInst::Or &&
-             match(AI->getValOperand(), m_Zero())));
-  return false;
-}
-
 TargetLoweringBase::AtomicExpansionKind
 X86TargetLowering::shouldExpandAtomicStoreInIR(StoreInst *SI) const {
   Type *MemType = SI->getValueOperand()->getType();
@@ -32326,7 +32310,6 @@ void X86TargetLowering::emitCmpArithAtomicRMWIntrinsic(
 
 TargetLowering::AtomicExpansionKind
 X86TargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *AI) const {
-  using namespace llvm::PatternMatch;
   unsigned NativeWidth = Subtarget.is64Bit() ? 64 : 32;
   Type *MemType = AI->getType();
 
@@ -32343,18 +32326,11 @@ X86TargetLowering::shouldExpandAtomicRMWInIR(AtomicRMWInst *AI) const {
     return AtomicExpansionKind::None;
   case AtomicRMWInst::Add:
   case AtomicRMWInst::Sub:
-    if (AI->getAlign() >= MemType->getPrimitiveSizeInBits() / 8 &&
-        shouldExpandCmpArithRMWInIR(AI))
+    if (shouldExpandCmpArithRMWInIR(AI))
       return AtomicExpansionKind::CmpArithIntrinsic;
     // It's better to use xadd, xsub or xchg for these in other cases.
     return AtomicExpansionKind::None;
   case AtomicRMWInst::Or:
-    // InstCombine represents zero-add as OR with zero. Keep the unaligned
-    // identity RMW for direct locked lowering rather than a load/CAS loop.
-    if (AI->getType()->isIntegerTy(16) && AI->getAlign() == Align(1) &&
-        match(AI->getValOperand(), m_Zero()))
-      return AtomicExpansionKind::None;
-    [[fallthrough]];
   case AtomicRMWInst::And:
   case AtomicRMWInst::Xor:
     if (shouldExpandCmpArithRMWInIR(AI))
@@ -32388,10 +32364,6 @@ X86TargetLowering::lowerIdempotentRMWIntoFencedLoad(AtomicRMWInst *AI) const {
   // there is no benefit in turning such RMWs into loads, and it is actually
   // harmful as it introduces a mfence.
   if (MemType->getPrimitiveSizeInBits() > NativeWidth)
-    return nullptr;
-
-  // The locked RMW remains atomic at an unaligned address, but a load need not.
-  if (AI->getAlign() < MemType->getPrimitiveSizeInBits() / 8)
     return nullptr;
 
   // If this is a canonical idempotent atomicrmw w/no uses, we have a better
@@ -33142,12 +33114,6 @@ static SDValue lowerAtomicArith(SDValue N, SelectionDAG &DAG,
   // can only be lowered when the result is unused.  They should have already
   // been transformed into a cmpxchg loop in AtomicExpand.
   if (N->hasAnyUseOfValue(0)) {
-    // An unaligned identity RMW still needs an atomic read of the original
-    // address. XADD supplies that read without requiring a CAS loop.
-    if (Opc == ISD::ATOMIC_LOAD_OR && isNullConstant(RHS))
-      return DAG.getAtomic(ISD::ATOMIC_LOAD_ADD, DL, VT, Chain, LHS, RHS,
-                           AN->getMemOperand());
-
     // Handle (atomic_load_sub p, v) as (atomic_load_add p, -v), to be able to
     // select LXADD if LOCK_SUB can't be selected.
     // Handle (atomic_load_xor p, SignBit) as (atomic_load_add p, SignBit) so we
