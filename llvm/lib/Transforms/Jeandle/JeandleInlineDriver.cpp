@@ -188,7 +188,8 @@ static void updateDriverPreservedAnalyses(Module &M, ModuleAnalysisManager &MAM,
 }
 
 // Normal termination is controlled by VM inline policy, such as max inline
-// level, plus whether devirtualization exposes new monomorphic call sites.
+// level, plus whether devirtualization exposes new monomorphic call sites or
+// bounded early PEA has more iterations to run.
 // Keep a large hard cap here only as a last-resort guard against future
 // refinement passes accidentally creating a non-converging driver loop. It is
 // not a normal compile-time or inline-aggressiveness tuning knob; those should
@@ -242,8 +243,9 @@ static PreservedAnalyses runRootInstSimplify(Module &M,
   return RootPA;
 }
 
-static PreservedAnalyses runRootEarlyPEA(Module &M,
-                                         ModuleAnalysisManager &MAM) {
+static PreservedAnalyses runRootEarlyPEA(Module &M, ModuleAnalysisManager &MAM,
+                                         bool &ReachedIterationLimit) {
+  ReachedIterationLimit = false;
   Function *Root = getRootJavaMethodFunction(M);
   if (!Root)
     return PreservedAnalyses::all();
@@ -252,7 +254,7 @@ static PreservedAnalyses runRootEarlyPEA(Module &M,
   // Inline cleanup has already simplified the root. Only restore loop form
   // before analysis; PEA canonicalizes again after each transform round.
   FPM.addPass(LoopSimplifyPass());
-  FPM.addPass(PartialEscapeIterative());
+  FPM.addPass(PartialEscapeIterative(&ReachedIterationLimit));
   auto PA = FPM.run(*Root, FAM);
   PA.preserve<FunctionAnalysisManagerModuleProxy>();
   PA.preserveSet<AllAnalysesOn<Function>>();
@@ -324,7 +326,8 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
   //      admits static and profile targets together in root IR order under
   //      the VM's inline budgets. Rewrites retain inline-scope-id and
   //      deopt/BCI information for that round.
-  //   5. Continue only when refinement changes an invocation;
+  //   5. Continue when refinement changes an invocation or early PEA hits
+  //      its inner cap with feedback budget and opportunities remaining;
   //      rescan the root IR in the next inline round.
   unsigned EarlyPEARuns = 0;
   auto Refine = [&](auto &Pass) {
@@ -350,7 +353,8 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
     if (TraceInlinePEA)
       errs() << "INLINE-PEA begin function=" << RootFunction->getName()
              << " iteration=" << Iteration << " run=" << EarlyPEARuns << "\n";
-    auto PA = runRootEarlyPEA(M, MAM);
+    bool ReachedIterationLimit = false;
+    auto PA = runRootEarlyPEA(M, MAM, ReachedIterationLimit);
     bool PEAChanged = !PA.areAllPreserved();
     Changed |= PEAChanged;
     updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(PA));
@@ -367,7 +371,9 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
                     std::chrono::steady_clock::now() - Start)
                     .count()
              << "\n";
-    return PEAChanged;
+    return ReachedIterationLimit &&
+           EarlyPEARuns < std::min(InlinePEABudget.getValue(), 16u) &&
+           hasInlinePEAOpportunity(*RootFunction);
   };
   bool HitIterationLimit = true;
   for (unsigned Iteration = 0; Iteration < MaxInlineDriverIterations;
@@ -418,18 +424,19 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
              << " changed=" << RoundChanged << "\n";
 
     bool AddedMonomorphicTargets = false;
+    bool NeedsMorePEA = false;
     if (RootFunction && InlinePEA == InlinePEAMode::Converged &&
         jeandle::getVMCallbacks()) {
       // Refine even if the inlinee exposed no calls: replacing an existing
       // receiver or a guard from the previous round can reveal another target.
-      TryEarlyPEA(Iteration);
+      NeedsMorePEA = TryEarlyPEA(Iteration);
       AddedMonomorphicTargets = Refine(Devirtualization);
       AddedMonomorphicTargets |= Refine(ProfileDevirt);
     } else if (InlineResult.ExposedNewCallSites) {
       AddedMonomorphicTargets = Refine(Devirtualization);
       AddedMonomorphicTargets |= Refine(ProfileDevirt);
     }
-    if (!AddedMonomorphicTargets) {
+    if (!AddedMonomorphicTargets && !NeedsMorePEA) {
       HitIterationLimit = false;
       break;
     }
