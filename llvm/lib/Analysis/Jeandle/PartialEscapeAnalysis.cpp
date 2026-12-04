@@ -10305,6 +10305,11 @@ void Analyzer::materializeAllVirtualOperands(Instruction *I) {
 }
 
 void Analyzer::materializeVirtualCallArgs(CallBase *CB) {
+  // TODO: Separate real-memory requirements from publication and monitor
+  // observability through a reusable call-effect contract. Non-publishing
+  // memory calls currently force local locks to be re-emitted. Keeping those
+  // locks elided requires deopt support for real owners and strict lock-order
+  // handling; nocapture alone is insufficient to justify it.
   // Materialize the virtual NON-BUNDLE inputs of the call, unconditionally
   // per argument. Bundle operands are frame state and are handled by
   // recordDeoptBundleMappings, which runs right after this in
