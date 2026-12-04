@@ -25,6 +25,7 @@
 #include "llvm/Transforms/Jeandle/JeandleInliner.h"
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
@@ -34,6 +35,7 @@
 #include "llvm/IR/Jeandle/VMCallbackLog.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
@@ -41,6 +43,7 @@
 #include "llvm/Transforms/Jeandle/CHADevirtualization.h"
 #include "llvm/Transforms/Jeandle/JavaOperationLower.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 #include "llvm/Transforms/Jeandle/ProfileDevirtualization.h"
 #include "llvm/Transforms/Jeandle/RecoverTypeInfo.h"
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
@@ -50,7 +53,9 @@
 #include "llvm/Transforms/Scalar/InstSimplifyPass.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
 
+#include <chrono>
 #include <utility>
 
 #define DEBUG_TYPE "jeandle-inline-driver"
@@ -60,6 +65,18 @@ using namespace llvm;
 using llvm::jeandle::getRootJavaMethodFunction;
 using llvm::jeandle::isJeandleJavaMethod;
 using llvm::jeandle::isRootJavaMethodFunction;
+
+namespace {
+enum class InlinePEAMode { Off, Converged };
+cl::opt<InlinePEAMode> InlinePEA(
+    "jeandle-inline-pea", cl::init(InlinePEAMode::Converged),
+    cl::desc("Experimental PEA feedback into Java inline"),
+    cl::values(clEnumValN(InlinePEAMode::Off, "off", "Original schedule"),
+               clEnumValN(InlinePEAMode::Converged, "converged",
+                          "Bounded PEA feedback before devirtualization")));
+cl::opt<unsigned> InlinePEABudget("jeandle-inline-pea-budget", cl::init(4));
+cl::opt<bool> TraceInlinePEA("jeandle-inline-pea-trace", cl::init(false));
+} // namespace
 
 static void eraseInlineScopeIDs(Function &RootFunction) {
   // inline-scope-id is private scheduling metadata produced and consumed only
@@ -171,7 +188,8 @@ static void updateDriverPreservedAnalyses(Module &M, ModuleAnalysisManager &MAM,
 }
 
 // Normal termination is controlled by VM inline policy, such as max inline
-// level, plus whether devirtualization exposes new monomorphic call sites.
+// level, plus whether devirtualization exposes new monomorphic call sites or
+// bounded early PEA has more iterations to run.
 // Keep a large hard cap here only as a last-resort guard against future
 // refinement passes accidentally creating a non-converging driver loop. It is
 // not a normal compile-time or inline-aggressiveness tuning knob; those should
@@ -225,6 +243,47 @@ static PreservedAnalyses runRootInstSimplify(Module &M,
   return RootPA;
 }
 
+static PreservedAnalyses runRootEarlyPEA(Module &M, ModuleAnalysisManager &MAM,
+                                         bool &ReachedIterationLimit) {
+  ReachedIterationLimit = false;
+  Function *Root = getRootJavaMethodFunction(M);
+  if (!Root)
+    return PreservedAnalyses::all();
+  auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+  FunctionPassManager FPM;
+  // Inline cleanup has already simplified the root. Only restore loop form
+  // before analysis; PEA canonicalizes again after each transform round.
+  FPM.addPass(LoopSimplifyPass());
+  FPM.addPass(PartialEscapeIterative(&ReachedIterationLimit));
+  auto PA = FPM.run(*Root, FAM);
+  PA.preserve<FunctionAnalysisManagerModuleProxy>();
+  PA.preserveSet<AllAnalysesOn<Function>>();
+  return PA;
+}
+
+static bool hasInlinePEAOpportunity(Function &F) {
+  bool HasAllocation = false;
+  bool HasInvocation = false;
+  for (Instruction &I : instructions(F)) {
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+      continue;
+    HasAllocation |= jeandle::pea::isJeandleAllocation(CB);
+    if (auto *II = dyn_cast<InvokeInst>(CB)) {
+      // Method-handle invokes can already be marked monomorphic while their
+      // actual target still depends on a stored MethodHandle or MemberName.
+      HasInvocation |= II->hasFnAttr(jeandle::Attribute::MhIntrinsicName) ||
+                       (!II->hasFnAttr(jeandle::Attribute::MonomorphicTarget) &&
+                        getJavaVirtualCallSite(*II).has_value());
+    }
+    if (HasAllocation && HasInvocation)
+      return true;
+  }
+  // Scalar replacement without another Java target belongs to late PEA,
+  // after the high-tier loop optimizations have exposed all allocations.
+  return false;
+}
+
 PreservedAnalyses JeandleInlineDriver::run(Module &M,
                                            ModuleAnalysisManager &MAM) {
   jeandle::registerInlineCalleeIRReplayMaterializer(
@@ -257,16 +316,65 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
   // Loop shape:
   //   1. Run one inline round. The round tags every newly exposed call site
   //      with inline-scope-id metadata.
-  //   2. Per-round cleanup (runRootInstSimplify): lower the phase-0 JavaOp
+  //   2. Per-round cleanup: lower the phase-0 JavaOp
   //      calls exposed by this round and simplify the root. Runs even when the
   //      round exposed no new *monomorphic* call sites, so a callee body that
   //      only brought in phase-0 JavaOp calls still gets them lowered.
-  //   3. If the inline round did not expose any new call sites, stop.
-  //   4. Run devirtualization refinement. It must propagate inline-scope-id
-  //      and deopt/BCI information when it clones or replaces calls.
-  //   5. If devirtualization preserved everything, it did not produce a new
-  //      MonomorphicTarget call site and the loop stops; otherwise rescan IR
-  //      in the next inline round.
+  //   3. In converged mode, expose virtual field values with bounded PEA
+  //      before static CHA, then clean up and refine CHA targets.
+  //   4. Run profile refinement after the PEA/CHA feedback. The next round
+  //      admits static and profile targets together in root IR order under
+  //      the VM's inline budgets. Rewrites retain inline-scope-id and
+  //      deopt/BCI information for that round.
+  //   5. Continue when refinement changes an invocation or early PEA hits
+  //      its inner cap with feedback budget and opportunities remaining;
+  //      rescan the root IR in the next inline round.
+  unsigned EarlyPEARuns = 0;
+  auto Refine = [&](auto &Pass) {
+    auto &FAM =
+        MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    PreservedAnalyses PA = Pass.run(*RootFunction, FAM);
+    bool Targets = !PA.areAllPreserved();
+    FAM.invalidate(*RootFunction, PA);
+    PA.preserveSet<AllAnalysesOn<Function>>();
+    PA.preserve<FunctionAnalysisManagerModuleProxy>();
+    updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(PA));
+    Changed |= Targets;
+    return Targets;
+  };
+  auto TryEarlyPEA = [&](unsigned Iteration) {
+    if (!RootFunction || InlinePEA == InlinePEAMode::Off ||
+        !jeandle::isPEAEnabled() ||
+        EarlyPEARuns >= std::min(InlinePEABudget.getValue(), 16u) ||
+        !hasInlinePEAOpportunity(*RootFunction))
+      return false;
+    ++EarlyPEARuns;
+    auto Start = std::chrono::steady_clock::now();
+    if (TraceInlinePEA)
+      errs() << "INLINE-PEA begin function=" << RootFunction->getName()
+             << " iteration=" << Iteration << " run=" << EarlyPEARuns << "\n";
+    bool ReachedIterationLimit = false;
+    auto PA = runRootEarlyPEA(M, MAM, ReachedIterationLimit);
+    bool PEAChanged = !PA.areAllPreserved();
+    Changed |= PEAChanged;
+    updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(PA));
+    if (PEAChanged) {
+      auto CleanupPA = runRootInstSimplify(M, MAM);
+      Changed |= !CleanupPA.areAllPreserved();
+      updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(CleanupPA));
+    }
+    if (TraceInlinePEA)
+      errs() << "INLINE-PEA end function=" << RootFunction->getName()
+             << " iteration=" << Iteration << " changed=" << PEAChanged
+             << " scopes=" << InlineScopes.size() << " us="
+             << std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - Start)
+                    .count()
+             << "\n";
+    return ReachedIterationLimit &&
+           EarlyPEARuns < std::min(InlinePEABudget.getValue(), 16u) &&
+           hasInlinePEAOpportunity(*RootFunction);
+  };
   bool HitIterationLimit = true;
   for (unsigned Iteration = 0; Iteration < MaxInlineDriverIterations;
        ++Iteration) {
@@ -310,34 +418,25 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
       updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(CleanupPA));
     }
 
-    if (!InlineResult.ExposedNewCallSites) {
-      HitIterationLimit = false;
-      break;
+    if (RootFunction && TraceInlinePEA && InlinePEA != InlinePEAMode::Off)
+      errs() << "INLINE-PEA round function=" << RootFunction->getName()
+             << " iteration=" << Iteration << " scopes=" << InlineScopes.size()
+             << " changed=" << RoundChanged << "\n";
+
+    bool AddedMonomorphicTargets = false;
+    bool NeedsMorePEA = false;
+    if (RootFunction && InlinePEA == InlinePEAMode::Converged &&
+        jeandle::getVMCallbacks()) {
+      // Refine even if the inlinee exposed no calls: replacing an existing
+      // receiver or a guard from the previous round can reveal another target.
+      NeedsMorePEA = TryEarlyPEA(Iteration);
+      AddedMonomorphicTargets = Refine(Devirtualization);
+      AddedMonomorphicTargets |= Refine(ProfileDevirt);
+    } else if (InlineResult.ExposedNewCallSites) {
+      AddedMonomorphicTargets = Refine(Devirtualization);
+      AddedMonomorphicTargets |= Refine(ProfileDevirt);
     }
-
-    FunctionAnalysisManager &FAM =
-        MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-    PreservedAnalyses DevirtPA = Devirtualization.run(*RootFunction, FAM);
-    // Invalidate analyses changed by CHA before profile devirtualization.
-    FAM.invalidate(*RootFunction, DevirtPA);
-    PreservedAnalyses ProfileDevirtPA = ProfileDevirt.run(*RootFunction, FAM);
-    bool AddedMonomorphicTargets =
-        !DevirtPA.areAllPreserved() || !ProfileDevirtPA.areAllPreserved();
-    Changed |= AddedMonomorphicTargets;
-    FAM.invalidate(*RootFunction, ProfileDevirtPA);
-    PreservedAnalyses DevirtModulePA = PreservedAnalyses::all();
-    DevirtModulePA.intersect(std::move(DevirtPA));
-    DevirtModulePA.intersect(std::move(ProfileDevirtPA));
-    DevirtModulePA.preserveSet<AllAnalysesOn<Function>>();
-    DevirtModulePA.preserve<FunctionAnalysisManagerModuleProxy>();
-    updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(DevirtModulePA));
-
-    // Devirtualization may rewrite the root IR and replace CallBase objects
-    // exposed by the inline round. Do not carry a cross-step worklist through
-    // this point; the next inline round rescans the root function and should
-    // read the preserved inline-scope-id metadata from surviving/generated call
-    // sites.
-    if (!AddedMonomorphicTargets) {
+    if (!AddedMonomorphicTargets && !NeedsMorePEA) {
       HitIterationLimit = false;
       break;
     }

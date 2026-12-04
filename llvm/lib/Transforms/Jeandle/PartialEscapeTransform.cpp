@@ -1575,6 +1575,8 @@ void jeandle::RewriteDeoptPoolEffect::apply(jeandle::TransformContext &Ctx) {
 
   CallBase *NewCB = CallBase::Create(
       CB, OperandBundleDef("deopt", *Serialized.Inputs), CB->getIterator());
+  if (MDNode *Scope = CB->getMetadata(jeandle::Metadata::InlineScopeID))
+    NewCB->setMetadata(jeandle::Metadata::InlineScopeID, Scope);
   NewCB->takeName(CB);
   CB->replaceAllUsesWith(NewCB);
   CB->eraseFromParent();

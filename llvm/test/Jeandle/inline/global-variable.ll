@@ -20,6 +20,8 @@ attributes #1 = { "java-method"="101" }
 attributes #2 = { "monomorphic-target" }
 
 !java-method-compilation = !{}
+!static-call-patch-size = !{!0}
+!0 = !{i32 5}
 
 ; CHECK: @inline.global = private global i32 41
 ; CHECK-LABEL: define hotspotcc i32 @root(
