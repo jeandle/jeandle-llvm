@@ -285,11 +285,12 @@ exit:
 
 define i32 @profiled_short(ptr addrspace(1) noundef nonnull %a, i32 noundef %end, i32 noundef %offset) {
 ; CHECK-LABEL: define i32 @profiled_short(
-; CHECK-NOT: affine.fast
-; CHECK: %ok = icmp ult
+; CHECK: affine.fast
+; CHECK: %ok.affine.slow = icmp ult
+; CHECK: loop:
+; CHECK: br i1 true
 ; FULL-LABEL: define i32 @profiled_short(
-; FULL-NOT: affine.slow
-; FULL: ret i32
+; FULL: br i1 {{.*}}, label %{{.*}}, label %{{.*}}affine.slow
 entry:
   %length = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
   %enter = icmp slt i32 %end, 0

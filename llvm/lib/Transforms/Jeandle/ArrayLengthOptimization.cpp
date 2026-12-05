@@ -30,6 +30,7 @@
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Transforms/Jeandle/CheckFacts.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
@@ -51,22 +52,6 @@ static CallInst *getArrayLength(Instruction &I) {
   return CI;
 }
 
-static Value *getArrayIdentity(Value *V) {
-  for (unsigned Depth = 0; Depth != 16; ++Depth) {
-    Value *Input = nullptr;
-    if (auto *FI = dyn_cast<FreezeInst>(V)) {
-      if (jeandle::isProvenDefined(FI->getOperand(0)))
-        Input = FI->getOperand(0);
-    } else {
-      Input = jeandle::getJavaIdentityInput(V);
-    }
-    if (!Input || Input == V || Input->getType() != V->getType())
-      break;
-    V = Input;
-  }
-  return V;
-}
-
 // Length belongs to the array's identity, not its mutable element storage.
 // Keeping this fact at the JavaOp level avoids overstating the lifetime of
 // raw header memory with invariant.load metadata.
@@ -77,6 +62,10 @@ class LengthCSE {
   AssumptionCache &AC;
   unsigned MergeAttempts = 0;
   std::optional<bool> ReducibleCFG;
+
+  Value *getArrayIdentity(Value *V, Instruction *Point) {
+    return jeandle::checkArrayIdentity(V, Point, DT, AC);
+  }
 
   struct LengthExpr {
     Value *Length;
@@ -172,7 +161,7 @@ class LengthCSE {
     SmallPtrSet<Loop *, 4> CarrierLoops;
     while (!Pending.empty()) {
       auto [V, Depth] = Pending.pop_back_val();
-      V = getArrayIdentity(V);
+      V = getArrayIdentity(V, Use);
       if (!Visited.insert(V).second)
         continue;
       if (!Budget || Visited.size() > 64 || Depth == 16)
@@ -225,7 +214,7 @@ class LengthCSE {
     if (!Budget || Depth == 16 || Exprs.size() >= 64)
       return std::nullopt;
     --Budget;
-    Array = getArrayIdentity(Array);
+    Array = getArrayIdentity(Array, Use);
     if (Value *Length = Available.lookup(Array)) {
       Exprs.push_back({Length});
       return Exprs.size() - 1;
@@ -277,7 +266,8 @@ class LengthCSE {
     // can still be translated when they carry a receiver out of a loop.
     if (LI.isLoopHeader(BB))
       return nullptr;
-    return getArrayIdentity(PN->getIncomingValueForBlock(Pred));
+    return getArrayIdentity(PN->getIncomingValueForBlock(Pred),
+                            Pred->getTerminator());
   }
 
   // Certify the complete backward slice before SSAUpdater can insert PHIs.
@@ -332,7 +322,7 @@ class LengthCSE {
         Value *Operand = CI->getArgOperand(0);
         if ((CI->paramHasAttr(0, Attribute::NoUndef) ||
              jeandle::isProvenDefined(Operand)) &&
-            getArrayIdentity(Operand) == Receiver) {
+            getArrayIdentity(Operand, CI) == Receiver) {
           Length = CI;
           break;
         }
@@ -381,7 +371,7 @@ public:
       if (!CI->paramHasAttr(0, Attribute::NoUndef) &&
           !jeandle::isProvenDefined(Operand))
         continue;
-      Value *Array = getArrayIdentity(Operand);
+      Value *Array = getArrayIdentity(Operand, CI);
       Value *Earlier = Available.lookup(Array);
       if (!Earlier && MergeAttempts++ < 128) {
         Earlier = relatedLength(CI, Array);
@@ -422,23 +412,19 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
     BasicBlock *Preheader = L->getLoopPreheader();
     if (!Preheader)
       continue;
-    ICFLoopSafetyInfo Safety;
-    Safety.computeLoopSafetyInfo(L);
     Instruction *InsertPt = Preheader->getTerminator();
-    SimplifyQuery Q(F.getDataLayout(), &DT, &AC, InsertPt);
     for (BasicBlock *BB : L->blocks()) {
       for (Instruction &I : make_early_inc_range(*BB)) {
         CallInst *CI = getArrayLength(I);
         if (!CI)
           continue;
         Value *Array = CI->getArgOperand(0);
-        if (!L->isLoopInvariant(Array) || !isKnownNonZero(Array, Q) ||
-            !isGuaranteedNotToBeUndefOrPoison(Array, &AC, InsertPt, &DT) ||
-            !Safety.isGuaranteedToExecute(*CI, &DT, L))
+        if (!L->isLoopInvariant(Array) ||
+            !jeandle::knownDefinedNonNull(Array, InsertPt, DT, AC, LI))
           continue;
-        // Must-execute prevents speculative header reads on paths where the
-        // operand has not yet been established to denote a live array.
-        Safety.removeInstruction(CI);
+        // This JavaOp's receiver denotes a live Java array. On the proven
+        // defined, nonnull entry, reading its immutable header cannot throw,
+        // even if an earlier call prevents the original access from executing.
         CI->moveBefore(InsertPt->getIterator());
         Changed = true;
       }

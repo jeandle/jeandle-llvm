@@ -21,11 +21,19 @@ public:
 };
 
 class CheckOptimization : public PassInfoMixin<CheckOptimization> {
+  bool Late;
+
 public:
+  explicit CheckOptimization(bool Late = false) : Late(Late) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
 };
 
 class NullCheckElimination : public PassInfoMixin<NullCheckElimination> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
+
+class CheckLoopUnrollPolicy : public PassInfoMixin<CheckLoopUnrollPolicy> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
 };

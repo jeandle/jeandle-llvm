@@ -11,8 +11,11 @@
 #include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/InstructionSimplify.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -26,8 +29,10 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
+#include "llvm/Transforms/Jeandle/CheckFacts.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -47,7 +52,7 @@ static cl::opt<bool> WidenCheckedIndices(
 
 static cl::opt<unsigned> MinVersionedTripCount(
     "jeandle-affine-min-trip-count", cl::init(10), cl::Hidden,
-    cl::desc("Minimum estimated loop trips for affine check versioning"));
+    cl::desc("Trip estimate below which affine guards require cost justification"));
 
 namespace {
 
@@ -615,12 +620,6 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   if (L->getLoopLatch()->getTerminator()->getMetadata(
           "loop_constrainer.loop.clone"))
     return std::nullopt;
-  // Like IRCE, avoid paying for entry predicates and a cloned fallback when
-  // profile already predicts too few iterations to amortize that work.
-  if (auto Trips = getLoopEstimatedTripCount(L))
-    if (*Trips < MinVersionedTripCount)
-      return Miss("TripCount",
-                  "estimated trip count is too small for loop versioning");
   unsigned Size = 0;
   for (BasicBlock *BB : L->blocks()) {
     if (BB->isEHPad() || BB->hasAddressTaken())
@@ -761,13 +760,40 @@ void widenCheckedIndexUses(const VersionPlan &Plan,
   }
 }
 
-void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
-                  LoopInfo &LI, AssumptionCache &AC) {
+void removeProvedConditions(const VersionPlan &Plan) {
+  for (const CheckCondition &Condition : Plan.Conditions) {
+    DenseMap<Value *, Value *> Replacements;
+    for (const RangeCheck &Check : Plan.Checks)
+      Replacements[Check.Condition] =
+          ConstantInt::getBool(Plan.IV->getContext(), Check.SuccessOnTrue);
+    // Rebuild only the branch's boolean expression. Other uses, including
+    // shared conditions and deopt operands, keep their original values.
+    for (Instruction *I : Condition.Nodes) {
+      if (none_of(I->operands(),
+                  [&](Value *V) { return Replacements.contains(V); }))
+        continue;
+      Instruction *Copy = I->clone();
+      Copy->setName(I->getName() + ".affine");
+      for (Use &U : Copy->operands())
+        if (auto It = Replacements.find(U.get()); It != Replacements.end())
+          U.set(It->second);
+      Copy->insertBefore(Condition.Branch->getIterator());
+      Replacements[I] = Copy;
+    }
+    if (auto It = Replacements.find(Condition.Branch->getCondition());
+        It != Replacements.end())
+      Condition.Branch->setCondition(It->second);
+  }
+}
+
+bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
+                  LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
+                  OptimizationRemarkEmitter &ORE) {
   Loop *L = Plan.L;
   BasicBlock *CheckBB = L->getLoopPreheader();
-  CheckBB->setName(L->getHeader()->getName() + ".affine.check");
   Instruction *At = CheckBB->getTerminator();
   SCEVExpander Expander(SE, "affine.start");
+  SCEVExpanderCleaner Cleaner(Expander);
   SmallVector<ExpandedRange, 4> Ranges;
   for (const RangeCheck &Check : Plan.Checks) {
     if (any_of(Ranges, [&](const ExpandedRange &R) {
@@ -788,7 +814,15 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   bool CheckMin, CheckMax;
   unsigned Bits = getGuardWidth(Plan, Ranges, Q, CheckMin, CheckMax);
   IntegerType *Wide = IntegerType::get(At->getContext(), Bits);
-  IRBuilder<> B(At);
+  // Build entry arithmetic without changing the CFG. A short candidate may
+  // discard both this block and all speculative SCEV expansion.
+  BasicBlock *GuardBB = BasicBlock::Create(At->getContext(), "",
+                                         CheckBB->getParent());
+  auto RemoveGuard = make_scope_exit([&] {
+    GuardBB->dropAllReferences();
+    GuardBB->eraseFromParent();
+  });
+  IRBuilder<> B(GuardBB);
   bool Signed = !ICmpInst::isUnsigned(Plan.Predicate);
   bool Increasing = !Plan.Step.isNegative();
   Value *Init = B.CreateIntCast(Plan.Init, Wide, Signed, "affine.init");
@@ -798,9 +832,19 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   APInt Step = Plan.Step.sextOrTrunc(Bits);
   APInt AbsStep = Increasing ? Step : -Step;
   Value *Stride = ConstantInt::get(Wide, AbsStep);
-  Value *Nonnegative = B.CreateSelect(
-      B.CreateICmpSGT(Distance, B.getIntN(Wide->getBitWidth(), 0)), Distance,
-      ConstantInt::get(Wide, 0));
+  // A dominating original entry test also proves a positive strict distance
+  // (or a nonnegative inclusive distance) in the mathematical guard domain.
+  // Rotated loops without that proof still require their one-trip minimum.
+  bool EntryInRange =
+      Plan.Predicate != ICmpInst::ICMP_NE &&
+      SE.isLoopEntryGuardedByCond(L, Plan.Predicate, SE.getSCEV(Plan.Init),
+                                  SE.getSCEV(Plan.Limit));
+  Value *Nonnegative =
+      EntryInRange
+          ? Distance
+          : B.CreateSelect(
+                B.CreateICmpSGT(Distance, B.getIntN(Wide->getBitWidth(), 0)),
+                Distance, ConstantInt::get(Wide, 0));
   Value *Guard = B.getTrue();
   Value *Trips = nullptr;
   if (Plan.Predicate == ICmpInst::ICMP_NE) {
@@ -819,8 +863,9 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
       Trips = B.CreateAdd(Trips, ConstantInt::get(Wide, 1));
     // Rotated loops execute at least one iteration even if their initial
     // value already lies beyond the latch limit.
-    Trips = B.CreateSelect(B.CreateICmpEQ(Trips, ConstantInt::get(Wide, 0)),
-                           ConstantInt::get(Wide, 1), Trips);
+    if (!EntryInRange)
+      Trips = B.CreateSelect(B.CreateICmpEQ(Trips, ConstantInt::get(Wide, 0)),
+                             ConstantInt::get(Wide, 1), Trips);
   }
   if (CheckMin || CheckMax) {
     Value *Next = B.CreateAdd(
@@ -848,8 +893,28 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     const ExpandedRange &R = *G.Min;
     Value *&Advance = Advances[R.Check->Step];
     if (!Advance) {
-      Value *IndexStep = B.CreateIntCast(R.Step, Wide, true, "affine.step");
-      Advance = B.CreateMul(LastIteration, IndexStep, "affine.advance");
+      auto *IndexStep = dyn_cast<SCEVConstant>(R.Check->Step);
+      if (EntryInRange && AbsStep.isPowerOf2() && !AbsStep.isOne() &&
+          IndexStep &&
+          IndexStep->getAPInt().sext(128) == Plan.Step.sext(128)) {
+        // Cancel the trip-count division against the equal power-of-two
+        // index step. Rounding in the mathematical guard domain preserves
+        // the exact endpoint, including non-divisible strict distances.
+        bool Inclusive = isInclusive(Plan.Predicate);
+        Value *Rounded = Increasing
+                             ? (Inclusive ? Distance
+                                          : B.CreateSub(Distance,
+                                                        ConstantInt::get(Wide, 1)))
+                             : B.CreateAdd(
+                                   B.CreateSub(Limit, Init),
+                                   ConstantInt::get(
+                                       Wide, Inclusive ? AbsStep - 1 : AbsStep));
+        Advance = B.CreateAnd(Rounded, ConstantInt::get(Wide, -AbsStep),
+                              "affine.advance");
+      } else {
+        Value *Step = B.CreateIntCast(R.Step, Wide, true, "affine.step");
+        Advance = B.CreateMul(LastIteration, Step, "affine.advance");
+      }
     }
     Value *First = B.CreateIntCast(R.First, Wide, true, "affine.first");
     Value *Last = B.CreateAdd(First, Advance, "affine.last");
@@ -873,6 +938,107 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     Guard = B.CreateAnd(Guard, Safe, "affine.safe");
   }
 
+  WeakTrackingVH Result(Guard);
+  for (Instruction &I : make_early_inc_range(*GuardBB))
+    if (Value *V = simplifyInstruction(&I, Q)) {
+      I.replaceAllUsesWith(V);
+      I.eraseFromParent();
+    }
+  Guard = Result;
+  if (auto *C = dyn_cast<ConstantInt>(Guard)) {
+    // A failed proof needs no clone. A constant successful proof needs no
+    // fallback, entry branch, or speculative arithmetic.
+    if (C->isZero())
+      return false;
+    removeProvedConditions(Plan);
+    return true;
+  }
+  if (auto Trips = getLoopEstimatedTripCount(L)) {
+    if (*Trips < MinVersionedTripCount) {
+      constexpr auto Kind = TargetTransformInfo::TCK_RecipThroughput;
+      InstructionCost EntryCost = TTI.getCFInstrCost(Instruction::Br, Kind);
+      SmallPtrSet<Instruction *, 32> EntryNodes;
+      SmallVector<Value *, 32> Work{Guard};
+      for (Instruction *I : Expander.getAllInsertedInstructions())
+        Work.push_back(I);
+      while (!Work.empty()) {
+        auto *I = dyn_cast<Instruction>(Work.pop_back_val());
+        if (!I || (I->getParent() != GuardBB &&
+                   !Expander.isInsertedInstruction(I)) ||
+            !EntryNodes.insert(I).second)
+          continue;
+        EntryCost += TTI.getInstructionCost(I, Kind);
+        append_range(Work, I->operand_values());
+      }
+      // Count only instructions whose entire use slice is removed. Mixed
+      // boolean conditions and comparisons also used by state remain charged
+      // to the loop, rather than overstating the benefit of versioning.
+      SmallPtrSet<Instruction *, 32> Removed;
+      for (const CheckCondition &Condition : Plan.Conditions) {
+        Removed.insert(Condition.Branch);
+        for (Instruction *I : Condition.Nodes)
+          Removed.insert(I);
+      }
+      bool Pruned;
+      do {
+        Pruned = false;
+        for (Instruction *I : SmallVector<Instruction *, 32>(Removed.begin(),
+                                                            Removed.end()))
+          if (!I->isTerminator() &&
+              any_of(I->users(), [&](User *U) {
+                return !Removed.contains(dyn_cast<Instruction>(U));
+              })) {
+            Removed.erase(I);
+            Pruned = true;
+          }
+      } while (Pruned);
+      SmallPtrSet<Value *, 16> Proved;
+      for (const RangeCheck &Check : Plan.Checks)
+        Proved.insert(Check.Condition);
+      InstructionCost IterationSavings = 0;
+      for (const CheckCondition &Condition : Plan.Conditions) {
+        for (Instruction *I : Condition.Nodes)
+          if (all_of(I->operand_values(), [&](Value *V) {
+                return isa<ConstantInt>(V) || Proved.contains(V);
+              }))
+            Proved.insert(I);
+        if (Proved.contains(Condition.Branch->getCondition()))
+          IterationSavings +=
+              TTI.getInstructionCost(Condition.Branch, Kind);
+      }
+      SmallPtrSet<ICmpInst *, 8> Counted;
+      for (const RangeCheck &Check : Plan.Checks)
+        if (Counted.insert(Check.Condition).second &&
+            all_of(Check.Condition->users(), [&](User *U) {
+              return Removed.contains(dyn_cast<Instruction>(U));
+            }))
+          IterationSavings += TTI.getInstructionCost(Check.Condition, Kind);
+      if (!EntryCost.isValid() || !IterationSavings.isValid() ||
+          IterationSavings <= 0 ||
+          EntryCost > IterationSavings * *Trips) {
+        emitMissed(ORE, L, "EntryCost",
+                   "entry guard cost is not amortized by the estimated trip "
+                   "count");
+        return false;
+      }
+      ORE.emit([&] {
+        return OptimizationRemark("jeandle-affine-check-versioning", "ShortGuard",
+                                  At)
+               << "short affine guard entry cost "
+               << ore::NV("EntryCost", EntryCost.getValue())
+               << " amortized by " << ore::NV("TripCount", *Trips)
+               << " trips saving "
+               << ore::NV("IterationSavings", IterationSavings.getValue())
+               << " per iteration";
+      });
+    }
+  }
+  Cleaner.markResultUsed();
+  CheckBB->splice(At->getIterator(), GuardBB);
+  RemoveGuard.release();
+  GuardBB->eraseFromParent();
+  CheckBB->setName(L->getHeader()->getName() + ".affine.check");
+
   BasicBlock *FastPH = SplitBlock(CheckBB, At, &DT, &LI, nullptr,
                                   L->getHeader()->getName() + ".affine.fast");
   ValueToValueMapTy VMap;
@@ -892,34 +1058,13 @@ void applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   OldTerm->eraseFromParent();
   if (WidenCheckedIndices)
     widenCheckedIndexUses(Plan, Ranges, SE);
-  for (const CheckCondition &Condition : Plan.Conditions) {
-    DenseMap<Value *, Value *> Replacements;
-    for (const RangeCheck &Check : Plan.Checks)
-      Replacements[Check.Condition] =
-          ConstantInt::getBool(At->getContext(), Check.SuccessOnTrue);
-    // Rebuild only the branch's boolean expression. Other uses, including
-    // shared conditions and deopt operands, keep their original values.
-    for (Instruction *I : Condition.Nodes) {
-      if (none_of(I->operands(),
-                  [&](Value *V) { return Replacements.contains(V); }))
-        continue;
-      Instruction *Copy = I->clone();
-      Copy->setName(I->getName() + ".affine");
-      for (Use &U : Copy->operands())
-        if (auto It = Replacements.find(U.get()); It != Replacements.end())
-          U.set(It->second);
-      Copy->insertBefore(Condition.Branch->getIterator());
-      Replacements[I] = Copy;
-    }
-    if (auto It = Replacements.find(Condition.Branch->getCondition());
-        It != Replacements.end())
-      Condition.Branch->setCondition(It->second);
-  }
+  removeProvedConditions(Plan);
   addStringMetadataToLoop(L, VersionedMD, 1);
   addStringMetadataToLoop(Slow, VersionedMD, 1);
   DT.recalculate(*L->getHeader()->getParent());
   formDedicatedExitBlocks(L, &DT, &LI, nullptr, true);
   formDedicatedExitBlocks(Slow, &DT, &LI, nullptr, true);
+  return true;
 }
 
 } // namespace
@@ -931,20 +1076,24 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
-  bool Changed = false;
+  bool Changed = jeandle::foldResidualCheckFacts(F, FAM);
+  if (Changed)
+    FAM.invalidate(F, PreservedAnalyses::none());
   for (unsigned Versions = 0; Versions != 4; ++Versions) {
     auto &LI = FAM.getResult<LoopAnalysis>(F);
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
     auto &AC = FAM.getResult<AssumptionAnalysis>(F);
     auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
+    auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
     bool Versioned = false;
     SmallVector<Loop *, 8> Loops = LI.getLoopsInPreorder();
     for (Loop *L : reverse(Loops)) {
       auto Plan = planVersion(L, SE, DT, AC, ORE);
       if (!Plan)
         continue;
-      applyVersion(*Plan, SE, DT, LI, AC);
+      if (!applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE))
+        continue;
       // All loop/SCEV/MemorySSA caches must be refreshed before planning a
       // different source loop. No analysis from this iteration is read again.
       FAM.invalidate(F, PreservedAnalyses::none());

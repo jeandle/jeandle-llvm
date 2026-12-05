@@ -1,0 +1,5 @@
+; RUN: %python %S/Inputs/check-facts-range-budget.py > %t.ll
+; RUN: opt -passes=jeandle-check-optimization -verify-each -pass-remarks=jeandle-check-facts -pass-remarks-missed=jeandle-check-facts -disable-output %t.ll 2>&1 | FileCheck %s
+; CHECK-NOT: proved unsigned range
+; CHECK: retained range check: budget
+; CHECK-NOT: proved unsigned range

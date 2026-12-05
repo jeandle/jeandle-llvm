@@ -3,6 +3,34 @@
 declare i32 @jeandle.arraylength(ptr addrspace(1)) nounwind
 declare void @opaque(ptr addrspace(1))
 
+; A defined nonnull Java array has an immutable, safe-to-read length even
+; when a preceding Java call does not return or the access is conditional.
+define i32 @conditional_safe_header(ptr addrspace(1) noundef nonnull %a, i32 %n, i1 %use) {
+; CHECK-LABEL: define i32 @conditional_safe_header(
+; CHECK: entry:
+; CHECK-NEXT: %length = call i32 @jeandle.arraylength
+; CHECK-NEXT: br label %loop
+; CHECK: read:
+; CHECK-NEXT: call void @opaque
+; CHECK-NOT: call i32 @jeandle.arraylength
+; CHECK: ret i32
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [0, %entry], [%next, %latch]
+  br i1 %use, label %read, label %latch
+read:
+  call void @opaque(ptr addrspace(1) %a)
+  %length = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %latch
+latch:
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i32 %next
+}
+
 ; Array elements and unknown Java calls cannot change an array's length.
 define i32 @cross_call(ptr addrspace(1) noundef %a) {
 ; CHECK-LABEL: define i32 @cross_call(
@@ -142,13 +170,15 @@ exit:
   ret void
 }
 
-; A non-null address is not proof that an unexecuted read is safe.
+; The Java heap receiver contract plus defined nonnull entry permits a
+; conditional immutable header read before the loop.
 define void @conditional_nonnull(ptr addrspace(1) noundef nonnull %a, i1 %access) {
 ; CHECK-LABEL: define void @conditional_nonnull(
 ; CHECK: entry:
+; CHECK-NEXT: %length = call i32 @jeandle.arraylength
 ; CHECK-NEXT: br label %loop
 ; CHECK: read:
-; CHECK-NEXT: %length = call i32 @jeandle.arraylength
+; CHECK-NEXT: br label %loop
 entry:
   br label %loop
 loop:

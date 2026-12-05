@@ -14,9 +14,11 @@
 #include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
+#include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Jeandle/BitShuffleFolding.h"
 #include "llvm/Transforms/Jeandle/CHADevirtualization.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
+#include "llvm/Transforms/Jeandle/CheckReadiness.h"
 #include "llvm/Transforms/Jeandle/CopySignStoreLowering.h"
 #include "llvm/Transforms/Jeandle/CopySpecialization.h"
 #include "llvm/Transforms/Jeandle/ExpandNarrowOopCast.h"
@@ -210,6 +212,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(RepeatedConstantFolding()));
   // ==== PEA segment ====
   PM.addPass(createModuleToFunctionPassAdaptor(JavaOpLengthFolding()));
+  PM.addPass(createModuleToFunctionPassAdaptor(LoopCheckAnchorMaintenance()));
   PM.addPass(createModuleToFunctionPassAdaptor(ArrayLengthOptimization()));
   // Everything below up to InsertGCBarriers exists to serve PEA: the
   // high-tier loop-optimization cluster that exposes virtualization
@@ -239,6 +242,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     // estimates body cost; dead bounds-check blocks can otherwise hide a
     // profitable full unroll from the high-tier cluster.
     PrePEAHighTier.addPass(InstCombinePass());
+    PrePEAHighTier.addPass(LoopCheckAnchorMaintenance());
     PrePEAHighTier.addPass(CheckPreparation());
     PrePEAHighTier.addPass(SimplifyCFGPass());
     // Re-establish the canonical loop form; the inline driver may have
@@ -256,26 +260,27 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
       // Keep modular index math narrow until the general O3 pipeline.
       // Early widening can hide the outer SSA values used by versioning.
       CanonicalizeLPM.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
-      CanonicalizeLPM.addPass(LoopDeletionPass());
+
       PrePEAHighTier.addPass(
           createFunctionToLoopPassAdaptor(std::move(CanonicalizeLPM)));
     }
+    PrePEAHighTier.addPass(LoopCheckAnchorMaintenance());
+    PrePEAHighTier.addPass(SimplifyCFGPass());
+    PrePEAHighTier.addPass(LoopSimplifyPass());
+    PrePEAHighTier.addPass(LCSSAPass());
+    PrePEAHighTier.addPass(ArrayLengthOptimization());
+    PrePEAHighTier.addPass(createFunctionToLoopPassAdaptor(LoopDeletionPass()));
     // Aggressive full-unroll-only: OptLevel=3 raises the cost threshold to
     // unroll-threshold-aggressive (300, boostable to 400%). Partial,
     // runtime, and upper-bound unrolling are disabled; peeling stays at the
     // default policy (it peels a few iterations off loops that resist full
     // unrolling, exposing straight-line allocations to PEA).
-    PrePEAHighTier.addPass(PrePEAAllocationUnrollHints());
-    PrePEAHighTier.addPass(LoopUnrollPass(
-        LoopUnrollOptions(/*OptLevel=*/3)
-            .setPartial(false)
-            .setRuntime(false)
-            .setUpperBound(false)
-            .setFullUnrollMaxCount(getPrePEAFullUnrollMaxCount())));
+    PrePEAHighTier.addPass(PrePEAFullUnroll());
     PrePEAHighTier.addPass(createFunctionToLoopPassAdaptor(
         SimpleLoopUnswitchPass(/*NonTrivial=*/true)));
     PrePEAHighTier.addPass(InstCombinePass());
     PrePEAHighTier.addPass(GVNPass());
+    PrePEAHighTier.addPass(LoopCheckAnchorMaintenance());
     PrePEAHighTier.addPass(CheckPreparation());
     PrePEAHighTier.addPass(SimplifyCFGPass());
     PM.addPass(createModuleToFunctionPassAdaptor(std::move(PrePEAHighTier)));
@@ -389,6 +394,11 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   if (StripMiningEnabled)
     addStripMiningPasses(PM, DeferEmptyLoopDeletion);
 
+  // Counted-poll removal can make a reloaded array receiver invariant. Revisit
+  // the high-level length identity before lowering and runtime unrolling hide
+  // the newly redundant range checks.
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization(true)));
+
   // TODO: InsertGCBarriers currently inserts high-level barrier calls before
   // O3 because it cannot handle O3 generated memory intrinsics and vector
   // instructions. But the uninlined barrier calls can still block useful
@@ -410,6 +420,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // Keep round semantic until inlining and high-tier propagation have exposed
   // exact integer inputs; unfold the remaining calls before general O3.
   PM.addPass(createModuleToFunctionPassAdaptor(NumericIntrinsicFoldingPass()));
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckLoopUnrollPolicy()));
   PM.addPass(JavaOperationLower(1));
   PM.addPass(std::move(PB.buildPerModuleDefaultPipeline(Level)));
   // Second LibmIdentityFolding run: catch dpow exponents the O3 pipeline
@@ -432,6 +443,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // edge-sensitive PHI reasoning can remove repeated checks before relocation.
   PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckReadiness()));
   PM.addPass(RewriteStatepointsForGC());
   PM.addPass(createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
   // Phase 9 is reserved for JavaOps that must be lowered after O3/RS4GC.

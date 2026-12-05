@@ -108,7 +108,6 @@ define i64 @narrow_inputs(i32 noundef range(i32 1, 65) %end, i32 noundef range(i
 ; CHECK-NOT: i128
 ; CHECK: mul i32
 ; CHECK: icmp ult i32 {{.*}}, 1024
-; CHECK: icmp ult i32 {{.*}}, 1024
 ; CHECK: br i1 {{.*}}, label %loop.affine.fast, label %{{.*}}affine.slow
 entry:
   br label %loop

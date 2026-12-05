@@ -1,7 +1,11 @@
 add_llvm_component_library(LLVMJeandleTransforms
   AffineCheckVersioning.cpp
   ArrayLengthOptimization.cpp
+  CheckFacts.cpp
   CheckOptimization.cpp
+  ConstrainedMainChecks.cpp
+  CheckReadiness.cpp
+  LoopCheckAnchors.cpp
   BitShuffleFolding.cpp
   CopySignStoreLowering.cpp
   CopySpecialization.cpp
@@ -10,6 +14,7 @@ add_llvm_component_library(LLVMJeandleTransforms
   ConstantFieldFolding.cpp
   ExpandNarrowOopCast.cpp
   InsertGCBarriers.cpp
+  InvariantTypeCheckOptimization.cpp
   JavaOperationDeletion.cpp
   JavaOperationLower.cpp
   JavaOpLengthFolding.cpp
