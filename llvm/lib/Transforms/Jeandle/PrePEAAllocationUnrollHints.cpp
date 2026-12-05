@@ -9,7 +9,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/PrePEAAllocationUnrollHints.h"
-#include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -24,6 +23,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/UnrollLoop.h"
@@ -31,7 +31,7 @@
 namespace llvm::jeandle {
 
 struct PrePEAUnrollBudget {
-  uint64_t Cost = 4096;
+  uint64_t Cost = PrePEAFullUnrollFunctionBudget;
   uint64_t Instructions = 4096;
   uint64_t StateOperands = 16384;
 };
@@ -54,7 +54,6 @@ unsigned getPrePEAFullUnrollMaxCount() {
 // The standard unroller retains ownership of legality and transformation.
 PreservedAnalyses
 PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
-  constexpr uint64_t MaxLoopCost = 1024;
   PrePEAUnrollBudget LocalBudget;
   PrePEAUnrollBudget &Remaining = Budget ? *Budget : LocalBudget;
   auto &LI = FAM.getResult<LoopAnalysis>(F);
@@ -114,7 +113,8 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
         Cost.NumInlineCandidates || Cost.getRolledLoopSize() < UP.BEInsns)
       continue;
     uint64_t UnrolledCost = Cost.getUnrolledLoopSize(UP, Count);
-    if (UnrolledCost <= UP.Threshold || UnrolledCost > MaxLoopCost ||
+    if (UnrolledCost <= UP.Threshold ||
+        UnrolledCost > PrePEAFullUnrollLoopBudget ||
         UnrolledCost > Remaining.Cost)
       continue;
     bool MarkerPolicy = false;
@@ -187,8 +187,8 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
                     MDString::get(F.getContext(), "llvm.loop.unroll.full")));
     if (MarkerPolicy && !HasArrayAccess)
       LoopMetadata.push_back(MDNode::get(
-          F.getContext(), MDString::get(F.getContext(),
-                                       "jeandle.loop.anchor.unroll-hint")));
+          F.getContext(),
+          MDString::get(F.getContext(), "jeandle.loop.anchor.unroll-hint")));
     MDNode *LoopID = MDNode::getDistinct(F.getContext(), LoopMetadata);
     LoopID->replaceOperandWith(0, LoopID);
     L->setLoopID(LoopID);
@@ -206,7 +206,7 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
 }
 
 PreservedAnalyses PrePEAFullUnroll::run(Function &F,
-                                       FunctionAnalysisManager &FAM) {
+                                        FunctionAnalysisManager &FAM) {
   PrePEAUnrollBudget Budget;
   PreservedAnalyses Result = PreservedAnalyses::all();
   unsigned PreviousLoops =
@@ -236,8 +236,8 @@ PreservedAnalyses PrePEAFullUnroll::run(Function &F,
 }
 
 // A refused one-time hint must not change the later general O3 policy.
-PreservedAnalyses PrePEAAnchorUnrollHintCleanup::run(
-    Function &F, FunctionAnalysisManager &FAM) {
+PreservedAnalyses
+PrePEAAnchorUnrollHintCleanup::run(Function &F, FunctionAnalysisManager &FAM) {
   bool Changed = false;
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   for (Loop *L : LI.getLoopsInPreorder()) {
@@ -248,7 +248,8 @@ PreservedAnalyses PrePEAAnchorUnrollHintCleanup::run(
     for (unsigned I = 1; I < ID->getNumOperands(); ++I) {
       auto *Node = dyn_cast<MDNode>(ID->getOperand(I));
       auto *Name = Node && Node->getNumOperands()
-                       ? dyn_cast<MDString>(Node->getOperand(0)) : nullptr;
+                       ? dyn_cast<MDString>(Node->getOperand(0))
+                       : nullptr;
       if (Name && (Name->getString() == "llvm.loop.unroll.full" ||
                    Name->getString() == "jeandle.loop.anchor.unroll-hint"))
         continue;

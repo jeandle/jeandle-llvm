@@ -19,6 +19,8 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -28,12 +30,15 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/CharacterIntrinsics.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/StringIntrinsics.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <limits>
@@ -41,6 +46,90 @@
 using namespace llvm;
 
 namespace llvm::jeandle::pea {
+
+static cl::opt<unsigned> MaximumEscapeAnalysisArrayLength(
+    "jeandle-pea-max-array-length", cl::init(128), cl::Hidden,
+    cl::desc("PEA: cap on array length eligible for virtualization. "
+             "Larger arrays bypass PEA. Default 128."));
+
+bool hasNonEscapingLocalArray(Value *Array, const LoopInfo &LI,
+                              unsigned MaxLength, unsigned MaxUsesToExplore,
+                              bool RequireScalarAccesses) {
+  struct ArrayCaptureTracker : CaptureTracker {
+    const DataLayout &DL;
+    bool RequireScalarAccesses;
+    bool Captured = false;
+    ArrayCaptureTracker(const DataLayout &DL, bool RequireScalarAccesses)
+        : DL(DL), RequireScalarAccesses(RequireScalarAccesses) {}
+    void tooManyUses() override { Captured = true; }
+    bool shouldExplore(const Use *U) override {
+      // PEA resolves allocation identity comparisons without observing the
+      // contents. LLVM capture tracking also counts their address bits.
+      if (auto *Cmp = dyn_cast<ICmpInst>(U->getUser()))
+        if (Cmp->isEquality())
+          return false;
+      Value *Pointer = nullptr;
+      if (auto *Load = dyn_cast<LoadInst>(U->getUser()))
+        Pointer = Load->getPointerOperand();
+      else if (auto *Store = dyn_cast<StoreInst>(U->getUser()))
+        if (U->getOperandNo() == StoreInst::getPointerOperandIndex())
+          Pointer = Store->getPointerOperand();
+      if (RequireScalarAccesses && Pointer &&
+          !resolveFieldOffset(Pointer, DL)) {
+        // A remaining symbolic element access needs a physical array.
+        Captured = true;
+        return false;
+      }
+      auto *CB = dyn_cast<CallBase>(U->getUser());
+      if (!CB)
+        return true;
+      if (CB->isBundleOperand(U) &&
+          CB->getOperandBundleForOperand(U->getOperandNo())
+              .isDeoptOperandBundle())
+        return false;
+      if (auto Op = jeandle::decodeCharacterIntrinsic(*CB))
+        if (CB->isArgOperand(U) && (CB->getArgOperandNo(U) == 0 ||
+                                    (!Op->Scan && CB->getArgOperandNo(U) == 2)))
+          return false;
+      if (!RequireScalarAccesses && jeandle::isStringGetChar(*CB) &&
+          CB->isArgOperand(U) && CB->getArgOperandNo(U) == 0)
+        return false;
+      if (isJeandleArrayLength(CB) && CB->isArgOperand(U) &&
+          CB->getArgOperandNo(U) == 0)
+        return false;
+      if (auto *II = dyn_cast<IntrinsicInst>(CB))
+        if (isPEAHandledNonEscapingIntrinsic(II))
+          return true;
+      // Even a nocapture callee can observe the array's memory and force
+      // materialization. Non-capture alone does not promise scalar removal.
+      Captured = true;
+      return false;
+    }
+    Action captured(const Use *, UseCaptureInfo CI) override {
+      if (capturesAnything(CI.UseCC)) {
+        Captured = true;
+        return Stop;
+      }
+      return Continue;
+    }
+  };
+  SmallVector<const Value *, 4> Objects;
+  getUnderlyingObjects(Array, Objects, &LI);
+  if (Objects.empty())
+    return false;
+  for (const Value *Object : Objects) {
+    auto *Allocation = dyn_cast<CallBase>(Object);
+    auto Length = getVirtualizableArrayLength(Allocation);
+    if (!Length || *Length > MaxLength)
+      return false;
+    ArrayCaptureTracker Tracker(Allocation->getModule()->getDataLayout(),
+                                RequireScalarAccesses);
+    PointerMayBeCaptured(Object, &Tracker, MaxUsesToExplore);
+    if (Tracker.Captured)
+      return false;
+  }
+  return true;
+}
 
 bool matchesFunctionNameFilter(StringRef FunctionName, StringRef Filter) {
   if (FunctionName == Filter)
@@ -89,10 +178,12 @@ bool isJeandleAllocation(const CallBase *CB) {
 }
 
 bool isJeandleNewArrayCall(const CallBase *CB) {
-  // Operands are (klass, length, size, header, limit, uninitialized,
+  // Operands are (klass, length, size, clear-start, limit, uninitialized,
   // deferred-publication): the trailing i1 flags are set by a tightly
   // coupled initializer that overwrites the payload before the array
-  // escapes; plain allocations pass false for both. The shared prefix
+  // escapes. Clear-start is normally the header size; a post-PEA copy may
+  // advance it over its initialized prefix. Plain allocations pass false
+  // for both flags. The shared prefix
   // fixes every consumer's operand index.
   return isJeandleNewArray(CB) && CB->arg_size() == 7;
 }
@@ -972,13 +1063,25 @@ std::optional<uint32_t> extractInstanceSize(const CallBase *NewInstance) {
   return static_cast<uint32_t>(CI->getZExtValue());
 }
 
-std::optional<uint32_t> extractArrayLength(const CallBase *NewArray) {
+unsigned getMaximumEscapeAnalysisArrayLength() {
+  return MaximumEscapeAnalysisArrayLength;
+}
+
+std::optional<uint32_t> getVirtualizableArrayLength(const CallBase *NewArray) {
   Value *Length = getJeandleNewArrayLength(NewArray);
-  if (!Length)
+  if (!Length || !extractAllocationKlass(NewArray))
     return std::nullopt;
   auto *CI = dyn_cast<ConstantInt>(Length);
-  if (!CI)
+  if (!CI || !CI->getType()->isIntegerTy(32) || CI->isNegative() ||
+      CI->getZExtValue() > MaximumEscapeAnalysisArrayLength)
     return std::nullopt;
+  auto *Uninitialized = dyn_cast<ConstantInt>(NewArray->getArgOperand(5));
+  auto *Deferred = dyn_cast<ConstantInt>(NewArray->getArgOperand(6));
+  if (!Uninitialized || !Uninitialized->getType()->isIntegerTy(1) ||
+      !Deferred || !Deferred->getType()->isIntegerTy(1))
+    return std::nullopt;
+  // Fully eliminated Unsafe arrays may choose Java default values. Retained
+  // allocations cannot supply them; PEA commit checks that escape condition.
   return static_cast<uint32_t>(CI->getZExtValue());
 }
 

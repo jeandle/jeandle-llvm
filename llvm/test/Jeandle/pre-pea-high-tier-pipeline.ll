@@ -7,8 +7,8 @@
 ; Keep these as separate ordered checks: LLVM prints pass parameters, and
 ; target-specific passes can be inserted between the semantic stages.
 ; PEA-ON: {{.*jeandle-inline-driver,}}
-; PEA-ON: function(safepoint-poll-normalization,simplifycfg
-; PEA-ON: function(java-op-length-folding,string-intrinsic-specialization,instcombine
+; PEA-ON: function(safepoint-poll-normalization,instcombine{{[^,]*}},jeandle-check-preparation,simplifycfg
+; PEA-ON: function(java-op-length-folding,string-intrinsic-specialization,character-intrinsic-specialization,instcombine
 ; PEA-ON: simplifycfg
 ; PEA-ON: loop-simplify,break-crit-edges,
 ; PEA-ON: {{.*loop\(loop-rotate.*indvars\),}}
@@ -16,6 +16,7 @@
 ; PEA-ON: loop-simplify,lcssa,jeandle-array-length-optimization,loop(loop-deletion),pre-pea-full-unroll,
 ; PEA-ON: {{.*loop\(simple-loop-unswitch}}
 ; PEA-ON: jeandle-loop-check-anchor-maintenance,jeandle-check-preparation,
+; PEA-ON: character-intrinsic-specialization
 ; PEA-ON: {{.*function\(partial-escape-iterative\),}}
 ; PEA-ON: function(instsimplify),
 ; PEA-ON: function(recover-type-info),
@@ -30,7 +31,7 @@
 ; poll normalization, the standard post-inline cluster and insert-gc-barriers: no pre-PEA cluster,
 ; no PEA.
 ; PEA-OFF: {{.*jeandle-inline-driver,}}
-; PEA-OFF: function(safepoint-poll-normalization,simplifycfg
+; PEA-OFF: function(safepoint-poll-normalization,instcombine{{[^,]*}},jeandle-check-preparation,simplifycfg
 ; PEA-OFF: function(instsimplify),
 ; PEA-OFF: function(recover-type-info),
 ; PEA-OFF: function(type-check-elimination),
