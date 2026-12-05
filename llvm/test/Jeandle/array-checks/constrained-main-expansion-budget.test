@@ -1,0 +1,2 @@
+# RUN: %python %S/Inputs/constrained-main-expansion-budget.py opt %t | FileCheck %s
+# CHECK: bounded minimum admitted; expansion work and total IR reserved before mutation

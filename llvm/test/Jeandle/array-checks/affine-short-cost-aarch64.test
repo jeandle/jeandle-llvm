@@ -1,0 +1,19 @@
+; REQUIRES: aarch64-registered-target
+; RUN: opt -mtriple=aarch64-unknown-linux-gnu -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S %S/affine-short-cost.ll | FileCheck %s
+; RUN: opt -mtriple=aarch64-unknown-linux-gnu -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -pass-remarks=jeandle-affine-check-versioning -pass-remarks-missed=jeandle-affine-check-versioning -disable-output %S/affine-short-cost.ll 2>&1 | FileCheck %s --check-prefix=COST
+
+; CHECK-LABEL: define i32 @short_descending(
+; CHECK: loop.affine.check:
+; CHECK: br i1 {{.*}}, label %loop.affine.fast, label %{{.*}}affine.slow
+; CHECK: %ok.affine.slow = icmp ult i32
+; CHECK: loop:
+; CHECK: br i1 true
+; CHECK-LABEL: define i32 @single_trip(
+; CHECK: %ok = icmp ult i32
+; CHECK: br i1 %ok, label %body, label %fail
+; CHECK-LABEL: define i32 @short_wide_dynamic(
+; CHECK: %ok = icmp ult i64
+; CHECK: br i1 %ok, label %body, label %fail
+
+; COST: short affine guard entry cost 8 amortized by 8 trips saving 1 per iteration
+; COST-COUNT-2: entry guard cost is not amortized by the estimated trip count

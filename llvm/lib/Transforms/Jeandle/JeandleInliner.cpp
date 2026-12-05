@@ -492,6 +492,7 @@ InlineRoundResult JeandleInliner::runInlineRound(
                            &FAM.getResult<BlockFrequencyAnalysis>(*Caller),
                            &FAM.getResult<BlockFrequencyAnalysis>(*Callee));
 
+    bool DisableAnchors = Callee->hasFnAttribute("jeandle-anchor-absorption-disabled");
     InlineResult IR = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                      &GetAAR(*Caller), /*InsertLifetime=*/true);
     if (!IR.isSuccess()) {
@@ -505,6 +506,8 @@ InlineRoundResult JeandleInliner::runInlineRound(
                          jeandle::JeandleInlineReason::LLVMInlineFailed);
       continue;
     } else {
+      if (DisableAnchors)
+        Caller->addFnAttr("jeandle-anchor-absorption-disabled");
 #ifndef NDEBUG
       // The JVM frontend guarantees that callee allocas are static allocas, so
       // InlineFunction should hoist them into the caller entry block. Recheck

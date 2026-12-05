@@ -23,10 +23,18 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/UnrollLoop.h"
 
 namespace llvm::jeandle {
+
+struct PrePEAUnrollBudget {
+  uint64_t Cost = PrePEAFullUnrollFunctionBudget;
+  uint64_t Instructions = 4096;
+  uint64_t StateOperands = 16384;
+};
 
 // Trip-count cap for the pre-PEA full-unroll pass. Aligned with
 // -jeandle-pea-max-array-length (default 128): loops bounded by a
@@ -46,7 +54,8 @@ unsigned getPrePEAFullUnrollMaxCount() {
 // The standard unroller retains ownership of legality and transformation.
 PreservedAnalyses
 PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
-  uint64_t RemainingCost = PrePEAFullUnrollFunctionBudget;
+  PrePEAUnrollBudget LocalBudget;
+  PrePEAUnrollBudget &Remaining = Budget ? *Budget : LocalBudget;
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
   auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
@@ -92,8 +101,6 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
       if (HasArrayAccess)
         break;
     }
-    if (!HasArrayAccess)
-      continue;
 
     auto UP = gatherUnrollingPreferences(
         L, SE, TTI, nullptr, nullptr, ORE, /*OptLevel=*/3, std::nullopt,
@@ -108,8 +115,69 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
     uint64_t UnrolledCost = Cost.getUnrolledLoopSize(UP, Count);
     if (UnrolledCost <= UP.Threshold ||
         UnrolledCost > PrePEAFullUnrollLoopBudget ||
-        UnrolledCost > RemainingCost)
+        UnrolledCost > Remaining.Cost)
       continue;
+    bool MarkerPolicy = false;
+    SmallPtrSet<const Value *, 32> WithoutMarkers(EphemeralValues);
+    for (BasicBlock *BB : L->blocks()) {
+      auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+      if (!BI || !isLoopCheckAnchor(*BI))
+        continue;
+      auto *CI = dyn_cast<CallInst>(BI->getCondition());
+      if (!CI || !CI->getCalledFunction() ||
+          CI->getCalledFunction()->getName() != "jeandle.loop.anchor.condition")
+        continue;
+      WithoutMarkers.insert(CI);
+      WithoutMarkers.insert(BI);
+      MarkerPolicy = true;
+    }
+    if (MarkerPolicy) {
+      UnrollCostEstimator Stripped(L, TTI, WithoutMarkers, UP.BEInsns);
+      MarkerPolicy = Stripped.canUnroll() && !Stripped.NumInlineCandidates &&
+                     Stripped.getUnrolledLoopSize(UP, Count) <= UP.Threshold;
+    }
+    if (!HasArrayAccess && !MarkerPolicy)
+      continue;
+    uint64_t AddedIR = 0, AddedState = 0;
+    if (MarkerPolicy && !HasArrayAccess) {
+      SmallVector<BasicBlock *, 8> ExitBlocks;
+      L->getExitBlocks(ExitBlocks);
+      // UnrollLoop clones the loop's blocks and extends existing exit PHIs.
+      // Exit bodies, including their deopt calls, remain shared.
+      for (BasicBlock *BB : L->blocks()) {
+        AddedIR += BB->size();
+        for (Instruction &I : *BB)
+          if (auto *CB = dyn_cast<CallBase>(&I))
+            AddedState += CB->getNumTotalBundleOperands();
+      }
+      AddedIR *= Count - 1;
+      AddedState *= Count - 1;
+      // Reserve exit splitting for every copy and an LCSSA repair for each
+      // value escaping through each exit. Internal predecessor edges do not
+      // themselves require additional instructions in a full expansion.
+      unsigned ExitEdges = 0, EscapingValues = 0;
+      for (BasicBlock *BB : L->blocks()) {
+        for (BasicBlock *Succ : successors(BB))
+          ExitEdges += !L->contains(Succ);
+        for (Instruction &I : *BB)
+          EscapingValues += any_of(I.users(), [&](User *U) {
+            auto *Use = dyn_cast<Instruction>(U);
+            return Use && !L->contains(Use);
+          });
+      }
+      AddedIR += uint64_t(ExitEdges) * Count +
+                 uint64_t(EscapingValues) * ExitBlocks.size();
+      if (AddedIR > 1024 || AddedIR > Remaining.Instructions ||
+          AddedState > 4096 || AddedState > Remaining.StateOperands) {
+        ORE.emit([&]() {
+          return OptimizationRemarkMissed("pre-pea-allocation-unroll-hints",
+                                          "MarkerGrowth", L->getStartLoc(),
+                                          L->getHeader())
+                 << "marker full-unroll exceeds IR or deopt-state budget";
+        });
+        continue;
+      }
+    }
     SmallVector<llvm::Metadata *, 8> LoopMetadata(1);
     if (MDNode *LoopID = L->getLoopID())
       for (unsigned I = 1; I < LoopID->getNumOperands(); ++I)
@@ -117,10 +185,79 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
     LoopMetadata.push_back(
         MDNode::get(F.getContext(),
                     MDString::get(F.getContext(), "llvm.loop.unroll.full")));
+    if (MarkerPolicy && !HasArrayAccess)
+      LoopMetadata.push_back(MDNode::get(
+          F.getContext(),
+          MDString::get(F.getContext(), "jeandle.loop.anchor.unroll-hint")));
     MDNode *LoopID = MDNode::getDistinct(F.getContext(), LoopMetadata);
     LoopID->replaceOperandWith(0, LoopID);
     L->setLoopID(LoopID);
-    RemainingCost -= UnrolledCost;
+    Remaining.Cost -= UnrolledCost;
+    Remaining.Instructions -= AddedIR;
+    Remaining.StateOperands -= AddedState;
+    Changed = true;
+  }
+  if (!Changed)
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  PA.preserve<ScalarEvolutionAnalysis>();
+  return PA;
+}
+
+PreservedAnalyses PrePEAFullUnroll::run(Function &F,
+                                        FunctionAnalysisManager &FAM) {
+  PrePEAUnrollBudget Budget;
+  PreservedAnalyses Result = PreservedAnalyses::all();
+  unsigned PreviousLoops =
+      FAM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size();
+  for (;;) {
+    FunctionPassManager PM;
+    PM.addPass(PrePEAAllocationUnrollHints(&Budget));
+    PM.addPass(LoopUnrollPass(
+        LoopUnrollOptions(/*OptLevel=*/3)
+            .setPartial(false)
+            .setRuntime(false)
+            .setUpperBound(false)
+            .setFullUnrollMaxCount(getPrePEAFullUnrollMaxCount())));
+    PM.addPass(PrePEAAnchorUnrollHintCleanup());
+    Result.intersect(PM.run(F, FAM));
+    // Another estimate is useful only when an inner loop disappeared and
+    // opaque markers remain. The decreasing loop count bounds the work.
+    unsigned Loops = FAM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size();
+    bool HasMarker = any_of(F, [](BasicBlock &BB) {
+      return isLoopCheckAnchor(*BB.getTerminator());
+    });
+    if (!HasMarker || Loops >= PreviousLoops || !Loops)
+      break;
+    PreviousLoops = Loops;
+  }
+  return Result;
+}
+
+// A refused one-time hint must not change the later general O3 policy.
+PreservedAnalyses
+PrePEAAnchorUnrollHintCleanup::run(Function &F, FunctionAnalysisManager &FAM) {
+  bool Changed = false;
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    MDNode *ID = L->getLoopID();
+    if (!ID || !findOptionMDForLoop(L, "jeandle.loop.anchor.unroll-hint"))
+      continue;
+    SmallVector<llvm::Metadata *, 8> Ops(1);
+    for (unsigned I = 1; I < ID->getNumOperands(); ++I) {
+      auto *Node = dyn_cast<MDNode>(ID->getOperand(I));
+      auto *Name = Node && Node->getNumOperands()
+                       ? dyn_cast<MDString>(Node->getOperand(0))
+                       : nullptr;
+      if (Name && (Name->getString() == "llvm.loop.unroll.full" ||
+                   Name->getString() == "jeandle.loop.anchor.unroll-hint"))
+        continue;
+      Ops.push_back(ID->getOperand(I));
+    }
+    MDNode *Restored = MDNode::getDistinct(F.getContext(), Ops);
+    Restored->replaceOperandWith(0, Restored);
+    L->setLoopID(Restored);
     Changed = true;
   }
   if (!Changed)
