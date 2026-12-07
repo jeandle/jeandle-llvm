@@ -492,7 +492,8 @@ InlineRoundResult JeandleInliner::runInlineRound(
                            &FAM.getResult<BlockFrequencyAnalysis>(*Caller),
                            &FAM.getResult<BlockFrequencyAnalysis>(*Callee));
 
-    bool DisableAnchors = Callee->hasFnAttribute("jeandle-anchor-absorption-disabled");
+    bool DisableAnchors =
+        Callee->hasFnAttribute("jeandle-anchor-absorption-disabled");
     InlineResult IR = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                      &GetAAR(*Caller), /*InsertLifetime=*/true);
     if (!IR.isSuccess()) {

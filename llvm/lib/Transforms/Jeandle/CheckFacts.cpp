@@ -724,8 +724,8 @@ public:
     if (AB && AB->getOpcode() == Instruction::Add)
       for (unsigned I = 0; I != 2; ++I) {
         Value *Start = AB->getOperand(I);
-        auto *Delta = dyn_cast_or_null<BinaryOperator>(
-            HalfInput(AB->getOperand(1 - I)));
+        auto *Delta =
+            dyn_cast_or_null<BinaryOperator>(HalfInput(AB->getOperand(1 - I)));
         if (Delta && Delta->getOpcode() == Instruction::Sub &&
             Delta->getOperand(1) == Start &&
             less(Start, Delta->getOperand(0), false, Depth + 1) &&
@@ -844,8 +844,7 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
       }
       if (++Candidates > 128)
         break;
-      CheckProof Proof =
-          proveUnsignedLessThan(Index, Length, Cmp, DT, AC, &SE);
+      CheckProof Proof = proveUnsignedLessThan(Index, Length, Cmp, DT, AC, &SE);
       if (Proof) {
         Folded.emplace_back(Cmp, Result);
         ORE.emit([&]() {

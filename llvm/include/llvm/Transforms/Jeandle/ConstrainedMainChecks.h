@@ -1,4 +1,4 @@
-//===- ConstrainedMainChecks.h - Small checked loops -------------*- C++ -*-===//
+//===- ConstrainedMainChecks.h - Small checked loops ------------*- C++ -*-===//
 //
 // Copyright (c) 2026, the Jeandle-LLVM Authors. All Rights Reserved.
 //

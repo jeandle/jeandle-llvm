@@ -76,10 +76,11 @@ static cl::opt<bool> LateCheckOptimization(
     cl::desc("Revisit array checks after counted safepoint polls are removed"));
 
 PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
-                                            FunctionAnalysisManager &FAM) {
+                                             FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || !CheckUnrollPolicy || F.isDeclaration() ||
       F.getInstructionCount() > 10000 ||
-      !F.getParent()->getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
+      !F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   ScalarEvolution *SE = nullptr;
@@ -115,8 +116,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
           LeafTraversal &= isa<CallInst>(CB) && Callee &&
                            Callee->getName() == "jeandle.safepoint_poll";
         } else {
-          LeafTraversal &= !I.mayHaveSideEffects() &&
-                           !I.mayReadOrWriteMemory();
+          LeafTraversal &= !I.mayHaveSideEffects() && !I.mayReadOrWriteMemory();
         }
       }
     if (!ArrayAccess || Instructions > 80)
@@ -127,8 +127,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
       continue;
     bool Counted = !isa<SCEVCouldNotCompute>(SE->getBackedgeTakenCount(L));
     bool Short = *Trips <= 8 && Counted;
-    if (!Short && (!LeafTraversal || *Trips < 16 ||
-                   Counted))
+    if (!Short && (!LeafTraversal || *Trips < 16 || Counted))
       continue;
     // A short runtime loop otherwise pays for both unroll dispatch and an
     // epilogue after its checks have disappeared. Non-counted read-only
@@ -139,8 +138,8 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
       append_range(MDs, drop_begin(ID->operands()));
     auto &C = F.getContext();
     if (Short) {
-      MDs.push_back(MDNode::get(
-          C, MDString::get(C, "llvm.loop.unroll.runtime.disable")));
+      MDs.push_back(
+          MDNode::get(C, MDString::get(C, "llvm.loop.unroll.runtime.disable")));
     } else {
       Metadata *Count[] = {
           MDString::get(C, "llvm.loop.unroll.count"),
@@ -262,13 +261,13 @@ public:
       const SCEV *Step = AR->getStepRecurrence(SE);
       ICmpInst::Predicate Ordered;
       if (Step->isOne()) {
-        if (!SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE,
-                                        AR->getStart(), LimitS))
+        if (!SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, AR->getStart(),
+                                         LimitS))
           continue;
         Ordered = ICmpInst::ICMP_ULT;
       } else if (Step->isAllOnesValue()) {
-        if (!SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_UGE,
-                                        AR->getStart(), LimitS))
+        if (!SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_UGE, AR->getStart(),
+                                         LimitS))
           continue;
         Ordered = ICmpInst::ICMP_UGT;
       } else {
@@ -751,17 +750,16 @@ PreservedAnalyses CheckOptimization::run(Function &F,
       if (!L)
         continue;
       auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
-      HasLoopWork |= !BI ||
-                     (BI->isConditional() &&
-                      (&BB != L->getLoopLatch() ||
-                       !isa<ICmpInst>(BI->getCondition())));
+      HasLoopWork |=
+          !BI || (BI->isConditional() && (&BB != L->getLoopLatch() ||
+                                          !isa<ICmpInst>(BI->getCondition())));
       for (Instruction &I : BB)
         if (auto *CB = dyn_cast<CallBase>(&I)) {
           if (isa<AssumeInst>(CB))
             continue;
           Function *Callee = CB->getCalledFunction();
-          HasLoopWork |= !Callee ||
-                         Callee->getName() != "jeandle.safepoint_poll";
+          HasLoopWork |=
+              !Callee || Callee->getName() != "jeandle.safepoint_poll";
         }
     }
     // An unchecked main with only a direct latch comparison needs no second
@@ -778,9 +776,10 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     addCleanup(Cleanup);
     return Cleanup.run(F, FAM);
   };
-  if (!F.getParent()->getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
+  if (!F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation))
     return countLoopCheckAnchorScaffolding(F) ? LowerAnchors()
-                                            : PreservedAnalyses::all();
+                                              : PreservedAnalyses::all();
   bool Changed = OptimizeChecks && jeandle::foldResidualCheckFacts(F, FAM);
   if (Changed)
     FAM.invalidate(F, PreservedAnalyses::none());
@@ -822,8 +821,8 @@ PreservedAnalyses CheckOptimization::run(Function &F,
   // GuardWidening has quadratic cost. Large functions retain inexpensive
   // scalar cleanup; LLVM's own loop profitability limits apply within this
   // additional method-size and guard-count budget.
-  bool WithinBudget = Guards <= 256 &&
-      F.getInstructionCount() - AnchorScaffolding <= 10000;
+  bool WithinBudget =
+      Guards <= 256 && F.getInstructionCount() - AnchorScaffolding <= 10000;
   if (OptimizeChecks && !WithinBudget) {
     FAM.getResult<OptimizationRemarkEmitterAnalysis>(F).emit([&]() {
       return OptimizationRemarkMissed("jeandle-check-optimization", "Budget",

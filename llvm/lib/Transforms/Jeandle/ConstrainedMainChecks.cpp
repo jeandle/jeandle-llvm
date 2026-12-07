@@ -1,4 +1,4 @@
-//===- ConstrainedMainChecks.cpp - Small checked loops ----------------------===//
+//===- ConstrainedMainChecks.cpp - Small checked loops --------------------===//
 //
 // Copyright (c) 2026, the Jeandle-LLVM Authors. All Rights Reserved.
 //
@@ -17,8 +17,8 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/SimplifyQuery.h"
-#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -67,7 +67,8 @@ std::optional<unsigned> expansionCost(const SCEV *Start, const SCEV *End) {
 }
 
 // This deliberately covers only direct unit-forward checks. In particular,
-// no mathematical endpoint arithmetic or speculative memory operation is needed.
+// no mathematical endpoint arithmetic or speculative memory operation is
+// needed.
 bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   Function &F = *L.getHeader()->getParent();
   auto &LI = FAM.getResult<LoopAnalysis>(F);
@@ -83,8 +84,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
       findOptionMDForLoop(&L, "llvm.loop.jeandle.check.versioned"))
     return false;
   auto *BI = dyn_cast<BranchInst>(Latch->getTerminator());
-  auto *Cmp = BI && BI->isConditional()
-                  ? dyn_cast<ICmpInst>(BI->getCondition()) : nullptr;
+  auto *Cmp = BI && BI->isConditional() ? dyn_cast<ICmpInst>(BI->getCondition())
+                                        : nullptr;
   if (!Cmp || !Cmp->isEquality() ||
       BI->getMetadata("loop_constrainer.loop.clone"))
     return false;
@@ -111,8 +112,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
       IV->getIncomingValueForBlock(Latch) != Next)
     return false;
   Value *Start = IV->getIncomingValueForBlock(Preheader);
-  if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_SLT,
-                                   SE.getSCEV(Start), SE.getSCEV(Limit)))
+  if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_SLT, SE.getSCEV(Start),
+                                   SE.getSCEV(Limit)))
     return false;
   Instruction *Point = Preheader->getTerminator();
   if (!isGuaranteedNotToBeUndefOrPoison(Start, &AC, Point, &DT) ||
@@ -168,15 +169,14 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
     }
     auto *Test = dyn_cast<ICmpInst>(CheckBr->getCondition());
     if (!Test || Test->getPredicate() != ICmpInst::ICMP_ULT ||
-        Test->getOperand(0) != IV ||
-        !L.contains(CheckBr->getSuccessor(0)) ||
+        Test->getOperand(0) != IV || !L.contains(CheckBr->getSuccessor(0)) ||
         L.contains(CheckBr->getSuccessor(1)) || !DT.dominates(BB, Latch))
       return false;
     Value *Length = Test->getOperand(1);
     if (!L.isLoopInvariant(Length) ||
         !isGuaranteedNotToBeUndefOrPoison(Length, &AC, Point, &DT) ||
-        !isKnownNonNegative(Length, SimplifyQuery(F.getDataLayout(), &DT,
-                                                &AC, Point)))
+        !isKnownNonNegative(Length,
+                            SimplifyQuery(F.getDataLayout(), &DT, &AC, Point)))
       return false;
     if (auto *I = dyn_cast<Instruction>(Length))
       if (!DT.dominates(I, Point))
@@ -188,8 +188,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   // Reserve the two prefix copies and recovery, plus bounded header/exit
   // PHI repair and CFG plumbing. State operands are counted separately from
   // instructions: one safepoint can carry a large inlined Java frame.
-  unsigned AddedIR = 3 * Instructions + 8 * HeaderPhis + 4 * ExitPhis +
-                     4 * OutsideUses + 64;
+  unsigned AddedIR =
+      3 * Instructions + 8 * HeaderPhis + 4 * ExitPhis + 4 * OutsideUses + 64;
   if (Checks.empty() || !canPeel(&L) || AddedIR > 512 ||
       F.getInstructionCount() + AddedIR > 10000)
     return false;
@@ -276,7 +276,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
     for (BasicBlock *BB : Recovery->blocks()) {
       auto *Branch = dyn_cast<BranchInst>(BB->getTerminator());
       auto *Test = Branch && Branch->isConditional()
-                       ? dyn_cast<ICmpInst>(Branch->getCondition()) : nullptr;
+                       ? dyn_cast<ICmpInst>(Branch->getCondition())
+                       : nullptr;
       auto *Index = Test ? dyn_cast<PHINode>(Test->getOperand(0)) : nullptr;
       if (!Test || Test->getPredicate() != ICmpInst::ICMP_ULT || !Index ||
           Index->getParent() != Recovery->getHeader() ||
@@ -305,10 +306,11 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
 } // namespace
 
 PreservedAnalyses ConstrainedMainChecks::run(Function &F,
-                                            FunctionAnalysisManager &FAM) {
+                                             FunctionAnalysisManager &FAM) {
   if (!EnableConstrainedMainChecks || F.isDeclaration() ||
       F.getInstructionCount() > 10000 ||
-      !F.getParent()->getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
+      !F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   unsigned Visited = 0;

@@ -1,4 +1,4 @@
-//===- LoopCheckAnchors.cpp - Java loop recovery checkpoints ----------------===//
+//===- LoopCheckAnchors.cpp - Java loop recovery checkpoints --------------===//
 //
 // Copyright (c) 2026, the Jeandle-LLVM Authors. All Rights Reserved.
 //
@@ -106,7 +106,8 @@ bool collectAnchors(Function &F, SmallVectorImpl<Anchor> &Anchors) {
       remark(F, "anchor-marker-lost", CI);
       continue;
     }
-    auto [It, Inserted] = Groups.try_emplace(BI->getSuccessor(1), Groups.size());
+    auto [It, Inserted] =
+        Groups.try_emplace(BI->getSuccessor(1), Groups.size());
     Anchors.push_back({BI, CI, !Open->isZero(),
                        BI->getMetadata(PointMD) != nullptr, It->second});
   }
@@ -446,14 +447,15 @@ unsigned llvm::countLoopCheckAnchorScaffolding(const Function &F) {
 }
 
 PreservedAnalyses LowerLoopCheckAnchors::run(Function &F,
-                                            FunctionAnalysisManager &AM) {
+                                             FunctionAnalysisManager &AM) {
   return lower(F) ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 PreservedAnalyses LoopCheckAnchorMaintenance::run(Function &F,
-                                                FunctionAnalysisManager &AM) {
+                                                  FunctionAnalysisManager &AM) {
   SmallVector<Anchor, 16> Anchors;
-  if (!collectAnchors(F, Anchors) || F.hasFnAttribute(LoopCheckAnchorDisabled)) {
+  if (!collectAnchors(F, Anchors) ||
+      F.hasFnAttribute(LoopCheckAnchorDisabled)) {
     lower(F);
     return PreservedAnalyses::none();
   }
@@ -469,35 +471,34 @@ PreservedAnalyses LoopCheckAnchorMaintenance::run(Function &F,
       continue;
     SmallPtrSet<BasicBlock *, 32> OutsideRegion;
     bool BuiltExclusions = false;
-    bool HasCandidate = R.Blocks[A.Group].empty() ||
-                        any_of(R.Blocks[A.Group], [&](BasicBlock *BB) {
-                          if (!useful(*BB))
-                            return false;
-                          bool IsCopyBlock =
-                              any_of(Anchors, [&](const Anchor &Copy) {
-                                return Copy.Group == A.Group &&
-                                       Copy.Branch->getParent() == BB;
-                              });
-                          if (!IsCopyBlock)
-                            return true;
-                          // A prefix before one copy can follow another copy,
-                          // or an earlier execution of the same copy. Exclude
-                          // it only if no checkpoint can reach it in the region.
-                          if (!BuiltExclusions) {
-                            for (BasicBlock &Block : F)
-                              if (!R.Blocks[A.Group].contains(&Block))
-                                OutsideRegion.insert(&Block);
-                            BuiltExclusions = true;
-                          }
-                          return any_of(Anchors, [&](const Anchor &Copy) {
-                            return Copy.Group == A.Group &&
-                                   isPotentiallyReachable(
-                                       Copy.Branch->getSuccessor(0), BB,
-                                       &OutsideRegion, &DT, &LI);
-                          });
-                        });
-    if (HasCandidate && conditionalState(
-                            *A.Branch->getSuccessor(1)->getTerminatingDeoptimizeCall())) {
+    bool HasCandidate =
+        R.Blocks[A.Group].empty() ||
+        any_of(R.Blocks[A.Group], [&](BasicBlock *BB) {
+          if (!useful(*BB))
+            return false;
+          bool IsCopyBlock = any_of(Anchors, [&](const Anchor &Copy) {
+            return Copy.Group == A.Group && Copy.Branch->getParent() == BB;
+          });
+          if (!IsCopyBlock)
+            return true;
+          // A prefix before one copy can follow another copy,
+          // or an earlier execution of the same copy. Exclude
+          // it only if no checkpoint can reach it in the region.
+          if (!BuiltExclusions) {
+            for (BasicBlock &Block : F)
+              if (!R.Blocks[A.Group].contains(&Block))
+                OutsideRegion.insert(&Block);
+            BuiltExclusions = true;
+          }
+          return any_of(Anchors, [&](const Anchor &Copy) {
+            return Copy.Group == A.Group &&
+                   isPotentiallyReachable(Copy.Branch->getSuccessor(0), BB,
+                                          &OutsideRegion, &DT, &LI);
+          });
+        });
+    if (HasCandidate &&
+        conditionalState(
+            *A.Branch->getSuccessor(1)->getTerminatingDeoptimizeCall())) {
       remark(F, "conditional-virtual-state", A.Branch);
       F.addFnAttr(LoopCheckAnchorDisabled);
       lower(F);
@@ -519,9 +520,10 @@ PreservedAnalyses LoopCheckAnchorMaintenance::run(Function &F,
 }
 
 PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
-                                               FunctionAnalysisManager &AM) {
+                                                 FunctionAnalysisManager &AM) {
   SmallVector<Anchor, 16> Anchors;
-  if (!collectAnchors(F, Anchors) || F.hasFnAttribute(LoopCheckAnchorDisabled)) {
+  if (!collectAnchors(F, Anchors) ||
+      F.hasFnAttribute(LoopCheckAnchorDisabled)) {
     lower(F);
     AM.invalidate(F, PreservedAnalyses::none());
     if (RunLegacyGW)
@@ -542,8 +544,10 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
   bool Changed = false;
   if (AddLengthPoints) {
     // Splitting preheaders does not create loops, and each original loop can
-    // acquire at most one point. Inlinees do not share a 32-anchor frontend cap.
-    unsigned MaxPoints = AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size();
+    // acquire at most one point. Inlinees do not share a 32-anchor frontend
+    // cap.
+    unsigned MaxPoints =
+        AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size();
     for (unsigned Added = 0; Added != MaxPoints; ++Added) {
       auto &LI = AM.getResult<LoopAnalysis>(F);
       auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
@@ -571,15 +575,14 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
            !BI->getSuccessor(0)->getTerminatingDeoptimizeCall() &&
            !BI->getSuccessor(1)->getTerminatingDeoptimizeCall();
   });
-  BlockFrequencyInfo *BFI = Profiled ? &AM.getResult<BlockFrequencyAnalysis>(F)
-                                   : nullptr;
+  BlockFrequencyInfo *BFI =
+      Profiled ? &AM.getResult<BlockFrequencyAnalysis>(F) : nullptr;
   unsigned LocalRuns = 0;
   unsigned &Runs = RegionalRuns ? *RegionalRuns : LocalRuns;
   SmallPtrSet<BasicBlock *, 16> Processed;
   for (Anchor &Root : Anchors) {
-    if (!DT.isReachableFromEntry(Root.Branch->getParent()) ||
-        !Root.Open || Root.Point ||
-        !Processed.insert(Root.Branch->getSuccessor(1)).second)
+    if (!DT.isReachableFromEntry(Root.Branch->getParent()) || !Root.Open ||
+        Root.Point || !Processed.insert(Root.Branch->getSuccessor(1)).second)
       continue;
     if (!R.HasLoop[Root.Group]) {
       remark(F, "no-owned-loop", Root.Branch);
@@ -606,7 +609,7 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       if (!BI || !parseWidenableBranch(BI, Cond, WC, Pass, Fail))
         continue;
       bool Profitable = !BFI || BFI->getBlockFreq(&BB) >=
-                                   BFI->getBlockFreq(Root.Branch->getParent());
+                                    BFI->getBlockFreq(Root.Branch->getParent());
       if (Visible(&BB) && Profitable)
         continue;
       if (Visible(&BB) && !Profitable)
@@ -632,7 +635,7 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
         continue;
       }
       ExposedAnchors.push_back({A.Branch, A.Condition, A.Branch->getCondition(),
-                               A.Condition->getCalledFunction()});
+                                A.Condition->getCalledFunction()});
       A.Condition->setCalledFunction(WCDecl);
     }
     auto PA = GuardWideningPass().run(F, AM);
@@ -650,7 +653,7 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
         deleteDeadMarkerUsers(*CI, MSSAU.get());
         if (E.OldCondition && E.OldCondition != CI)
           RecursivelyDeleteTriviallyDeadInstructions(E.OldCondition, nullptr,
-                                                    MSSAU.get());
+                                                     MSSAU.get());
       }
     }
     for (auto &[BI, Condition] : Hidden)

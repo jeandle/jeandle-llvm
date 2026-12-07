@@ -55,7 +55,8 @@ static cl::opt<bool> WidenCheckedIndices(
 
 static cl::opt<unsigned> MinVersionedTripCount(
     "jeandle-affine-min-trip-count", cl::init(10), cl::Hidden,
-    cl::desc("Trip estimate below which affine guards require cost justification"));
+    cl::desc(
+        "Trip estimate below which affine guards require cost justification"));
 
 namespace {
 
@@ -981,8 +982,8 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   IntegerType *Wide = IntegerType::get(At->getContext(), Bits);
   // Build entry arithmetic without changing the CFG. A short candidate may
   // discard both this block and all speculative SCEV expansion.
-  BasicBlock *GuardBB = BasicBlock::Create(At->getContext(), "",
-                                         CheckBB->getParent());
+  BasicBlock *GuardBB =
+      BasicBlock::Create(At->getContext(), "", CheckBB->getParent());
   auto RemoveGuard = make_scope_exit([&] {
     GuardBB->dropAllReferences();
     GuardBB->eraseFromParent();
@@ -1060,20 +1061,18 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     if (!Advance) {
       auto *IndexStep = dyn_cast<SCEVConstant>(R.Check->Step);
       if (EntryInRange && AbsStep.isPowerOf2() && !AbsStep.isOne() &&
-          IndexStep &&
-          IndexStep->getAPInt().sext(128) == Plan.Step.sext(128)) {
+          IndexStep && IndexStep->getAPInt().sext(128) == Plan.Step.sext(128)) {
         // Cancel the trip-count division against the equal power-of-two
         // index step. Rounding in the mathematical guard domain preserves
         // the exact endpoint, including non-divisible strict distances.
         bool Inclusive = isInclusive(Plan.Predicate);
-        Value *Rounded = Increasing
-                             ? (Inclusive ? Distance
-                                          : B.CreateSub(Distance,
-                                                        ConstantInt::get(Wide, 1)))
-                             : B.CreateAdd(
-                                   B.CreateSub(Limit, Init),
-                                   ConstantInt::get(
-                                       Wide, Inclusive ? AbsStep - 1 : AbsStep));
+        Value *Rounded =
+            Increasing
+                ? (Inclusive ? Distance
+                             : B.CreateSub(Distance, ConstantInt::get(Wide, 1)))
+                : B.CreateAdd(B.CreateSub(Limit, Init),
+                              ConstantInt::get(Wide, Inclusive ? AbsStep - 1
+                                                               : AbsStep));
         Advance = B.CreateAnd(Rounded, ConstantInt::get(Wide, -AbsStep),
                               "affine.advance");
       } else {

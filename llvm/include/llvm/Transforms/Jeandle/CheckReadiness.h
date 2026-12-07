@@ -1,4 +1,4 @@
-//===- CheckReadiness.h - Loop check diagnostics -----------------*- C++ -*-===//
+//===- CheckReadiness.h - Loop check diagnostics ----------------*- C++ -*-===//
 //
 // Copyright (c) 2026, the Jeandle-LLVM Authors. All Rights Reserved.
 //

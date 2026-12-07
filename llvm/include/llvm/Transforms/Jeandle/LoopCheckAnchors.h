@@ -38,8 +38,8 @@ class LoopCheckAnchorAbsorption
 
 public:
   explicit LoopCheckAnchorAbsorption(unsigned *RegionalRuns = nullptr,
-                                    bool AddLengthPoints = false,
-                                    bool RunLegacyGW = false)
+                                     bool AddLengthPoints = false,
+                                     bool RunLegacyGW = false)
       : RegionalRuns(RegionalRuns), AddLengthPoints(AddLengthPoints),
         RunLegacyGW(RunLegacyGW) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
