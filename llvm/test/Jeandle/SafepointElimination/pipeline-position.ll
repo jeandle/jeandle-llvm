@@ -58,11 +58,14 @@
 ; VERIFY-SAME: verify<jeandle-safepoint-coverage>
 ; VERIFY-SAME: safepoint-strip-mining<inclusive-loop-versioning;defer-empty-loop-deletion>
 ; VERIFY-SAME: safepoint-strip-mining<strip-mining;defer-empty-loop-deletion>
+; VERIFY-SAME: safepoint-budget-strip-mining
 ; VERIFY-SAME: safepoint-poll-elimination<after-strip-mining;defer-empty-loop-deletion>
 ; VERIFY-SAME: verify<jeandle-safepoint-coverage>
 ; VERIFY-SAME: insert-gc-barriers
 ; VERIFY-SAME: function(lcssa)
 ; VERIFY-SAME: safepoint-poll-elimination<loop-deletion-prep>
+; VERIFY-SAME: verify<jeandle-safepoint-coverage>
+; VERIFY-SAME: function(jeandle-check-optimization)
 ; VERIFY-SAME: java-operation-lower<phase=1>
 ; VERIFY-SAME: expand-narrow-oop-cast
 ; VERIFY-SAME: rewrite-statepoints-for-gc

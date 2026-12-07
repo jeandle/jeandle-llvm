@@ -9,7 +9,7 @@
 ; PIPELINE: java-op-length-folding
 ; PIPELINE-SAME: break-crit-edges
 ; PIPELINE-SAME: loop-rotate
-; PIPELINE-SAME: loop-unroll
+; PIPELINE-SAME: pre-pea-full-unroll
 ; PIPELINE-SAME: partial-escape-iterative
 
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128-p3:32:32:32"

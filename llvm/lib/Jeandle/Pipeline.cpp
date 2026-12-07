@@ -37,6 +37,7 @@
 #include "llvm/Transforms/Jeandle/ProfileDevirtualization.h"
 #include "llvm/Transforms/Jeandle/RecoverTypeInfo.h"
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
+#include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
 #include "llvm/Transforms/Jeandle/SafepointPollNormalization.h"
@@ -87,7 +88,10 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
     : SI(Ctx, /*DebugLogging=*/false) {
   SI.registerCallbacks(PIC, &MAM);
 
-  PassBuilder PB(TM, PipelineTuningOptions(), std::nullopt, &PIC);
+  PipelineTuningOptions Tuning;
+  // HotSpot installs one function per object and handles its code cache layout.
+  Tuning.CallGraphProfile = false;
+  PassBuilder PB(TM, Tuning, std::nullopt, &PIC);
 
   // Register all the basic analyses with the managers.
   PB.registerModuleAnalyses(MAM);
@@ -142,6 +146,8 @@ static void addStripMiningPasses(ModulePassManager &PM,
                              DeferEmptyLoopDeletion)));
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointStripMining(
       SafepointStripMiningMode::StripMining, DeferEmptyLoopDeletion)));
+  PM.addPass(createModuleToFunctionPassAdaptor(
+      SafepointBudgetStripMining(DeferEmptyLoopDeletion)));
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
       SafepointPollEliminationMode::AfterStripMining, DeferEmptyLoopDeletion)));
   addCoverageVerifier(PM);
@@ -382,12 +388,9 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization()));
   const bool DeferEmptyLoopDeletion = (Level == OptimizationLevel::O3);
 
-  // The loop adaptor establishes LoopSimplify + LCSSA form before
-  // IndVarSimplify or the strip-mining canonicalization pipeline. On the
-  // strip-mining-OFF path, IndVarSimplify also strengthens SCEV no-wrap flags
-  // on the frontend's bare (flagless) IV increments, so Early can prove that a
-  // loop's maximum backedge count is strictly below INT_MAX
-  // (IsIntCountedEquivalent) and drop all of its polls.
+  // The loop adaptor establishes LoopSimplify and LCSSA form on both paths.
+  // With strip mining disabled, IndVarSimplify exposes induction variables
+  // and no-wrap flags for the loop-bound proof in Early poll elimination.
   if (StripMiningEnabled) {
     addPreparationForStripMining(PM);
   } else {
@@ -408,11 +411,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   if (StripMiningEnabled)
     addStripMiningPasses(PM, DeferEmptyLoopDeletion);
 
-  // Counted-poll removal can make a reloaded array receiver invariant. Revisit
-  // the high-level length identity before lowering and runtime unrolling hide
-  // the newly redundant range checks.
-  PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization(true)));
-
   // TODO: InsertGCBarriers currently inserts high-level barrier calls before
   // O3 because it cannot handle O3 generated memory intrinsics and vector
   // instructions. But the uninlined barrier calls can still block useful
@@ -425,7 +423,13 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     PM.addPass(createModuleToFunctionPassAdaptor(LCSSAPass()));
     PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
         SafepointPollEliminationMode::LoopDeletionPrep)));
+    addCoverageVerifier(PM);
   }
+
+  // Poll removal can make a reloaded array receiver invariant. Revisit its
+  // length after the last poll pass has verified the strip-mined loop bounds
+  // in their original form, before check optimization rotates the loops.
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization(true)));
 
   // High-tier passes resolve runtime declarations and layout constants by
   // name. Once those passes finish, prune unused private kernels before
