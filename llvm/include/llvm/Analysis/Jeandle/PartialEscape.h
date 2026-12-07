@@ -1205,6 +1205,11 @@ public:
   // rebuilt. Lifecycle otherwise identical to OwnedInsts.
   SmallVector<WeakTrackingVH, 4> OwnedCopyLoads;
 
+  // Per-site scalar expressions for private atomic folds in loops. Their
+  // identities survive loop rollback so field-state comparison converges;
+  // each traversal refreshes their operands and placement effects.
+  SmallVector<WeakTrackingVH, 4> OwnedAtomicExpressions;
+
   // Deferred instructions must not appear in an in-IR value's use list at an
   // analysis/pass boundary. Keep their real operands separately while the
   // cached plan is idle; the transform resumes them before applying effects.

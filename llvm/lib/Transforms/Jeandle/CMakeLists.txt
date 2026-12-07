@@ -8,6 +8,7 @@ add_llvm_component_library(LLVMJeandleTransforms
   ConstantFieldFolding.cpp
   ExpandNarrowOopCast.cpp
   InsertGCBarriers.cpp
+  LowerAtomicOops.cpp
   JavaOperationDeletion.cpp
   JavaOperationLower.cpp
   JavaOpLengthFolding.cpp

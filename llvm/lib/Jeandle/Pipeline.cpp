@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Jeandle/Pipeline.h"
+#include "llvm/Analysis/Jeandle/JeandleRuntimeMemoryAA.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
@@ -26,6 +27,7 @@
 #include "llvm/Transforms/Jeandle/JeandleInliner.h"
 #include "llvm/Transforms/Jeandle/JeandleNarrowOopMarker.h"
 #include "llvm/Transforms/Jeandle/LibmIdentityFolding.h"
+#include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
 #include "llvm/Transforms/Jeandle/NumericIntrinsicFolding.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeTransform.h"
@@ -87,6 +89,13 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
   // Register all the basic analyses with the managers.
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
+  // Extend AA only for production Jeandle compilation. The generic LLVM
+  // default pipeline retains its existing analyses.
+  FAM.registerPass([&] {
+    AAManager AA = PB.buildDefaultAAPipeline();
+    AA.registerFunctionAnalysis<JeandleRuntimeMemoryAA>();
+    return AA;
+  });
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
@@ -426,6 +435,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // FP-computed operands back to llvm.copysign (see CopySignStoreLowering).
   PM.addPass(createModuleToFunctionPassAdaptor(CopySignStoreLoweringPass()));
   PM.addPass(ExpandNarrowOopCast());
+  PM.addPass(createModuleToFunctionPassAdaptor(LowerAtomicOops()));
   PM.addPass(RewriteStatepointsForGC());
   PM.addPass(createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
   // Phase 9 is reserved for JavaOps that must be lowered after O3/RS4GC.
