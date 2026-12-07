@@ -7,7 +7,7 @@
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
-define i64 @widened_iv_with_i32_deopt(i32 %limit) "java-method" {
+define i64 @widened_iv_with_i32_deopt(i32 noundef %limit) "java-method" {
 entry:
   %nonempty = icmp sgt i32 %limit, 0
   br i1 %nonempty, label %preheader, label %exit

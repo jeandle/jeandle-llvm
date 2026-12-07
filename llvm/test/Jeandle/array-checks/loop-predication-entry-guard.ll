@@ -1,4 +1,4 @@
-; RUN: opt -passes='jeandle-check-optimization' -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='jeandle-check-optimization' -jeandle-vm-callback-log=%S/Inputs/length-type.cblog -verify-each -S %s | FileCheck %s
 
 ; A Java signed positive entry bound is enough to recover the ordered latch
 ; after LFTR. The bound has no unsigned range outside that control edge.
@@ -8,7 +8,7 @@ declare i32 @llvm.experimental.deoptimize.i32(...)
 declare range(i32 0, -2147483648) noundef i32 @jeandle.arraylength(ptr addrspace(1) noundef nonnull) nounwind willreturn memory(argmem: read)
 declare void @effect(i32)
 
-define i32 @signed_entry(ptr addrspace(1) noundef %a, i32 noundef %n) {
+define i32 @signed_entry(ptr addrspace(1) noundef "java-klass"="101" %a, i32 noundef %n) {
 ; CHECK-LABEL: define i32 @signed_entry(
 ; CHECK-NOT: @llvm.umin
 ; CHECK-NOT: postloop

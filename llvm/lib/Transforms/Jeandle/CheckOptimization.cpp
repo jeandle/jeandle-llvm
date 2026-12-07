@@ -9,12 +9,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
-#include "llvm/Transforms/Jeandle/ConstrainedMainChecks.h"
-#include "llvm/Transforms/Jeandle/CheckReadiness.h"
-#include "llvm/Transforms/Jeandle/CheckFacts.h"
-#include "llvm/Transforms/Jeandle/InvariantTypeCheckOptimization.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GuardUtils.h"
@@ -27,6 +23,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
@@ -38,12 +35,17 @@
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
 #include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
+#include "llvm/Transforms/Jeandle/CheckFacts.h"
+#include "llvm/Transforms/Jeandle/CheckReadiness.h"
+#include "llvm/Transforms/Jeandle/ConstrainedMainChecks.h"
+#include "llvm/Transforms/Jeandle/InvariantTypeCheckOptimization.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Scalar/ConstraintElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/GuardWidening.h"
 #include "llvm/Transforms/Scalar/IndVarSimplify.h"
 #include "llvm/Transforms/Scalar/InductiveRangeCheckElimination.h"
+#include "llvm/Transforms/Scalar/InstSimplifyPass.h"
 #include "llvm/Transforms/Scalar/LICM.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
 #include "llvm/Transforms/Scalar/LoopPredication.h"
@@ -54,6 +56,7 @@
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
@@ -168,6 +171,7 @@ public:
       Value *IV, *Limit;
       ICmpInst::Predicate Predicate;
       const char *Name;
+      Instruction *ClampPoint = nullptr;
     };
     SmallVector<std::pair<Loop *, BranchInst *>, 8> Candidates;
     SmallPtrSet<Loop *, 32> EligibleLoops;
@@ -177,7 +181,7 @@ public:
       if (++Visited > 128)
         break;
       BasicBlock *Latch = L->getLoopLatch();
-      if (!Latch || !L->getLoopPreheader())
+      if (!Latch || !L->getLoopPredecessor())
         continue;
       EligibleLoops.insert(L);
       if (auto *BI = dyn_cast<BranchInst>(Latch->getTerminator()))
@@ -205,10 +209,40 @@ public:
       Candidates.emplace_back(L, BI);
     }
     for (auto [L, BI] : Candidates) {
-      auto *Cmp = BI->isConditional()
-                      ? dyn_cast<ICmpInst>(BI->getCondition())
-                      : nullptr;
-      if (!Cmp || !Cmp->isEquality())
+      auto *Cmp = BI->isConditional() ? dyn_cast<ICmpInst>(BI->getCondition())
+                                      : nullptr;
+      if (Cmp && BI->getParent() == L->getLoopLatch() && Cmp->isRelational()) {
+        // A nonnegative narrow update cannot reach UINT_MAX. Saturating a
+        // wider upper bound there preserves a strict comparison for every
+        // defined update, including an end above the entire narrow domain.
+        auto Pred = Cmp->getPredicate();
+        Value *Next = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
+        if (L->isLoopInvariant(Next)) {
+          std::swap(Next, Limit);
+          Pred = ICmpInst::getSwappedPredicate(Pred);
+        }
+        auto *Ext = dyn_cast<ZExtInst>(Next);
+        bool ExitOnTrue = BI->getSuccessor(1) == L->getHeader();
+        if (ExitOnTrue)
+          Pred = ICmpInst::getInversePredicate(Pred);
+        if (Ext && Ext->hasNonNeg() && Ext->getSrcTy()->isIntegerTy() &&
+            L->isLoopInvariant(Limit) && Pred == ICmpInst::ICMP_ULT &&
+            BI->getSuccessor(ExitOnTrue ? 1 : 0) == L->getHeader() &&
+            !L->contains(BI->getSuccessor(ExitOnTrue ? 0 : 1))) {
+          Value *Narrow = Ext->getOperand(0);
+          const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Narrow));
+          auto *Point = L->getLoopPredecessor()->getTerminator();
+          if (!L->getExitingBlock() && AR && AR->getLoop() == L &&
+              AR->isAffine() && AR->getStepRecurrence(SE)->isOne() &&
+              DT.dominates(Limit, Point) &&
+              isGuaranteedNotToBeUndefOrPoison(Limit))
+            Rewrites.push_back(
+                {BI, Narrow, Limit,
+                 ExitOnTrue ? ICmpInst::ICMP_UGE : ICmpInst::ICMP_ULT,
+                 "check.latch", Point});
+        }
+      }
+      if (!Cmp || !Cmp->isEquality() || !L->getLoopPreheader())
         continue;
       // The ordered proof applies only when inequality continues the loop.
       unsigned Continue = Cmp->getPredicate() == ICmpInst::ICMP_NE ? 0 : 1;
@@ -245,12 +279,23 @@ public:
       if (Cmp->getPredicate() == ICmpInst::ICMP_EQ)
         Ordered = ICmpInst::getInversePredicate(Ordered);
       Rewrites.push_back({BI, IV, Limit, Ordered,
-                         BI->getParent() == L->getLoopLatch() ? "check.latch"
-                                                            : "check.range"});
+                          BI->getParent() == L->getLoopLatch()
+                              ? "check.latch"
+                              : "check.range"});
     }
     for (const Rewrite &R : Rewrites) {
+      Value *Limit = R.Limit;
+      if (R.ClampPoint) {
+        IRBuilder<> B(R.ClampPoint);
+        unsigned Width = R.IV->getType()->getIntegerBitWidth();
+        auto *Max = ConstantInt::get(
+            Limit->getType(), APInt::getMaxValue(Width).zext(
+                                  Limit->getType()->getIntegerBitWidth()));
+        Value *Clamped = B.CreateBinaryIntrinsic(Intrinsic::umin, Limit, Max);
+        Limit = B.CreateTrunc(Clamped, R.IV->getType(), "narrow.limit");
+      }
       auto *Cmp = new ICmpInst(R.Branch->getIterator(), R.Predicate, R.IV,
-                               R.Limit, R.Name);
+                               Limit, R.Name);
       R.Branch->setCondition(Cmp);
     }
     return Rewrites.empty() ? PreservedAnalyses::all()
@@ -549,16 +594,56 @@ static bool hasConditionalVirtualState(const CallInst &Deopt) {
   });
 }
 
+// A profile guard may only specialize checks exposed by the caller or an
+// inlined callee. Passing the value to an opaque call cannot use this fact.
+static bool resolveArgumentNullProfiles(Function &F,
+                                        FunctionAnalysisManager &FAM) {
+  Function *Profile =
+      F.getParent()->getFunction("jeandle.argument.null.profile");
+  if (!Profile)
+    return false;
+  bool Changed = false;
+  for (User *U : make_early_inc_range(Profile->users())) {
+    auto *Marker = dyn_cast<CallInst>(U);
+    if (!Marker || Marker->getFunction() != &F)
+      continue;
+    Value *Arg = Marker->getArgOperand(0);
+    DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    bool Consumed = !isa<Constant>(Arg) && any_of(Arg->users(), [&](User *U) {
+      auto *Cmp = dyn_cast<ICmpInst>(U);
+      if (!Cmp || !Cmp->isEquality() ||
+          !isa<ConstantPointerNull>(Cmp->getOperand(1)))
+        return false;
+      return any_of(Cmp->uses(), [&](Use &UseOfTest) {
+        auto *Call = dyn_cast<CallBase>(UseOfTest.getUser());
+        return !(Call && Call->isBundleOperand(&UseOfTest)) &&
+               DT.dominates(Marker, UseOfTest);
+      });
+    });
+    IRBuilder<> B(Marker);
+    Value *Condition = B.getTrue();
+    if (Consumed)
+      Condition =
+          B.CreateICmpEQ(B.CreateIsNotNull(Arg), Marker->getArgOperand(1));
+    Marker->replaceAllUsesWith(Condition);
+    Marker->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 // Drop widening permissions that have no useful check left or would prevent
 // conditional virtual state from being represented by PEA. Keep permissions
 // visible until here: adding them after frame-state simplification could
 // invalidate facts used to simplify the original failure state.
 PreservedAnalyses CheckPreparation::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
-  if (F.isDeclaration() || !F.getParent()->getNamedMetadata(
-                               jeandle::Metadata::JavaMethodCompilation))
+  if (F.isDeclaration())
     return PreservedAnalyses::all();
-  bool Changed = false;
+  bool Changed = resolveArgumentNullProfiles(F, FAM);
+  if (!F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation))
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   for (BasicBlock &BB : F) {
     auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
     Value *Condition, *WC;
@@ -579,6 +664,69 @@ PreservedAnalyses CheckPreparation::run(Function &F,
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
+
+namespace {
+// Use the first successful iteration to make a conditional arraylength
+// available to the rest of a poll-free batch. The original checks keep
+// their exception order when the first iteration exits early.
+struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+    auto &LI = FAM.getResult<LoopAnalysis>(F);
+    auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+    auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+    unsigned Budget = 128;
+    bool Changed = false;
+    for (Loop *L : LI.getLoopsInPreorder()) {
+      if (!L->isInnermost() || !L->getParentLoop() ||
+          !L->isLoopSimplifyForm() || !L->isLCSSAForm(DT))
+        continue;
+      unsigned PeelCount = 0;
+      bool Safe = true;
+      unsigned Cost = 0;
+      for (BasicBlock *BB : L->blocks()) {
+        if (BB->isEHPad() || BB->hasAddressTaken() ||
+            isa<IndirectBrInst, CallBrInst>(BB->getTerminator())) {
+          Safe = false;
+          break;
+        }
+        for (Instruction &I : *BB) {
+          ++Cost;
+          if (auto *CB = dyn_cast<CallBase>(&I)) {
+            Cost += CB->getNumTotalBundleOperands();
+            Function *Callee = CB->getCalledFunction();
+            if (Callee && Callee->getName() == "jeandle.arraylength" &&
+                CB->arg_size() == 1 && DT.dominates(BB, L->getLoopLatch())) {
+              Value *Receiver = CB->getArgOperand(0)->stripPointerCasts();
+              if (L->isLoopInvariant(Receiver))
+                PeelCount = std::max(PeelCount, 1u);
+              // Rotation can carry a separate first-iteration receiver into
+              // the batch. The second iteration then establishes the length
+              // for the stable backedge receiver.
+              else if (auto *Phi = dyn_cast<PHINode>(Receiver))
+                if (Phi->getParent() == L->getHeader() &&
+                    L->isLoopInvariant(
+                        Phi->getIncomingValueForBlock(L->getLoopLatch())))
+                  PeelCount = 2;
+            }
+            Safe &= !CB->cannotDuplicate() && !CB->isConvergent();
+          }
+          Safe &= !I.mayWriteToMemory() && !I.getType()->isTokenTy();
+        }
+      }
+      if (!Safe || !PeelCount || Cost > Budget / PeelCount || !canPeel(L))
+        continue;
+      ValueToValueMapTy PeeledValues;
+      if (peelLoop(L, PeelCount, false, &LI, &SE, DT, &AC, true,
+                   PeeledValues)) {
+        Budget -= Cost * PeelCount;
+        Changed = true;
+      }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+} // namespace
 
 PreservedAnalyses CheckOptimization::run(Function &F,
                                          FunctionAnalysisManager &FAM) {
@@ -738,8 +886,14 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     PM.addPass(LCSSAPass());
     // Lowering and unswitching expose non-null loop entries that were still
     // guarded when array lengths were prepared above.
-    if (HasArrayLength)
+    if (HasArrayLength) {
       PM.addPass(ArrayLengthOptimization());
+      if (Late && WithinBudget) {
+        PM.addPass(PeelBatchLength());
+        PM.addPass(InstSimplifyPass());
+        PM.addPass(ArrayLengthOptimization());
+      }
+    }
     PM.addPass(LoopSimplifyPass());
     PM.addPass(LCSSAPass());
     PM.addPass(IRCEPass());

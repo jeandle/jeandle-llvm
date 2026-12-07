@@ -1,11 +1,11 @@
-; RUN: opt -passes='jeandle-array-length-optimization' -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='jeandle-array-length-optimization' -jeandle-vm-callback-log=%S/Inputs/length-type.cblog -verify-each -S %s | FileCheck %s
 
 declare i32 @jeandle.arraylength(ptr addrspace(1)) nounwind
 declare void @opaque(ptr addrspace(1))
 
 ; A defined nonnull Java array has an immutable, safe-to-read length even
 ; when a preceding Java call does not return or the access is conditional.
-define i32 @conditional_safe_header(ptr addrspace(1) noundef nonnull %a, i32 %n, i1 %use) {
+define i32 @conditional_safe_header(ptr addrspace(1) noundef nonnull "java-klass"="101" %a, i32 %n, i1 %use) {
 ; CHECK-LABEL: define i32 @conditional_safe_header(
 ; CHECK: entry:
 ; CHECK-NEXT: %length = call i32 @jeandle.arraylength
@@ -170,14 +170,13 @@ exit:
   ret void
 }
 
-; The Java heap receiver contract plus defined nonnull entry permits a
-; conditional immutable header read before the loop.
+; A nonnull Object may reach the loop without ever passing the array cast.
 define void @conditional_nonnull(ptr addrspace(1) noundef nonnull %a, i1 %access) {
 ; CHECK-LABEL: define void @conditional_nonnull(
 ; CHECK: entry:
-; CHECK-NEXT: %length = call i32 @jeandle.arraylength
 ; CHECK-NEXT: br label %loop
 ; CHECK: read:
+; CHECK-NEXT: %length = call i32 @jeandle.arraylength
 ; CHECK-NEXT: br label %loop
 entry:
   br label %loop
@@ -190,4 +189,76 @@ exit:
   ret void
 }
 
+declare hotspotcc i1 @jeandle.check_instanceof(ptr noundef nonnull, ptr addrspace(1) noundef nonnull)
+
+define void @dominating_cast(ptr addrspace(1) noundef nonnull %obj, i1 %use) {
+; CHECK-LABEL: define void @dominating_cast(
+; CHECK: preheader:
+; CHECK-NEXT: %length = call i32 @jeandle.arraylength
+; CHECK-NEXT: br label %loop
+entry:
+  %array = call hotspotcc i1 @jeandle.check_instanceof(ptr inttoptr (i64 101 to ptr), ptr addrspace(1) %obj)
+  br i1 %array, label %preheader, label %exit
+preheader:
+  br label %loop
+loop:
+  br i1 %use, label %read, label %exit
+read:
+  call void @opaque(ptr addrspace(1) %obj)
+  %length = call i32 @jeandle.arraylength(ptr addrspace(1) %obj)
+  br label %loop
+exit:
+  ret void
+}
+
+declare void @consume(i32)
+
+define i32 @selected(ptr addrspace(1) noundef %x, ptr addrspace(1) noundef %y, i1 noundef %pick, i32 noundef %n) {
+; CHECK-LABEL: define i32 @selected(
+; CHECK: preheader:
+; CHECK-NEXT: %length = call i32 @jeandle.arraylength
+; CHECK: loop:
+; CHECK-NOT: call i32 @jeandle.arraylength
+; CHECK: call void @consume(i32 %length)
+entry:
+  %a = select i1 %pick, ptr addrspace(1) %x, ptr addrspace(1) %y
+  %ok = icmp ne ptr addrspace(1) %a, null
+  br i1 %ok, label %preheader, label %exit
+preheader:
+  br label %loop
+loop:
+  %i = phi i32 [0, %preheader], [%next, %loop]
+  %length = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  call void @consume(i32 %length)
+  %next = add i32 %i, 1
+  %again = icmp slt i32 %next, %n
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i32 0
+}
+define void @wait_for_type(ptr addrspace(1) noundef nonnull %obj, ptr %status, i1 %hasType, i32 %n) {
+; CHECK-LABEL: define void @wait_for_type(
+; CHECK: entry:
+; CHECK-NEXT: br label %outer
+; CHECK: wait:
+; CHECK: load volatile
+; CHECK: read:
+; CHECK-NEXT: %len = call i32 @jeandle.arraylength
+entry:
+  br label %outer
+outer:
+  %i = phi i32 [0, %entry], [%next, %read]
+  br label %wait
+wait:
+  %observable = load volatile i32, ptr %status
+  br i1 %hasType, label %read, label %wait
+read:
+  %len = call i32 @jeandle.arraylength(ptr addrspace(1) %obj)
+  call void @consume(i32 %len)
+  %next = add i32 %i, 1
+  %again = icmp ult i32 %next, %n
+  br i1 %again, label %outer, label %exit
+exit:
+  ret void
+}
 !java-method-compilation = !{}

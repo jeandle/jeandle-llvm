@@ -102,7 +102,7 @@ MODULE_PASS("inliner-wrapper-no-mandatory-first",
 MODULE_PASS("expand-narrow-oop-cast", ExpandNarrowOopCast())
 MODULE_PASS("jeandle-inline-driver", JeandleInlineDriver())
 MODULE_PASS("jeandle-inliner", JeandleInliner())
-MODULE_PASS("java-operation-deletion", JavaOperationDeletion())
+
 MODULE_PASS("insert-gcov-profiling", GCOVProfilerPass())
 MODULE_PASS("instrprof", InstrProfilingLoweringPass())
 MODULE_PASS("ctx-instr-lower", PGOCtxProfLoweringPass())
@@ -239,6 +239,10 @@ MODULE_PASS_WITH_PARAMS(
 MODULE_PASS_WITH_PARAMS(
     "ipsccp", "IPSCCPPass", [](IPSCCPOptions Opts) { return IPSCCPPass(Opts); },
     parseIPSCCPOptions, "no-func-spec;func-spec")
+MODULE_PASS_WITH_PARAMS(
+    "java-operation-deletion", "JavaOperationDeletion",
+    [](JavaOperationDeletion::Stage S) { return JavaOperationDeletion(S); },
+    parseJavaOperationDeletionOptions, "before-inline;after-inline;before-o3")
 MODULE_PASS_WITH_PARAMS(
     "java-operation-lower", "JavaOperationLower",
     [](int Phase) { return JavaOperationLower(Phase); },

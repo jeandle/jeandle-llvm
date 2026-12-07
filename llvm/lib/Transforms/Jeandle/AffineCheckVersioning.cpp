@@ -10,16 +10,17 @@
 
 #include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
-#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/InstructionSimplify.h"
-#include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/ConstantRange.h"
@@ -36,6 +37,8 @@
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopConstrainer.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
@@ -57,6 +60,8 @@ static cl::opt<unsigned> MinVersionedTripCount(
 namespace {
 
 constexpr const char *VersionedMD = "llvm.loop.jeandle.check.versioned";
+constexpr StringLiteral CloneCostMD = "jeandle.affine.clone.cost";
+constexpr unsigned FunctionCloneBudget = 400;
 
 struct RangeCheck {
   ICmpInst *Condition;
@@ -85,6 +90,8 @@ struct VersionPlan {
   Value *Limit;
   APInt Step;
   ICmpInst::Predicate Predicate;
+  bool UsesTripCount;
+  unsigned CloneCost;
   SmallVector<RangeCheck, 4> Checks;
   SmallVector<CheckCondition, 4> Conditions;
   SmallVector<ExitIncoming, 8> Exits;
@@ -333,7 +340,23 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
   if (!hasBoundedValueGraph(V, Budget))
     return false;
   using Node = std::pair<Value *, unsigned>;
-  SmallVector<Node, 16> Work{{V, false}};
+  // A prior branch may have consumed a flagged value, for example the
+  // first IV increment in a peeled batch. Poison would already have made
+  // that branch undefined; its operands must still be proven defined below.
+  bool NonPoisonAtEntry = false;
+  auto *NodeAt = DT.getNode(At->getParent());
+  for (unsigned Depth = 0; NodeAt && NodeAt->getIDom() && Depth < 8; ++Depth) {
+    NodeAt = NodeAt->getIDom();
+    auto *Br = dyn_cast<BranchInst>(NodeAt->getBlock()->getTerminator());
+    if (Br && Br->isConditional() && Budget) {
+      --Budget;
+      if (impliesPoison(V, Br->getCondition())) {
+        NonPoisonAtEntry = true;
+        break;
+      }
+    }
+  }
+  SmallVector<Node, 16> Work{{V, NonPoisonAtEntry}};
   SmallDenseSet<Node, 32> Seen;
   while (!Work.empty()) {
     auto [Current, NonPoisonEdge] = Work.pop_back_val();
@@ -448,6 +471,11 @@ public:
   const SCEV *visit(const SCEV *S) {
     if (!Valid)
       return S;
+    // Reuse the already evaluated, defined outer value even if its SCEV is
+    // a sum of a recurrence and an offset after peeling.
+    if (!isa<SCEVConstant, SCEVUnknown>(S))
+      if (auto It = Available.find(S); It != Available.end())
+        return SE.getUnknown(It->second);
     if (Seen.insert(S).second) {
       unsigned Operands = isa<SCEVCastExpr>(S) ? 1 : 0;
       if (auto *Expr = dyn_cast<SCEVNAryExpr>(S))
@@ -629,9 +657,13 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
           I.getType()->isTokenTy())
         return Miss("LoopBudget",
                     "loop size or instruction shape prevents versioning");
-      if (auto *CB = dyn_cast<CallBase>(&I))
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (CB->cannotDuplicate() || CB->isConvergent())
           return std::nullopt;
+        // Frame-state operands are copied and remapped along with the call.
+        if (auto Deopt = CB->getOperandBundle(LLVMContext::OB_deopt))
+          Size += Deopt->Inputs.size();
+      }
     }
   }
   auto Bounds = L->getBounds(SE);
@@ -656,14 +688,28 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   Value *Init = &Bounds->getInitialIVValue();
   Value *Limit = &Bounds->getFinalIVValue();
   auto Pred = Cmp->getPredicate();
-  if (Cmp->getOperand(0) == Limit &&
-      Cmp->getOperand(1) == &Bounds->getStepInst())
-    Pred = ICmpInst::getSwappedPredicate(Pred);
-  else if (Cmp->getOperand(0) != &Bounds->getStepInst() ||
-           Cmp->getOperand(1) != Limit)
-    return std::nullopt;
-  if (Backedge == 1)
-    Pred = ICmpInst::getInversePredicate(Pred);
+  bool UsesTripCount = Cmp->getOperand(0) == IV || Cmp->getOperand(1) == IV;
+  if (UsesTripCount) {
+    // InstCombine can express a fixed batch boundary in terms of the
+    // current tick. SCEV accounts for the final iteration and modular wrap.
+    unsigned Trips = SE.getSmallConstantTripCount(L, L->getLoopLatch());
+    if (!Trips)
+      return std::nullopt;
+    Type *CountTy = Type::getInt32Ty(IV->getContext());
+    Init = ConstantInt::get(CountTy, 0);
+    Limit = ConstantInt::get(CountTy, Trips);
+    Step = APInt(32, 1);
+    Pred = ICmpInst::ICMP_ULT;
+  } else {
+    if (Cmp->getOperand(0) == Limit &&
+        Cmp->getOperand(1) == &Bounds->getStepInst())
+      Pred = ICmpInst::getSwappedPredicate(Pred);
+    else if (Cmp->getOperand(0) != &Bounds->getStepInst() ||
+             Cmp->getOperand(1) != Limit)
+      return std::nullopt;
+    if (Backedge == 1)
+      Pred = ICmpInst::getInversePredicate(Pred);
+  }
   bool Increasing = !Step->isNegative();
   if (Pred != ICmpInst::ICMP_NE &&
       (Increasing
@@ -677,7 +723,8 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
       !L->isLoopInvariant(Limit) || Init->getType() != Limit->getType() ||
       !isDefinedAt(Init, At, AC, DT) || !isDefinedAt(Limit, At, AC, DT))
     return std::nullopt;
-  VersionPlan Plan{L, IV, Init, Limit, *Step, Pred, {}, {}, {}};
+  VersionPlan Plan{L,    IV, Init, Limit, *Step, Pred, UsesTripCount,
+                   Size, {}, {},   {}};
   SCEVExpander Expander(SE, "affine");
   for (BasicBlock *BB : L->blocks()) {
     auto *Check = dyn_cast<BranchInst>(BB->getTerminator());
@@ -786,9 +833,127 @@ void removeProvedConditions(const VersionPlan &Plan) {
   }
 }
 
+// A checked exception handler can be a frequent exit. For a unit controller
+// with indices offset + i * scale, enter an unchecked prefix even when the
+// complete trip range would fail. The post loop resumes all original PHIs.
+bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
+                           DominatorTree &DT, LoopInfo &LI,
+                           unsigned &CloneBudget) {
+  Loop *L = Plan.L;
+  if (Plan.UsesTripCount || !Plan.IV->getType()->isIntegerTy(32) ||
+      !match(Plan.Init, m_Zero()) || !Plan.Step.isOne() ||
+      (Plan.Predicate != ICmpInst::ICMP_SLT &&
+       Plan.Predicate != ICmpInst::ICMP_ULT) ||
+      Plan.CloneCost > CloneBudget ||
+      Plan.IV->getIncomingValueForBlock(L->getLoopPreheader()) != Plan.Init ||
+      !SE.isLoopEntryGuardedByCond(L, Plan.Predicate, SE.getSCEV(Plan.Init),
+                                   SE.getSCEV(Plan.Limit)))
+    return false;
+  if (auto Trips = getLoopEstimatedTripCount(L))
+    if (*Trips < MinVersionedTripCount)
+      return false;
+
+  const SCEV *Step = Plan.Checks.front().Step;
+  Value *Length = Plan.Checks.front().Length;
+  // Scale-one checks are handled by IRCE. Limit this more expensive bound
+  // calculation to an invariant step already available without expansion.
+  if (Step->isOne() || !Step->getType()->isIntegerTy(32) ||
+      !Length->getType()->isIntegerTy(32))
+    return false;
+  Value *Scale;
+  if (auto *C = dyn_cast<SCEVConstant>(Step)) {
+    if (!C->getAPInt().isStrictlyPositive())
+      return false;
+    Scale = C->getValue();
+  } else if (auto *U = dyn_cast<SCEVUnknown>(Step))
+    Scale = U->getValue();
+  else
+    return false;
+
+  unsigned MaxOffset = 0;
+  for (const RangeCheck &Check : Plan.Checks) {
+    auto *Start = dyn_cast<SCEVConstant>(Check.Start);
+    if (Check.Step != Step || Check.Length != Length || !Start ||
+        Start->getAPInt().isNegative())
+      return false;
+    MaxOffset = std::max(MaxOffset, unsigned(Start->getAPInt().getZExtValue()));
+  }
+  for (const CheckCondition &C : Plan.Conditions) {
+    BasicBlock *BB = C.Branch->getParent();
+    BasicBlock *Exit =
+        C.Branch->getSuccessor(L->contains(C.Branch->getSuccessor(0)) ? 1 : 0);
+    if (!DT.dominates(BB, L->getLoopLatch()) ||
+        Exit->getTerminatingDeoptimizeCall())
+      return false;
+  }
+
+  // A single unsigned check at iteration Count must fail, if the source
+  // loop still has iterations. Its first failing mathematical index is at
+  // most (length - 1) + scale, below 2^32 even when it crosses INT32_MAX.
+  // An empty prefix starts directly at the out-of-bounds offset.
+  const RangeCheck &First = Plan.Checks.front();
+  BranchInst *PostCheck = nullptr;
+  if (isa<ConstantInt>(Scale) && Plan.Checks.size() == 1 &&
+      Plan.Conditions.size() == 1 && First.SuccessOnTrue &&
+      First.Condition->getPredicate() == ICmpInst::ICMP_ULT &&
+      First.Condition->getOperand(0) == First.Index &&
+      First.Condition->getOperand(1) == Length &&
+      Plan.Conditions.front().Branch->getCondition() == First.Condition)
+    PostCheck = Plan.Conditions.front().Branch;
+
+  // For a constant scale the length alone tells us when too few accesses
+  // can succeed to amortize the prefix division and the extra loop entry.
+  uint64_t MinLastIndex = MaxOffset;
+  if (auto *Fixed = dyn_cast<ConstantInt>(Scale);
+      Fixed && !PostCheck && MinVersionedTripCount > 1)
+    MinLastIndex += uint64_t(MinVersionedTripCount - 1) * Fixed->getZExtValue();
+  if (MinLastIndex >= INT32_MAX)
+    return false;
+
+  const char *Failure = nullptr;
+  auto Structure = LoopStructure::parseLoopStructure(SE, *L, true, Failure);
+  if (!Structure || !Structure->IndVarIncreasing ||
+      Structure->LoopExitAt != Plan.Limit)
+    return false;
+
+  IRBuilder<> B(L->getLoopPreheader()->getTerminator());
+  Value *Positive = B.CreateICmpSGT(Scale, B.getInt32(0));
+  Value *Divisor = B.CreateSelect(Positive, Scale, B.getInt32(1));
+  Value *HasPrefix = B.CreateICmpUGT(Length, B.getInt32(MinLastIndex));
+  Value *Last = B.CreateSub(Length, B.getInt32(MaxOffset + 1));
+  // On the selected path every index stays in [0, length), within signed
+  // i32. A nonpositive scale or a short prefix takes the checked loop.
+  Value *Count = B.CreateAdd(B.CreateUDiv(Last, Divisor), B.getInt32(1));
+  Count =
+      B.CreateSelect(B.CreateAnd(Positive, HasPrefix), Count, B.getInt32(0));
+  Value *End = B.CreateBinaryIntrinsic(Intrinsic::umin, Count, Plan.Limit);
+  LoopConstrainer::SubRanges Ranges;
+  Ranges.HighLimit = SE.getUnknown(End);
+  Loop *Post = nullptr;
+  auto RecordPost = [&](Loop *NewLoop, bool) { Post = NewLoop; };
+  LoopConstrainer Constrainer(*L, LI, RecordPost, *Structure, SE, DT,
+                              Plan.IV->getType(), Ranges);
+  auto FoldPostCheck = [&](const ValueToValueMapTy &Map) {
+    if (PostCheck)
+      if (auto *Clone = dyn_cast_or_null<BranchInst>(Map.lookup(PostCheck)))
+        if (Clone->isConditional())
+          Clone->setCondition(B.getFalse());
+  };
+  if (!Constrainer.run(FoldPostCheck)) {
+    RecursivelyDeleteTriviallyDeadInstructions(End);
+    return false;
+  }
+  removeProvedConditions(Plan);
+  addStringMetadataToLoop(L, VersionedMD, 1);
+  addStringMetadataToLoop(Post, VersionedMD, 1);
+  CloneBudget -= Plan.CloneCost;
+  return true;
+}
+
 bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
                   LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
-                  OptimizationRemarkEmitter &ORE) {
+                  OptimizationRemarkEmitter &ORE, const BlockFrequencyInfo *BFI,
+                  unsigned &CloneBudget) {
   Loop *L = Plan.L;
   BasicBlock *CheckBB = L->getLoopPreheader();
   Instruction *At = CheckBB->getTerminator();
@@ -953,86 +1118,99 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     removeProvedConditions(Plan);
     return true;
   }
-  if (auto Trips = getLoopEstimatedTripCount(L)) {
-    if (*Trips < MinVersionedTripCount) {
-      constexpr auto Kind = TargetTransformInfo::TCK_RecipThroughput;
-      InstructionCost EntryCost = TTI.getCFInstrCost(Instruction::Br, Kind);
-      SmallPtrSet<Instruction *, 32> EntryNodes;
-      SmallVector<Value *, 32> Work{Guard};
-      for (Instruction *I : Expander.getAllInsertedInstructions())
-        Work.push_back(I);
-      while (!Work.empty()) {
-        auto *I = dyn_cast<Instruction>(Work.pop_back_val());
-        if (!I || (I->getParent() != GuardBB &&
-                   !Expander.isInsertedInstruction(I)) ||
-            !EntryNodes.insert(I).second)
-          continue;
-        EntryCost += TTI.getInstructionCost(I, Kind);
-        append_range(Work, I->operand_values());
-      }
-      // Count only instructions whose entire use slice is removed. Mixed
-      // boolean conditions and comparisons also used by state remain charged
-      // to the loop, rather than overstating the benefit of versioning.
-      SmallPtrSet<Instruction *, 32> Removed;
-      for (const CheckCondition &Condition : Plan.Conditions) {
-        Removed.insert(Condition.Branch);
-        for (Instruction *I : Condition.Nodes)
-          Removed.insert(I);
-      }
-      bool Pruned;
-      do {
-        Pruned = false;
-        for (Instruction *I : SmallVector<Instruction *, 32>(Removed.begin(),
-                                                            Removed.end()))
-          if (!I->isTerminator() &&
-              any_of(I->users(), [&](User *U) {
-                return !Removed.contains(dyn_cast<Instruction>(U));
-              })) {
-            Removed.erase(I);
-            Pruned = true;
-          }
-      } while (Pruned);
-      SmallPtrSet<Value *, 16> Proved;
-      for (const RangeCheck &Check : Plan.Checks)
-        Proved.insert(Check.Condition);
-      InstructionCost IterationSavings = 0;
-      for (const CheckCondition &Condition : Plan.Conditions) {
-        for (Instruction *I : Condition.Nodes)
-          if (all_of(I->operand_values(), [&](Value *V) {
-                return isa<ConstantInt>(V) || Proved.contains(V);
-              }))
-            Proved.insert(I);
-        if (Proved.contains(Condition.Branch->getCondition()))
-          IterationSavings +=
-              TTI.getInstructionCost(Condition.Branch, Kind);
-      }
-      SmallPtrSet<ICmpInst *, 8> Counted;
-      for (const RangeCheck &Check : Plan.Checks)
-        if (Counted.insert(Check.Condition).second &&
-            all_of(Check.Condition->users(), [&](User *U) {
-              return Removed.contains(dyn_cast<Instruction>(U));
-            }))
-          IterationSavings += TTI.getInstructionCost(Check.Condition, Kind);
-      if (!EntryCost.isValid() || !IterationSavings.isValid() ||
-          IterationSavings <= 0 ||
-          EntryCost > IterationSavings * *Trips) {
-        emitMissed(ORE, L, "EntryCost",
-                   "entry guard cost is not amortized by the estimated trip "
-                   "count");
-        return false;
-      }
-      ORE.emit([&] {
-        return OptimizationRemark("jeandle-affine-check-versioning", "ShortGuard",
-                                  At)
-               << "short affine guard entry cost "
-               << ore::NV("EntryCost", EntryCost.getValue())
-               << " amortized by " << ore::NV("TripCount", *Trips)
-               << " trips saving "
-               << ore::NV("IterationSavings", IterationSavings.getValue())
-               << " per iteration";
-      });
-    }
+  if (Plan.CloneCost > CloneBudget) {
+    emitMissed(ORE, L, "CloneBudget", "function clone budget exceeded");
+    return false;
   }
+  auto EstimatedTrips = getLoopEstimatedTripCount(L);
+  if (BFI || (EstimatedTrips && *EstimatedTrips < MinVersionedTripCount)) {
+    unsigned TripCount = EstimatedTrips.value_or(MinVersionedTripCount);
+    constexpr auto Kind = TargetTransformInfo::TCK_RecipThroughput;
+    InstructionCost EntryCost = TTI.getCFInstrCost(Instruction::Br, Kind);
+    SmallPtrSet<Instruction *, 32> EntryNodes;
+    SmallVector<Value *, 32> Work{Guard};
+    for (Instruction *I : Expander.getAllInsertedInstructions())
+      Work.push_back(I);
+    while (!Work.empty()) {
+      auto *I = dyn_cast<Instruction>(Work.pop_back_val());
+      if (!I ||
+          (I->getParent() != GuardBB && !Expander.isInsertedInstruction(I)) ||
+          !EntryNodes.insert(I).second)
+        continue;
+      EntryCost += TTI.getInstructionCost(I, Kind);
+      append_range(Work, I->operand_values());
+    }
+    // Count only instructions whose entire use slice is removed. Mixed
+    // boolean conditions and comparisons also used by state remain charged
+    // to the loop, rather than overstating the benefit of versioning.
+    SmallPtrSet<Instruction *, 32> Removed;
+    for (const CheckCondition &Condition : Plan.Conditions) {
+      Removed.insert(Condition.Branch);
+      for (Instruction *I : Condition.Nodes)
+        Removed.insert(I);
+    }
+    bool Pruned;
+    do {
+      Pruned = false;
+      for (Instruction *I :
+           SmallVector<Instruction *, 32>(Removed.begin(), Removed.end()))
+        if (!I->isTerminator() && any_of(I->users(), [&](User *U) {
+              return !Removed.contains(dyn_cast<Instruction>(U));
+            })) {
+          Removed.erase(I);
+          Pruned = true;
+        }
+    } while (Pruned);
+    SmallPtrSet<Value *, 16> Proved;
+    for (const RangeCheck &Check : Plan.Checks)
+      Proved.insert(Check.Condition);
+    InstructionCost Savings = 0;
+    auto CountSaving = [&](Instruction *I) {
+      uint64_t Visits = TripCount;
+      if (BFI) {
+        auto Frequency = BFI->getBlockFreq(I->getParent()).getFrequency();
+        auto Header = BFI->getBlockFreq(L->getHeader()).getFrequency();
+        Visits = Header ? BranchProbability::getBranchProbability(
+                              std::min(Frequency, Header), Header)
+                              .scale(TripCount)
+                        : 0;
+      }
+      Savings += TTI.getInstructionCost(I, Kind) * Visits;
+    };
+    for (const CheckCondition &Condition : Plan.Conditions) {
+      for (Instruction *I : Condition.Nodes)
+        if (all_of(I->operand_values(), [&](Value *V) {
+              return isa<ConstantInt>(V) || Proved.contains(V);
+            }))
+          Proved.insert(I);
+      if (Proved.contains(Condition.Branch->getCondition()))
+        CountSaving(Condition.Branch);
+    }
+    SmallPtrSet<ICmpInst *, 8> Counted;
+    for (const RangeCheck &Check : Plan.Checks)
+      if (Counted.insert(Check.Condition).second &&
+          all_of(Check.Condition->users(), [&](User *U) {
+            return Removed.contains(dyn_cast<Instruction>(U));
+          }))
+        CountSaving(Check.Condition);
+    if (!EntryCost.isValid() || !Savings.isValid() || Savings <= 0 ||
+        EntryCost > Savings) {
+      emitMissed(ORE, L, "EntryCost",
+                 "entry guard cost is not amortized by the estimated trip "
+                 "count");
+      return false;
+    }
+    ORE.emit([&] {
+      return OptimizationRemark("jeandle-affine-check-versioning", "ShortGuard",
+                                At)
+             << "short affine guard entry cost "
+             << ore::NV("EntryCost", EntryCost.getValue()) << " amortized over "
+             << ore::NV("TripCount", TripCount)
+             << " trips with estimated savings "
+             << ore::NV("Savings", Savings.getValue());
+    });
+  }
+  CloneBudget -= Plan.CloneCost;
   Cleaner.markResultUsed();
   CheckBB->splice(At->getIterator(), GuardBB);
   RemoveGuard.release();
@@ -1079,6 +1257,15 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
   bool Changed = jeandle::foldResidualCheckFacts(F, FAM);
   if (Changed)
     FAM.invalidate(F, PreservedAnalyses::none());
+  unsigned CloneBudget = FunctionCloneBudget;
+  if (MDNode *Cost = F.getMetadata(CloneCostMD)) {
+    auto *N = Cost->getNumOperands() == 1
+                  ? mdconst::dyn_extract<ConstantInt>(Cost->getOperand(0))
+                  : nullptr;
+    CloneBudget -= N ? N->getValue().getLimitedValue(FunctionCloneBudget)
+                     : FunctionCloneBudget;
+  }
+  unsigned InitialBudget = CloneBudget;
   for (unsigned Versions = 0; Versions != 4; ++Versions) {
     auto &LI = FAM.getResult<LoopAnalysis>(F);
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
@@ -1092,7 +1279,13 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
       auto Plan = planVersion(L, SE, DT, AC, ORE);
       if (!Plan)
         continue;
-      if (!applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE))
+      const BlockFrequencyInfo *BFI = nullptr;
+      if (any_of(Plan->Conditions, [&](const CheckCondition &C) {
+            return !DT.dominates(C.Branch->getParent(), L->getLoopLatch());
+          }))
+        BFI = &FAM.getResult<BlockFrequencyAnalysis>(F);
+      if (!constrainAffinePrefix(*Plan, SE, DT, LI, CloneBudget) &&
+          !applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE, BFI, CloneBudget))
         continue;
       // All loop/SCEV/MemorySSA caches must be refreshed before planning a
       // different source loop. No analysis from this iteration is read again.
@@ -1103,5 +1296,11 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
     if (!Versioned)
       break;
   }
+  if (CloneBudget != InitialBudget)
+    F.setMetadata(
+        CloneCostMD,
+        MDNode::get(F.getContext(), ConstantAsMetadata::get(ConstantInt::get(
+                                        Type::getInt32Ty(F.getContext()),
+                                        FunctionCloneBudget - CloneBudget))));
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

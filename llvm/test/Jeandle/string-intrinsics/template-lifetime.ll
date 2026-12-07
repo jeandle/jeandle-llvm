@@ -1,5 +1,6 @@
-; RUN: opt -S -passes='jeandle-inline-driver,globaldce' -jeandle-vm-callback-log=%S/Inputs/template-lifetime.cblog -verify-each %s | FileCheck %s --check-prefix=LIVE
-; RUN: opt -S -passes='jeandle-inline-driver,globaldce,java-operation-lower<phase=1>,java-operation-lower<phase=9>,java-operation-deletion' -jeandle-vm-callback-log=%S/Inputs/template-lifetime.cblog -verify-each %s | FileCheck %s --check-prefix=LOWER
+; RUN: opt -S -passes='java-operation-lower<phase=0>,java-operation-deletion<before-inline>' -verify-each %s | FileCheck %s --check-prefix=PARSER --implicit-check-not=@ir_only
+; RUN: opt -S -passes='java-operation-deletion<before-inline>,jeandle-inline-driver,java-operation-deletion<after-inline>,globaldce' -jeandle-vm-callback-log=%S/Inputs/template-lifetime.cblog -verify-each %s | FileCheck %s --check-prefix=LIVE
+; RUN: opt -S -passes='java-operation-deletion<before-inline>,jeandle-inline-driver,java-operation-deletion<after-inline>,globaldce,java-operation-lower<phase=1>,java-operation-lower<phase=9>,java-operation-deletion' -jeandle-vm-callback-log=%S/Inputs/template-lifetime.cblog -verify-each %s | FileCheck %s --check-prefix=LOWER
 ;
 ; A replayed callee introduces the only reference to the private phase-1 op.
 ; Definitions needed by later barrier insertion remain rooted by llvm.used;
@@ -28,6 +29,8 @@ define private hotspotcc i32 @jeandle.dead_helper() #3 { ret i32 17 }
 define private hotspotcc void @jeandle.late_barrier() #4 { ret void }
 define hotspotcc void @jeandle.runtime_operation() #3 { ret void }
 
+define i32 @ir_only() "lower-phase"="0" "jeandle.template-helper" { ret i32 0 }
+
 attributes #0 = { "java-method"="1" }
 attributes #1 = { "java-method"="101" }
 attributes #2 = { "monomorphic-target" }
@@ -37,6 +40,8 @@ attributes #4 = { "lower-phase"="9" noinline }
 !static-call-patch-size = !{!0}
 !0 = !{i32 5}
 
+; PARSER: call hotspotcc i32 @callee_example
+; PARSER: define private hotspotcc i32 @jeandle.example_op
 ; LIVE: @llvm.used = {{.*}}@jeandle.late_barrier
 ; LIVE-LABEL: define hotspotcc i32 @root(
 ; LIVE: call {{.*}}@jeandle.example_op()

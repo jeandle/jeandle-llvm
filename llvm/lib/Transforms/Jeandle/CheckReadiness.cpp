@@ -463,7 +463,8 @@ MDNode *checkSnapshot(Function &F) {
     for (StringRef Kind : {StringRef(AccessMD), StringRef(LengthMD)})
       if (MDNode *Origin = I.getMetadata(Kind))
         Entry.push_back(MDNode::get(C, {MDString::get(C, Kind), Origin}));
-    if (auto *CB = dyn_cast<CallBase>(&I)) {
+    if (CB && (CB->getIntrinsicID() == Intrinsic::experimental_deoptimize ||
+               CB->getOperandBundle(LLVMContext::OB_deopt))) {
       auto Parsed = jeandle::pea::parseDeoptBundle(*CB);
       if (Parsed.Bundle)
         for (const auto &Scope : Parsed.Bundle->Scopes) {

@@ -4,6 +4,8 @@
 ; RUN: opt -passes=jeandle-check-readiness -jeandle-check-readiness -S %s -o %t.after
 ; RUN: diff %t.before %t.after
 ; RUN: opt -passes=jeandle-check-optimization -jeandle-check-readiness -verify-each -S %s | FileCheck %s --check-prefix=INVENTORY
+; RUN: opt -passes='function(jeandle-check-optimization,dce,jeandle-check-readiness)' -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output %s 2>&1 | FileCheck %s --check-prefix=SNAPSHOT
+; SNAPSHOT: min_bound: loop main: structural=Pass (single-latch-affine), elimination=Pass (current-access-proofs)
 ; INVENTORY: define void @min_bound({{.*}} !jeandle.check.provenance !{{[0-9]+}} !jeandle.check.outcomes !{{[0-9]+}}
 ; INVENTORY: !{!"array-access", !"unproven-snapshot"
 ; DISABLED-NOT: readiness
@@ -33,12 +35,14 @@
 ; CHECK: select_latch_check: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (latch-dependency-unknown)
 ; CHECK: unknown_masked_memory: loop loop: structural=Unknown (unmodeled-memory-intrinsic), elimination=Unknown (unmodeled-memory-intrinsic)
 
+declare noundef i32 @jeandle.arraylength(ptr addrspace(1) noundef nonnull) nounwind willreturn memory(read)
 declare void @can_throw()
 declare i32 @llvm.umin.i32(i32, i32)
 declare void @fail() noreturn nounwind
 
-define void @min_bound(ptr noundef nonnull %a, i32 noundef %n) {
+define void @min_bound(ptr noundef nonnull %a, i32 noundef %n, ptr addrspace(1) noundef nonnull %other) {
 entry:
+  %unused = call i32 @jeandle.arraylength(ptr addrspace(1) %other)
   %lp = getelementptr i8, ptr %a, i64 12
   %data = getelementptr i8, ptr %a, i64 16
   %len = load i32, ptr %lp, !jeandle.array.length !0, !noundef !1, !range !2

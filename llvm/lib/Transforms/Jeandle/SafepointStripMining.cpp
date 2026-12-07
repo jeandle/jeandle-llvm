@@ -152,7 +152,8 @@ struct StripMineShape {
 // directly against a loop-invariant limit.
 std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
                                                   ICmpInst *ExitCmp,
-                                                  ScalarEvolution &SE) {
+                                                  ScalarEvolution &SE,
+                                                  DominatorTree &DT) {
   // LoopSimplify form is defined as having a preheader, a single latch, and
   // dedicated exits, so getLoopPreheader()/getLoopLatch() are non-null here.
   if (!L->isLoopSimplifyForm())
@@ -291,8 +292,34 @@ std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
   // entry order and unit step prove that the IV reaches the limit without
   // passing it. A post-tested skeleton preserves the mandatory first
   // iteration, but it cannot supply that reachability proof.
-  if (CanonicalizedNE && !FirstIterationGuaranteed)
-    return std::nullopt;
+  if (CanonicalizedNE && !FirstIterationGuaranteed) {
+    // IRCE can constrain the limit to umin(length, count), with each
+    // operand known positive on a different dominating entry edge.
+    auto UnsignedPred = ICmpInst::getUnsignedPredicate(ContinuePred);
+    auto Guards = ScalarEvolution::LoopGuards::collect(L, SE);
+    const SCEV *GuardedStart = SE.applyLoopGuards(Start, Guards);
+    const SCEV *GuardedLimit = SE.applyLoopGuards(Limit, Guards);
+    if (!SE.isKnownPredicate(UnsignedPred, GuardedStart, GuardedLimit) &&
+        !SE.isLoopEntryGuardedByCond(L, UnsignedPred, Start, Limit))
+      return std::nullopt;
+    ContinuePred = UnsignedPred;
+    FirstIterationGuaranteed = true;
+  }
+  if (FirstIterationGuaranteed) {
+    Instruction *Point = Preheader->getTerminator();
+    Value *EntryIV = IV.Phi->getIncomingValueForBlock(Preheader);
+    Value *EntryLimit = ExitCmp->getOperand(LimitIdx);
+    bool NonUndef = isGuaranteedNotToBeUndef(EntryIV, nullptr, Point, &DT) &&
+                    isGuaranteedNotToBeUndef(EntryLimit, nullptr, Point, &DT);
+    // Equality needs the entry order to hold for the actual latch operands.
+    if (CanonicalizedNE && !NonUndef)
+      return std::nullopt;
+    // A freeze can choose a value outside the ordered range for poison or
+    // undef. Preserve the mandatory first iteration and its side exits.
+    FirstIterationGuaranteed =
+        NonUndef && isGuaranteedNotToBePoison(EntryIV, nullptr, Point, &DT) &&
+        isGuaranteedNotToBePoison(EntryLimit, nullptr, Point, &DT);
+  }
 
   return StripMineShape{Preheader,   Header,      Latch,
                         ExitingBB,   ExitBB,      Br,
@@ -438,7 +465,7 @@ buildStripMinePlanWithIV(Loop *L, const IVInfo &IV, ICmpInst *ExitCmp,
                          CallInst *PollToMove, ArrayRef<CallInst *> AllPolls,
                          MemorySSA &MSSA, DominatorTree &DT,
                          ScalarEvolution &SE, bool AllowRuntimeVersioning) {
-  auto MaybeShape = checkStripMineShape(L, IV, ExitCmp, SE);
+  auto MaybeShape = checkStripMineShape(L, IV, ExitCmp, SE, DT);
   if (!MaybeShape) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                       << ": unsupported loop shape\n");

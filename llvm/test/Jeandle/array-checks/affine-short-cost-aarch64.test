@@ -15,5 +15,5 @@
 ; CHECK: %ok = icmp ult i64
 ; CHECK: br i1 %ok, label %body, label %fail
 
-; COST: short affine guard entry cost 8 amortized by 8 trips saving 1 per iteration
+; COST: short affine guard entry cost 8 amortized over 8 trips with estimated savings 8
 ; COST-COUNT-2: entry guard cost is not amortized by the estimated trip count

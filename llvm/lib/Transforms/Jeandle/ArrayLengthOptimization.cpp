@@ -18,8 +18,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Analysis/MustExecute.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
@@ -27,7 +28,9 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
@@ -50,6 +53,74 @@ static CallInst *getArrayLength(Instruction &I) {
           jeandle::JavaHeapAddrSpace)
     return nullptr;
   return CI;
+}
+
+// LICM may discard metadata on a speculated field load, and unswitching
+// may freeze its null comparison. Verify the declared Java field on demand.
+// Java initializes every reference field to null or a defined oop, so the
+// freeze preserves this comparison even when the load has lost !noundef.
+static bool isGuardedArrayField(Value *Array, BasicBlock *Preheader,
+                                const jeandle::VMCallbacks *CB) {
+  BasicBlock *Pred = Preheader->getSinglePredecessor();
+  auto *Br = Pred ? dyn_cast<BranchInst>(Pred->getTerminator()) : nullptr;
+  if (!Br || !Br->isConditional() || Br->getSuccessor(0) == Br->getSuccessor(1))
+    return false;
+  Value *Cond = Br->getCondition();
+  if (auto *FI = dyn_cast<FreezeInst>(Cond))
+    Cond = FI->getOperand(0);
+  auto *Cmp = dyn_cast<ICmpInst>(Cond);
+  if (!Cmp || !Cmp->isEquality() || Cmp->hasPoisonGeneratingFlags() ||
+      Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0) !=
+          Preheader ||
+      !((Cmp->getOperand(0) == Array &&
+         isa<ConstantPointerNull>(Cmp->getOperand(1))) ||
+        (Cmp->getOperand(1) == Array &&
+         isa<ConstantPointerNull>(Cmp->getOperand(0)))))
+    return false;
+
+  Function &F = *Preheader->getParent();
+  if (!jeandle::isJeandleJavaMethod(F))
+    return false;
+  const DataLayout &DL = F.getDataLayout();
+  Value *Loaded = Array;
+  if (F.hasFnAttribute(jeandle::Attribute::UseCompressedOops)) {
+    auto *Decode = dyn_cast<AddrSpaceCastInst>(Array);
+    if (!Decode || !jeandle::isNarrowOopType(Decode->getSrcTy()) ||
+        DL.getPointerSizeInBits(jeandle::NarrowOopAddrSpace) != 32)
+      return false;
+    Loaded = Decode->getOperand(0);
+  } else if (DL.getPointerSizeInBits(jeandle::JavaHeapAddrSpace) !=
+                 DL.getPointerSizeInBits() ||
+             DL.getPointerSizeInBits(jeandle::NarrowOopAddrSpace) !=
+                 DL.getPointerSizeInBits())
+    return false;
+  auto *Load = dyn_cast<LoadInst>(Loaded);
+  if (!Load || Load->getOrdering() != AtomicOrdering::Unordered ||
+      Load->hasPoisonGeneratingMetadata())
+    return false;
+  auto *GEP = dyn_cast<GetElementPtrInst>(Load->getPointerOperand());
+  if (!GEP || !GEP->isInBounds() || !jeandle::isWideOopType(GEP->getType()))
+    return false;
+  auto *Holder = dyn_cast<Argument>(GEP->getPointerOperand());
+  if (!Holder || !Holder->hasAttribute(Attribute::NonNull) ||
+      !Holder->hasAttribute(Attribute::NoUndef))
+    return false;
+  APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+  if (!GEP->accumulateConstantOffset(DL, Offset) || !Offset.isNonNegative() ||
+      !Offset.isSignedIntN(32))
+    return false;
+  if (!CB || !CB->GetFieldType || !CB->IsUnverifiedInterface ||
+      !CB->ElementBasicTypeOfArrayKlass)
+    return false;
+  Attribute Klass = F.getAttributes().getParamAttr(
+      Holder->getArgNo(), jeandle::Attribute::JavaKlass);
+  uintptr_t HolderKlass = 0;
+  if (!Klass.isStringAttribute() ||
+      Klass.getValueAsString().getAsInteger(10, HolderKlass) || !HolderKlass)
+    return false;
+  uintptr_t Field = CB->GetFieldType(HolderKlass, Offset.getSExtValue());
+  return Field && !CB->IsUnverifiedInterface(Field) &&
+         jeandle::elementTypeForArrayKlass(Field) != jeandle::JBasicType::Count;
 }
 
 // Length belongs to the array's identity, not its mutable element storage.
@@ -404,6 +475,11 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
   auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+  const auto *CB = jeandle::getVMCallbacks();
+  bool CanQueryTypes = CB && CB->ElementBasicTypeOfArrayKlass &&
+                       CB->IsSubtype && CB->GetSecondarySupers &&
+                       CB->IsEffectivelyFinal && CB->IsInterface &&
+                       CB->GetCommonSuperKlass;
   bool Changed = false;
   // Visit inner loops first so a length may subsequently move past an outer
   // loop as well. Neither motion nor CSE changes CFG or array identity.
@@ -413,18 +489,37 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
     if (!Preheader)
       continue;
     Instruction *InsertPt = Preheader->getTerminator();
+    DenseMap<Value *, bool> ArrayTypes;
+    DenseMap<Value *, bool> GuardedFields;
     for (BasicBlock *BB : L->blocks()) {
       for (Instruction &I : make_early_inc_range(*BB)) {
         CallInst *CI = getArrayLength(I);
         if (!CI)
           continue;
         Value *Array = CI->getArgOperand(0);
-        if (!L->isLoopInvariant(Array) ||
-            !jeandle::knownDefinedNonNull(Array, InsertPt, DT, AC, LI))
+        if (!L->isLoopInvariant(Array) || !DT.dominates(Array, InsertPt))
           continue;
-        // This JavaOp's receiver denotes a live Java array. On the proven
-        // defined, nonnull entry, reading its immutable header cannot throw,
-        // even if an earlier call prevents the original access from executing.
+        bool Safe =
+            bool(jeandle::knownDefinedNonNull(Array, InsertPt, DT, AC, LI));
+        // A checkcast inside the loop can establish the array type only on
+        // the path to this use. Speculation needs that fact at the preheader.
+        if (Safe && !isGuaranteedToExecuteForEveryIteration(CI, L)) {
+          auto [It, Inserted] = ArrayTypes.try_emplace(Array, false);
+          if (Inserted && CanQueryTypes) {
+            LVINullEdgeOracle IsNullEdge{FAM.getResult<LazyValueAnalysis>(F)};
+            auto Type = jeandle::getJavaType(Array, &DT, InsertPt, IsNullEdge);
+            It->second = jeandle::elementTypeForArrayKlass(Type.Klass) !=
+                         jeandle::JBasicType::Count;
+          }
+          Safe = It->second;
+        }
+        if (!Safe) {
+          auto [It, Inserted] = GuardedFields.try_emplace(Array, false);
+          if (Inserted)
+            It->second = isGuardedArrayField(Array, Preheader, CB);
+          if (!It->second)
+            continue;
+        }
         CI->moveBefore(InsertPt->getIterator());
         Changed = true;
       }

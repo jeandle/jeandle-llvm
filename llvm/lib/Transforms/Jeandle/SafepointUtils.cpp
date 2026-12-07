@@ -247,26 +247,23 @@ bool llvm::jeandle::backedgeCountProvablyLessThan(Loop &L,
   return Value.ult(APInt(Value.getBitWidth(), ExclusiveLimit));
 }
 
-// A defined no-wrap add/sub gives a mathematical distance from Start. For
-// unsigned clamps, a min/max of a saturating batch end and the source limit
-// can only shorten that distance.
-static bool hasNonWrappingUpdate(Value *V, bool Signed, bool Increasing) {
-  auto *BO = dyn_cast<BinaryOperator>(V);
-  if (!BO || (BO->getOpcode() != Instruction::Add &&
-              BO->getOpcode() != Instruction::Sub))
+// Instruction flags establish progress only for a single update of this PHI.
+static bool hasNonWrappingUpdate(PHINode &Phi, BasicBlock *Latch,
+                                 const APInt &Step, bool Signed) {
+  auto *BO = dyn_cast<BinaryOperator>(Phi.getIncomingValueForBlock(Latch));
+  if (!BO ||
+      (BO->getOpcode() != Instruction::Add &&
+       BO->getOpcode() != Instruction::Sub) ||
+      !(Signed ? BO->hasNoSignedWrap() : BO->hasNoUnsignedWrap()))
     return false;
-  if (Signed)
-    return BO->hasNoSignedWrap();
-  if (!BO->hasNoUnsignedWrap())
+  if (BO->getOpcode() == Instruction::Add)
+    return (Signed || !Step.isNegative()) &&
+           jeandle::getConstantAddStep(BO, &Phi) == Step;
+  if (BO->getOperand(0) != &Phi)
     return false;
   auto *C = dyn_cast<ConstantInt>(BO->getOperand(1));
-  if (Increasing && BO->getOpcode() == Instruction::Add) {
-    if (!C)
-      C = dyn_cast<ConstantInt>(BO->getOperand(0));
-  } else if (Increasing || BO->getOpcode() != Instruction::Sub) {
-    return false;
-  }
-  return C && !C->isNegative();
+  return C && !C->getValue().isMinSignedValue() &&
+         (Signed || !C->isNegative()) && -C->getValue() == Step;
 }
 
 static bool
@@ -295,8 +292,8 @@ isProgressFromImpl(Value *V, Value *Base, bool Signed, bool Increasing,
         if (auto *Phi = dyn_cast<PHINode>(V)) {
           if (Phi->getParent() == AR->getLoop()->getHeader())
             if (BasicBlock *Latch = AR->getLoop()->getLoopLatch())
-              NoWrap |= hasNonWrappingUpdate(
-                  Phi->getIncomingValueForBlock(Latch), Signed, Increasing);
+              NoWrap |=
+                  hasNonWrappingUpdate(*Phi, Latch, Step->getAPInt(), Signed);
         }
         if (NoWrap)
           return true;
@@ -463,8 +460,7 @@ bool llvm::jeandle::isBoundedStripMinedInner(Loop &L, ScalarEvolution &SE,
       Value *Start = Phi.getIncomingValueForBlock(Preheader);
       bool NoWrap = Signed ? AR->hasNoSignedWrap()
                            : Increasing && AR->hasNoUnsignedWrap();
-      NoWrap |= hasNonWrappingUpdate(Phi.getIncomingValueForBlock(Latch),
-                                     Signed, Increasing);
+      NoWrap |= hasNonWrappingUpdate(Phi, Latch, Step->getAPInt(), Signed);
       // A modular add of a negative stride cannot carry LLVM's nuw flag.
       // For an unsigned countdown, prove no borrow directly: the first
       // update starts at or above |step|, and a continuation cannot take the

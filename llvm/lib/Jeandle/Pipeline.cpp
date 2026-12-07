@@ -157,7 +157,12 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
                                                  OptimizationLevel Level,
                                                  PipelineMode Mode) {
   ModulePassManager PM;
+  const bool CanInline = Mode == PipelineMode::MethodCompilation &&
+                         JeandleInlinePolicy != InlinePolicy::Off;
   PM.addPass(JavaOperationLower(0));
+  PM.addPass(JavaOperationDeletion(CanInline
+                                       ? JavaOperationDeletion::BeforeInline
+                                       : JavaOperationDeletion::AfterInline));
   FunctionPassManager PreCHACleanup;
   // RecoverTypeInfo runs first so that oop loads (including array element
   // loads, which the frontend deliberately leaves untyped) carry !java-klass
@@ -193,6 +198,8 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
       break;
     }
   }
+  if (CanInline)
+    PM.addPass(JavaOperationDeletion(JavaOperationDeletion::AfterInline));
   FunctionPassManager PostInlineCleanup;
   PostInlineCleanup.addPass(SafepointPollNormalization());
   // Release dead check frame states before length folding decides whether
@@ -444,6 +451,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(CharacterIntrinsicSpecialization(
       /*ExpandLargeArrays=*/false, /*ExpandDynamic=*/true)));
   PM.addPass(JavaOperationLower(1));
+  PM.addPass(JavaOperationDeletion(JavaOperationDeletion::BeforeO3));
   // TODO: Investigate aliasing, barrier memory effects and unroll costs that
   // inhibit field-load hoisting and profitable unrolling in cache setter loops.
   // Preserve safepoint coverage and lower raw oop-derived barrier addresses
@@ -487,10 +495,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // optimization opportunities while keeping raw derived addresses local to the
   // final barrier code.
   PM.addPass(JavaOperationLower(9));
-  // Erase JavaOp definitions that have been fully lowered (user-empty) and are
-  // no longer referenced. This must run after the inline driver and all
-  // JavaOperationLower phases: every JavaOp must stay alive while replayed
-  // callee bodies may still resolve them by name during inlining.
   PM.addPass(JavaOperationDeletion());
   PM.addPass(createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
   PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));

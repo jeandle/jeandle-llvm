@@ -1818,6 +1818,20 @@ Expected<JeandlePipelineParams> parseJeandlePipelineParams(StringRef Params) {
   return Result;
 }
 
+Expected<JavaOperationDeletion::Stage>
+parseJavaOperationDeletionOptions(StringRef Params) {
+  if (Params.empty())
+    return JavaOperationDeletion::Final;
+  if (Params == "before-inline")
+    return JavaOperationDeletion::BeforeInline;
+  if (Params == "after-inline")
+    return JavaOperationDeletion::AfterInline;
+  if (Params == "before-o3")
+    return JavaOperationDeletion::BeforeO3;
+  return make_error<StringError>("unknown JavaOp deletion stage: " + Params,
+                                 inconvertibleErrorCode());
+}
+
 Expected<int> parseJavaOperationLowerOptions(StringRef Params) {
   int Result;
   if (!Params.consume_front("phase=") || Params.getAsInteger(0, Result)) {

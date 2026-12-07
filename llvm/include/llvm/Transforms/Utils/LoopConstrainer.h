@@ -219,7 +219,9 @@ public:
                   DominatorTree &DT, Type *T, SubRanges SR);
 
   // Entry point for the algorithm.  Returns true on success.
-  bool run();
+  // On success, PostLoopCloned can specialize cloned instructions through
+  // their original-to-clone mapping after loop canonicalization.
+  bool run(function_ref<void(const ValueToValueMapTy &)> PostLoopCloned = {});
 };
 } // namespace llvm
 

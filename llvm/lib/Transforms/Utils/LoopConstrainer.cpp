@@ -722,7 +722,8 @@ Loop *LoopConstrainer::createClonedLoopStructure(Loop *Original, Loop *Parent,
   return &New;
 }
 
-bool LoopConstrainer::run() {
+bool LoopConstrainer::run(
+    function_ref<void(const ValueToValueMapTy &)> PostLoopCloned) {
   BasicBlock *Preheader = OriginalLoop.getLoopPreheader();
   assert(Preheader != nullptr && "precondition!");
 
@@ -905,5 +906,7 @@ bool LoopConstrainer::run() {
   /// -1 is MAX_UINT in terms of unsigned int. Adding anything but zero will
   /// overflow, therefore NUW flag is not legal here.
 
+  if (PostL && PostLoopCloned)
+    PostLoopCloned(PostLoop.Map);
   return true;
 }

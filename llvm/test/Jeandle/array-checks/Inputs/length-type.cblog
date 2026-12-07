@@ -1,0 +1,4 @@
+IsInterface 101 = false
+GetSecondarySupers 101 = []
+ElementBasicTypeOfArrayKlass 101 = 4
+IsEffectivelyFinal 101 = true

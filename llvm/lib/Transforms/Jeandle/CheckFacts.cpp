@@ -93,6 +93,12 @@ CheckProof llvm::jeandle::knownDefinedNonNull(Value *V, Instruction *Point,
   SmallPtrSet<Loop *, 4> CarrierLoops;
   unsigned Budget = 512;
   SimplifyQuery Q(Point->getModule()->getDataLayout(), &DT, &AC, Point);
+  // Test a guard on the merged value itself before examining its inputs.
+  // At this point the guard describes the current dynamic SSA value.
+  if (isa<SelectInst, PHINode>(V) &&
+      isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT) &&
+      isKnownNonZero(V, Q))
+    return Result(CheckProofReason::Proven);
   while (!Pending.empty()) {
     Value *Current = Pending.pop_back_val();
     if (!Seen.insert(Current).second)
@@ -174,6 +180,70 @@ struct Relation {
   Value *LHS;
   Value *RHS;
 };
+
+// A nonnegative variable stride preserves a signed induction interval if even
+// the greatest possible last update fits in the native width.
+static bool isBoundedInduction(Value *Index, Value *Length, Instruction *Check,
+                               ScalarEvolution &SE, DominatorTree &DT,
+                               AssumptionCache &AC) {
+  auto *Phi = dyn_cast<PHINode>(Index);
+  if (!Phi || Phi->getNumIncomingValues() != 2)
+    return false;
+  const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Phi));
+  if (!AR || !AR->isAffine() || Phi->getParent() != AR->getLoop()->getHeader())
+    return false;
+  const Loop *L = AR->getLoop();
+  BasicBlock *PH = L->getLoopPredecessor(), *Latch = L->getLoopLatch();
+  if (!PH || !Latch || !L->contains(Check) || !L->isLoopInvariant(Length))
+    return false;
+  auto *Add = dyn_cast<BinaryOperator>(Phi->getIncomingValueForBlock(Latch));
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  auto *Cmp = L->getLatchCmpInst();
+  if (!Add || Add->getOpcode() != Instruction::Add || !Cmp)
+    return false;
+  Value *Step =
+      Add->getOperand(0) == Phi ? Add->getOperand(1) : Add->getOperand(0);
+  if (isa<Constant>(Step) || !L->isLoopInvariant(Step) ||
+      (Add->getOperand(0) != Phi && Add->getOperand(1) != Phi))
+    return false;
+  bool ExitOnTrue = Br->getSuccessor(1) == Phi->getParent();
+  if (Br->getSuccessor(ExitOnTrue ? 1 : 0) != Phi->getParent() ||
+      L->contains(Br->getSuccessor(ExitOnTrue ? 0 : 1)))
+    return false;
+  auto Pred = ExitOnTrue ? Cmp->getInversePredicate() : Cmp->getPredicate();
+  Value *Limit = Cmp->getOperand(1);
+  if (Cmp->getOperand(0) != Add) {
+    if (Limit != Add)
+      return false;
+    Limit = Cmp->getOperand(0);
+    Pred = ICmpInst::getSwappedPredicate(Pred);
+  }
+  if (Pred != ICmpInst::ICMP_SLT || !L->isLoopInvariant(Limit))
+    return false;
+
+  Value *Start = Phi->getIncomingValueForBlock(PH);
+  Instruction *Point = PH->getTerminator();
+  for (Value *V : {Start, Step, Limit, Length})
+    if (!DT.dominates(V, Point) ||
+        !isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT))
+      return false;
+
+  auto Guards = ScalarEvolution::LoopGuards::collect(L, SE);
+  auto AtEntry = [&](Value *V) {
+    return SE.applyLoopGuards(SE.getSCEV(V), Guards);
+  };
+  auto *StartS = AtEntry(Start), *StepS = AtEntry(Step),
+       *LimitS = AtEntry(Limit);
+  if (SE.getSignedRangeMin(StepS).isNegative() ||
+      SE.getSignedRangeMin(StartS).isNegative() ||
+      !SE.isKnownPredicate(ICmpInst::ICMP_SLT, StartS, LimitS) ||
+      !SE.isKnownPredicate(ICmpInst::ICMP_SLE, SE.getSCEV(Limit),
+                           SE.getSCEV(Length)))
+    return false;
+  APInt Last = SE.getSignedRangeMax(LimitS) - 1;
+  return Last.sle(APInt::getSignedMaxValue(Last.getBitWidth()) -
+                  SE.getSignedRangeMax(StepS));
+}
 
 class RangeProof {
   Instruction *Point;
@@ -713,6 +783,8 @@ CheckProof llvm::jeandle::proveUnsignedLessThan(Value *Index, Value *Length,
   if ((Width != 32 && Width != 64) || Index->getType() != Length->getType() ||
       !DT.isReachableFromEntry(Point->getParent()))
     return {CheckProofReason::Unsupported, Point, Width, Index, Length};
+  if (SE && isBoundedInduction(Index, Length, Point, *SE, DT, AC))
+    return {CheckProofReason::Proven, Point, Width, Index, Length};
   RangeProof Proof(Point, DT, AC, SE);
   if (!Proof.defined(Index) || !Proof.defined(Length))
     return {Proof.budgetExhausted() ? CheckProofReason::Budget

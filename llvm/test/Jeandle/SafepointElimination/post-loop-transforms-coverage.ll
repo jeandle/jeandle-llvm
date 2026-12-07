@@ -20,7 +20,7 @@
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
-define void @unroll_after_strip_mining(ptr %a, i32 %n) "java-method" {
+define void @unroll_after_strip_mining(ptr %a, i32 noundef %n) "java-method" {
 entry:
   %positive = icmp sgt i32 %n, 0
   br i1 %positive, label %preheader, label %exit
@@ -62,7 +62,7 @@ exit:
 ; ROTATE:       attributes #[[RPOLL]] = { "jeandle.strip-mined-poll" }
 
 define void @version_licm_after_strip_mining(ptr %a, ptr %invariant,
-                                             i32 %n) "java-method" {
+                                             i32 noundef %n) "java-method" {
 entry:
   %positive = icmp sgt i32 %n, 0
   br i1 %positive, label %preheader, label %exit

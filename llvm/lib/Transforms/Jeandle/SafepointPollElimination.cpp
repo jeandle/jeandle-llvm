@@ -17,6 +17,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -26,6 +27,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
@@ -44,7 +46,7 @@ using jeandle::RequiredPolls;
 
 static cl::opt<bool> EnableBranchPollCoalescing(
     "jeandle-enable-branch-poll-coalescing", cl::Hidden, cl::init(false),
-    cl::desc("Allow poll coalescing across branches and merges before O3."));
+    cl::desc("Override profile-guided coalescing of polls across branches."));
 
 [[maybe_unused]] StringRef modeName(SafepointPollEliminationMode Mode) {
   switch (Mode) {
@@ -58,14 +60,71 @@ static cl::opt<bool> EnableBranchPollCoalescing(
   llvm_unreachable("unknown SafepointPollEliminationMode");
 }
 
+// Removing the last side effect from each arm allows SimplifyCFG to turn
+// the diamond into selects. Charge the more expensive speculative arm and
+// the selects against the estimated cost of mispredicting this branch.
+static void findProfitableDiamond(BasicBlock &BB,
+                                  const TargetTransformInfo &TTI,
+                                  SmallPtrSetImpl<BasicBlock *> &Sources) {
+  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+  uint64_t True, False;
+  if (!Br || !Br->isConditional() || !extractBranchWeights(*Br, True, False) ||
+      !True || !False)
+    return;
+  BasicBlock *Left = Br->getSuccessor(0), *Right = Br->getSuccessor(1);
+  BasicBlock *Join = Left->getSingleSuccessor();
+  if (!Join || Left == Right || Right->getSingleSuccessor() != Join ||
+      Left->getSinglePredecessor() != &BB ||
+      Right->getSinglePredecessor() != &BB || !Join->hasNPredecessors(2))
+    return;
+
+  auto Minority = BranchProbability::getBranchProbability(std::min(True, False),
+                                                          True + False);
+  if (Minority.getCompl() >= TTI.getPredictableBranchThreshold())
+    return;
+  InstructionCost Penalty = TTI.getBranchMispredictPenalty();
+  if (!Penalty.isValid() || Penalty <= 0)
+    return;
+  InstructionCost Budget(Minority.scale(Penalty.getValue()));
+  InstructionCost SelectCost = 0;
+  for (PHINode &Phi : Join->phis()) {
+    SelectCost += TTI.getCmpSelInstrCost(
+        Instruction::Select, Phi.getType(), Br->getCondition()->getType(),
+        CmpInst::BAD_ICMP_PREDICATE, TTI::TCK_Latency);
+    if (SelectCost > Budget)
+      return;
+  }
+
+  bool HasPoll = false;
+  for (BasicBlock *Arm : {Left, Right}) {
+    InstructionCost Cost = SelectCost;
+    for (Instruction &I : *Arm) {
+      if (isSafepointPoll(I)) {
+        HasPoll = true;
+        continue;
+      }
+      if (I.isTerminator() || I.isDebugOrPseudoInst())
+        continue;
+      if (!isSafeToSpeculativelyExecute(&I))
+        return;
+      Cost += TTI.getInstructionCost(&I, TTI::TCK_Latency);
+      if (Cost > Budget)
+        return;
+    }
+  }
+  if (HasPoll)
+    Sources.insert({&BB, Left, Right});
+}
+
 // Keep proofs within one loop iteration and one ownership region. Later loop
 // deletion or strip mining can then change a child without invalidating an
 // outside poll's replacement. Cutting backedges also prevents circular proofs.
-bool canPropagateCoverage(BasicBlock *From, BasicBlock *To, LoopInfo &LI,
-                          DominatorTree &DT) {
+bool canPropagateCoverage(
+    BasicBlock *From, BasicBlock *To, LoopInfo &LI, DominatorTree &DT,
+    const SmallPtrSetImpl<BasicBlock *> &ProfiledSources) {
   if (LI.getLoopFor(From) != LI.getLoopFor(To) || DT.dominates(To, From))
     return false;
-  if (EnableBranchPollCoalescing)
+  if (EnableBranchPollCoalescing || ProfiledSources.contains(From))
     return true;
   // Retain branch-local side effects by default. Removing them can expose
   // speculation of both arms and lengthen dependent computations after O3.
@@ -86,8 +145,9 @@ bool canPropagateCoverage(BasicBlock *From, BasicBlock *To, LoopInfo &LI,
 }
 
 bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
-                            bool NonLoopOnly) {
+                            const TargetTransformInfo &TTI, bool NonLoopOnly) {
   jeandle::SafepointWorkBudget Work;
+  SmallPtrSet<BasicBlock *, 16> ProfiledSources;
   DenseMap<BasicBlock *, bool> CallsAtExit;
   SmallPtrSet<CallInst *, 16> CallCovered;
   ReversePostOrderTraversal<Function *> RPOT(&F);
@@ -97,11 +157,14 @@ bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
   for (BasicBlock *BB : RPOT) {
     if (!Work.spend(BB->size() + pred_size(BB) + 1))
       return false;
-    bool Covered = !pred_empty(BB) &&
-                   llvm::all_of(predecessors(BB), [&](BasicBlock *Pred) {
-                     return canPropagateCoverage(Pred, BB, LI, DT) &&
-                            CallsAtExit.lookup(Pred);
-                   });
+    if (!EnableBranchPollCoalescing.getNumOccurrences())
+      findProfitableDiamond(*BB, TTI, ProfiledSources);
+    bool Covered =
+        !pred_empty(BB) &&
+        llvm::all_of(predecessors(BB), [&](BasicBlock *Pred) {
+          return canPropagateCoverage(Pred, BB, LI, DT, ProfiledSources) &&
+                 CallsAtExit.lookup(Pred);
+        });
     for (Instruction &I : *BB) {
       if (jeandle::isGuaranteedSafepointCall(I)) {
         Covered = true;
@@ -125,7 +188,7 @@ bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
       return false;
     bool Covered =
         !succ_empty(BB) && llvm::all_of(successors(BB), [&](BasicBlock *Succ) {
-          return canPropagateCoverage(BB, Succ, LI, DT) &&
+          return canPropagateCoverage(BB, Succ, LI, DT, ProfiledSources) &&
                  SafepointsAtEntry.lookup(Succ);
         });
     bool Eligible = !NonLoopOnly || !LI.getLoopFor(BB);
@@ -516,7 +579,8 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
         break;
       }
     }
-    Changed |= collapseRedundantPolls(F, LI, DT, false);
+    Changed |= collapseRedundantPolls(F, LI, DT,
+                                      AM.getResult<TargetIRAnalysis>(F), false);
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
 
@@ -535,6 +599,7 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
         completeLoopPollDeletion(LI, DT, SE, Mode, DeferEmptyLoopDeletion);
   }
 
-  Changed |= collapseRedundantPolls(F, LI, DT, NonLoopOnly);
+  Changed |= collapseRedundantPolls(
+      F, LI, DT, AM.getResult<TargetIRAnalysis>(F), NonLoopOnly);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

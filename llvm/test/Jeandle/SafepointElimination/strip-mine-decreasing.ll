@@ -8,7 +8,7 @@
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
-define void @countdown(i64 %n) "java-method" {
+define void @countdown(i64 noundef %n) "java-method" {
 entry:
   br label %header
 
