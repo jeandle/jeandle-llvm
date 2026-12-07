@@ -19,6 +19,7 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;
 
@@ -26,15 +27,7 @@ using namespace llvm;
 
 namespace {
 
-bool isJavaHeapStore(Instruction *I) {
-  StoreInst *SI = dyn_cast<StoreInst>(I);
-  if (!SI) {
-    return false;
-  }
-
-  Value *StoredValue = SI->getValueOperand();
-  Value *StoreAddress = SI->getPointerOperand();
-
+bool isJavaHeapReferenceWrite(Value *StoredValue, Value *StoreAddress) {
   if (!StoredValue->getType()->isPointerTy() ||
       !StoreAddress->getType()->isPointerTy()) {
     return false;
@@ -52,8 +45,19 @@ bool isJavaHeapStore(Instruction *I) {
     return false;
   }
 
-  assert(SI->isAtomic() && "store in java heap is expected to be atomic");
   return true;
+}
+
+struct ReferenceWrite {
+  Instruction *Inst;
+  Value *Address;
+  Value *ValueToStore;
+};
+
+Value *wideOop(IRBuilder<> &Builder, Value *Oop) {
+  Type *OopTy = PointerType::get(Builder.getContext(),
+                                 jeandle::AddrSpace::JavaHeapAddrSpace);
+  return Builder.CreateAddrSpaceCast(Oop, OopTy);
 }
 
 } // end anonymous namespace
@@ -61,6 +65,7 @@ bool isJavaHeapStore(Instruction *I) {
 PreservedAnalyses InsertGCBarriers::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
   bool Changed = false;
+  bool ChangedCFG = false;
 
   Module *M = F.getParent();
 
@@ -76,38 +81,64 @@ PreservedAnalyses InsertGCBarriers::run(Function &F,
   assert(PostBarrierFunc != nullptr && "jeandle.post_barrier must exist");
 
   LLVM_DEBUG(dbgs() << "Inserting GC barriers in " << F.getName() << "\n");
-  SmallVector<StoreInst *> JavaHeapStores;
+  SmallVector<ReferenceWrite> JavaHeapWrites;
   for (auto &I : instructions(F)) {
-    if (isJavaHeapStore(&I)) {
-      JavaHeapStores.push_back(dyn_cast<StoreInst>(&I));
+    Value *Address = nullptr;
+    Value *StoredValue = nullptr;
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      Address = SI->getPointerOperand();
+      StoredValue = SI->getValueOperand();
+    } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+      Address = CX->getPointerOperand();
+      StoredValue = CX->getNewValOperand();
+    } else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+      if (RMW->getOperation() != AtomicRMWInst::Xchg)
+        continue;
+      Address = RMW->getPointerOperand();
+      StoredValue = RMW->getValOperand();
     }
+    if (StoredValue && isJavaHeapReferenceWrite(StoredValue, Address))
+      JavaHeapWrites.push_back({&I, Address, StoredValue});
   }
 
-  for (auto SI : JavaHeapStores) {
-    Value *DerivedPointer = SI->getPointerOperand();
-    Value *StoredValue = SI->getValueOperand();
-    Type *PointerTy = DerivedPointer->getType();
+  for (auto [I, DerivedPointer, StoredValue] : JavaHeapWrites) {
+    IRBuilder<> PreBuilder(I);
+    IRBuilder<> PostBuilder(I->getNextNode());
 
-    // Insert pre-barrier before the store.
-    IRBuilder<> PreBuilder(SI);
-    CallInst *PreCall = PreBuilder.CreateCall(PreBarrierFunc, DerivedPointer);
-    PreCall->setCallingConv(CallingConv::Hotspot_JIT);
+    if (auto *SI = dyn_cast<StoreInst>(I)) {
+      assert(SI->isAtomic() && "store in java heap is expected to be atomic");
+      CallInst *PreCall = PreBuilder.CreateCall(PreBarrierFunc, DerivedPointer);
+      PreCall->setCallingConv(CallingConv::Hotspot_JIT);
+    } else {
+      Function *LoadedPreBarrier = M->getFunction("jeandle.pre_barrier_loaded");
+      assert(LoadedPreBarrier && "jeandle.pre_barrier_loaded must exist");
+      // A successful CAS overwrites expected. Xchg supplies the actual old
+      // value; keep its loaded-value barrier adjacent with no safepoint.
+      auto *CX = dyn_cast<AtomicCmpXchgInst>(I);
+      IRBuilder<> &Builder = CX ? PreBuilder : PostBuilder;
+      Value *OldValue = CX ? CX->getCompareOperand() : I;
+      // A CAS with null expected either overwrites null or leaves the slot
+      // unchanged, so neither outcome contributes a SATB entry.
+      if (!isa<ConstantPointerNull>(OldValue)) {
+        CallInst *PreCall =
+            Builder.CreateCall(LoadedPreBarrier, wideOop(Builder, OldValue));
+        PreCall->setCallingConv(CallingConv::Hotspot_JIT);
+      }
+    }
 
     // Insert post-barrier after the store.
     if (!isa<ConstantPointerNull>(StoredValue)) {
-      IRBuilder<> PostBuilder(SI->getNextNode());
-
-      Value *BarrierValue = StoredValue;
-      if (StoredValue->getType()->isPointerTy() &&
-          cast<PointerType>(StoredValue->getType())->getAddressSpace() ==
-              jeandle::AddrSpace::NarrowOopAddrSpace) {
-        Type *OopTy = PointerType::get(F.getContext(),
-                                       jeandle::AddrSpace::JavaHeapAddrSpace);
-        BarrierValue = PostBuilder.CreateAddrSpaceCast(StoredValue, OopTy);
+      if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
+        // Witness equality does not imply success for weak cmpxchg.
+        Value *Succeeded = PostBuilder.CreateExtractValue(CX, 1);
+        Instruction *ThenTerm = SplitBlockAndInsertIfThen(
+            Succeeded, PostBuilder.GetInsertPoint(), false);
+        PostBuilder.SetInsertPoint(ThenTerm);
+        ChangedCFG = true;
       }
 
       CallInst *PostCall = PostBuilder.CreateCall(
-          PostBarrierFunc, {DerivedPointer, BarrierValue});
+          PostBarrierFunc, {DerivedPointer, wideOop(PostBuilder, StoredValue)});
       PostCall->setCallingConv(CallingConv::Hotspot_JIT);
     }
     Changed = true;
@@ -116,6 +147,8 @@ PreservedAnalyses InsertGCBarriers::run(Function &F,
   if (!Changed) {
     return PreservedAnalyses::all();
   }
+  if (ChangedCFG)
+    return PreservedAnalyses::none();
 
   PreservedAnalyses PA;
   PA.preserveSet<CFGAnalyses>();

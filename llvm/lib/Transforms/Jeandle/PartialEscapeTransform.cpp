@@ -2035,6 +2035,7 @@ PreservedAnalyses PartialEscapeTransform::run(Function &F,
   };
   DropUnparentedRefs(Result.OwnedInsts);
   DropUnparentedRefs(Result.OwnedCopyLoads);
+  DropUnparentedRefs(Result.OwnedAtomicExpressions);
 
   // In debug builds, verify the rewritten IR so any PEA malformation (broken
   // SSA from a stale RAUW, mis-ordered CreatePHI vs per-pred Materialize,
