@@ -8,6 +8,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Jeandle/AtomicMergedStoreGuard.h"
 #include "llvm/Jeandle/Pipeline.h"
 #include "llvm/Analysis/Jeandle/JeandleRuntimeMemoryAA.h"
 #include "llvm/IR/PassManager.h"
@@ -460,6 +461,9 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(JavaOperationDeletion());
   PM.addPass(createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
   PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  // Guard atomic merged stores after all IR simplification and before the
+  // generic CodeGenPrepare merged-store splitter runs.
+  PM.addPass(createModuleToFunctionPassAdaptor(AtomicMergedStoreGuardPass()));
   return PM;
 }
 

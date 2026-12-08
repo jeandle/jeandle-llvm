@@ -1,5 +1,6 @@
 # Jeandle
 add_llvm_component_library(LLVMJeandle
+  AtomicMergedStoreGuard.cpp
   Jeandle.cpp
   Pipeline.cpp
 
