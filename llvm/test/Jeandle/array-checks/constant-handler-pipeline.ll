@@ -1,4 +1,5 @@
 ; RUN: opt -passes='jeandle-check-optimization' -verify-each -S %s | FileCheck %s
+; RUN: opt -passes=jeandle-late-check-optimization -verify-each -S %s | FileCheck %s
 ; RUN: opt -passes='jeandle-check-optimization' -debug-pass-manager -disable-output %s 2>&1 | FileCheck %s --check-prefix=DISCOVERY
 ; RUN: opt -jeandle-optimize-checks=false -passes='jeandle-check-optimization' -verify-each -S %s | FileCheck %s --check-prefix=DISABLED
 
@@ -24,8 +25,8 @@ loop:
   %i = phi i32 [ 0, %entry ], [ %next, %body ]
   %scaled = mul i32 %i, %scale
   %index = add i32 %scaled, %offset
-  %ok = icmp ult i32 %index, 1024
-  br i1 %ok, label %body, label %fail
+  %ok = icmp ult i32 %index, 1024, !jeandle.range.check !0
+  br i1 %ok, label %body, label %fail, !jeandle.range.check !0
 body:
   call void @effect(i32 %index)
   %next = add i32 %i, 1
@@ -60,3 +61,5 @@ exit:
 }
 
 !java-method-compilation = !{}
+
+!0 = !{i32 17}

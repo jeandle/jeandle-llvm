@@ -63,7 +63,7 @@ latch:
   %ynext = add i32 %y, -3
   %next = add i8 %i, {step}
   %again = icmp {predicate} i8 %next, %limit
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %bad = phi i32 [ %x, %loop ], [ %y, %first ]
   %partial = phi i32 [ %sum, %loop ], [ %newsum, %first ]
@@ -102,7 +102,7 @@ for number, case in enumerate(cases):
         f'  %p{number} = call i32 (ptr, ...) @printf(ptr @fmt, '
         f'i32 %r{number}, i32 %e{number})'])
 main.extend(['  ret i32 0', '}'])
-source = header + '\n'.join(functions + main) + '\n!java-method-compilation = !{}\n'
+source = header + '\n'.join(functions + main) + '\n!0 = !{!"branch_weights", i32 127, i32 1}\n!java-method-compilation = !{}\n'
 input_path = directory / 'input.ll'
 input_path.write_text(source)
 command = [opt, '-passes=loop-simplify,lcssa,jeandle-affine-check-versioning',

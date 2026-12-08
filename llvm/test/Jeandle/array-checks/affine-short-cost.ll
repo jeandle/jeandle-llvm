@@ -95,3 +95,30 @@ exit:
 !0 = !{!"branch_weights", i32 7, i32 1}
 !1 = !{!"branch_weights", i32 1, i32 1}
 !java-method-compilation = !{}
+
+; The SCEV upper bound of two trips applies even without a latch profile.
+define i32 @bounded_unprofiled(i32 noundef range(i32 -2, 0) %limit, i64 noundef %wideoffset, i64 noundef %scale) {
+; CHECK-LABEL: define i32 @bounded_unprofiled(
+; CHECK-NOT: affine.fast
+; CHECK: br i1 %ok, label %body, label %fail
+entry:
+  %enter = icmp slt i32 %limit, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %preheader ], [ %next, %body ]
+  %index = phi i64 [ %wideoffset, %preheader ], [ %index.next, %body ]
+  %ok = icmp ult i64 %index, 16
+  br i1 %ok, label %body, label %fail
+body:
+  call void @effect(i64 %index)
+  %index.next = add i64 %index, %scale
+  %next = add nsw i32 %i, -1
+  %again = icmp sgt i32 %next, %limit
+  br i1 %again, label %loop, label %exit
+fail:
+  ret i32 -1
+exit:
+  ret i32 42
+}

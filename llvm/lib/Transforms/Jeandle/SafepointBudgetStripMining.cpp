@@ -44,18 +44,26 @@ cl::opt<unsigned> MaxFunctionCloneInstructions(
     cl::init(512),
     cl::desc("Cumulative polling-batch clone budget per function."));
 
+// Both rewrites redirect the unique preheader and latch edges to new blocks.
+// An indirect destination can also be encoded as a blockaddress operand.
+bool hasRedirectableEdges(Loop &L) {
+  BasicBlock *Latch = L.getLoopLatch();
+  return Latch && isa<BranchInst>(Latch->getTerminator()) &&
+         isa<BranchInst>(L.getLoopPreheader()->getTerminator()) &&
+         llvm::count(successors(Latch), L.getHeader()) == 1;
+}
+
 CallInst *findMovablePoll(Loop &L, LoopInfo &LI, DominatorTree &DT,
                           ScalarEvolution &SE, MemorySSA &MSSA,
                           jeandle::SafepointLoopAnalysis &A) {
   if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(DT) ||
-      !L.getLoopLatch() || jeandle::isMarkedStripMinedInner(L) ||
-      jeandle::LoopSafepointFacts::get(L, SE).IsWithinBudget ||
-      A.hasCoverage(L, true))
+      !hasRedirectableEdges(L) || jeandle::isMarkedStripMinedInner(L) ||
+      jeandle::loopWithinPollBudget(L, SE) || A.hasCoverage(L, true))
     return nullptr;
 
   // Moving a poll must not cross exception, convergence or token protocols.
   for (BasicBlock *BB : L.blocks()) {
-    if (BB->isEHPad())
+    if (BB->isEHPad() || BB->hasAddressTaken())
       return nullptr;
     for (Instruction &I : *BB) {
       if (I.getType()->isTokenTy())
@@ -170,14 +178,11 @@ std::optional<PollingIterationPlan>
 planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
                      unsigned RemainingCloneBudget) {
   if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
-      !L.getLoopLatch() || !L.isSafeToClone() ||
-      !isa<BranchInst>(L.getLoopLatch()->getTerminator()) ||
+      !hasRedirectableEdges(L) || !L.isSafeToClone() ||
       jeandle::isMarkedStripMinedInner(L) || A.isExempt(L) ||
       A.hasCoverage(L, true) || !A.hasCoverage(L) || A.isEmptyLoopCandidate(L))
     return std::nullopt;
 
-  if (llvm::count(successors(L.getLoopLatch()), L.getHeader()) != 1)
-    return std::nullopt;
   unsigned Instructions = 0;
   bool HasPoll = false;
   for (BasicBlock *BB : L.blocks()) {

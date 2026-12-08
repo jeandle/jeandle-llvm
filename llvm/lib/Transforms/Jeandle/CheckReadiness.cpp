@@ -27,6 +27,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 
 using namespace llvm;
@@ -282,15 +283,18 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
   auto *Latch = L.getLoopLatch();
   auto *BI = Latch ? dyn_cast<BranchInst>(Latch->getTerminator()) : nullptr;
   Value *Condition = BI && BI->isConditional() ? BI->getCondition() : nullptr;
-  // A minimum computed outside the loop is permitted. An in-loop boolean
-  // tree depending on a length comparison still performs another check.
+  if (Condition && isJavaCheckBranch(*BI))
+    return {"Fail", isa<ICmpInst>(Condition) ? "in-loop-check"
+                                             : "latch-check-conjunction"};
+  // Length-dependent control can be either a Java business condition or a
+  // surviving check. A dependency alone does not identify an exception edge.
   if (Condition && !isa<ICmpInst>(Condition))
     for (const LengthSource &Source : Lengths) {
       auto Depends = dependsOn(Condition, Source.Length);
       if (!Depends)
         return {"Unknown", "analysis-budget"};
       if (*Depends)
-        return {"Fail", "latch-check-conjunction"};
+        return {"Unknown", "latch-dependency-unknown"};
     }
 
   // An outer comparison can hide another comparison through a select or
@@ -316,13 +320,16 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
   bool MissingOrigin = false, UnknownRange = false;
   for (BasicBlock *BB : L.blocks()) {
     auto *Branch = dyn_cast<BranchInst>(BB->getTerminator());
-    if (Branch && Branch->isConditional() && BB != Latch)
+    if (Branch && Branch->isConditional() && BB != Latch &&
+        isJavaCheckBranch(*Branch))
+      return {"Fail", "in-loop-check"};
+    if (Branch && Branch->isConditional() && BB != Latch && L.isLoopExiting(BB))
       for (const LengthSource &Source : Lengths) {
         auto Depends = dependsOn(Branch->getCondition(), Source.Length);
         if (!Depends)
           return {"Unknown", "analysis-budget"};
         if (*Depends)
-          return {"Fail", "in-loop-check"};
+          return {"Unknown", "check-provenance-unknown"};
       }
     for (Instruction &I : *BB) {
       if (unmodeledMemoryIntrinsic(I))
@@ -330,20 +337,6 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
       for (const LengthSource &Source : Lengths)
         if (&I == Source.Read)
           return {"Fail", "in-loop-length"};
-      if (auto *Cmp = dyn_cast<ICmpInst>(&I)) {
-        Value *Pointer = nullptr;
-        if (Cmp->isEquality() && !Cmp->use_empty()) {
-          if (isa<ConstantPointerNull>(Cmp->getOperand(0)))
-            Pointer = Cmp->getOperand(1);
-          else if (isa<ConstantPointerNull>(Cmp->getOperand(1)))
-            Pointer = Cmp->getOperand(0);
-        }
-        if (Pointer)
-          for (const LengthSource &Source : Lengths)
-            if (jeandle::checkArrayIdentity(Pointer, &I, DT, AC) ==
-                Source.Receiver)
-              return {"Fail", "in-loop-null-check"};
-      }
       Value *Pointer = memoryPointer(I);
       if (!Pointer)
         continue;
@@ -554,9 +547,10 @@ PreservedAnalyses CheckReadiness::run(Function &F,
         if (Loop *Post = LI.getLoopFor(Successor))
           if (Post != L && Post->getHeader() == Successor &&
               !L->contains(Post)) {
-            SmallVector<BasicBlock *, 4> PostExits;
-            Post->getExitingBlocks(PostExits);
-            CheckedPosts += PostExits.size() > 1;
+            CheckedPosts += any_of(Post->blocks(), [&](BasicBlock *BB) {
+              auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+              return BI && isJavaCheckBranch(*BI);
+            });
           }
     }
     unsigned Polls = 0, Atomics = 0, Barriers = 0;

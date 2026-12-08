@@ -41,7 +41,7 @@ body:
   call void @effect(i32 %x, i32 %y)
   %next = add i32 %i, 1
   %again = icmp slt i32 %next, %end
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 %i, i1 %xok, i1 %yok) ]
   ret i32 %r
@@ -78,7 +78,7 @@ body:
   call void @effect(i32 %x, i32 %y)
   %next = add i32 %i, 1
   %again = icmp slt i32 %next, %end
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 %i, i1 %xok, i1 %yok) ]
   ret i32 %r
@@ -115,7 +115,7 @@ body:
   call void @effect(i32 %x, i32 %y)
   %next = add i32 %i, 1
   %again = icmp slt i32 %next, %end
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 %i, i1 %xok, i1 %yok) ]
   ret i32 %r
@@ -149,7 +149,7 @@ body:
   call void @effect(i32 %x, i32 %y)
   %next = add i32 %i, 1
   %again = icmp slt i32 %next, %end
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 %i, i1 %xok, i1 %yok) ]
   ret i32 %r
@@ -182,7 +182,7 @@ body:
   call void @effect(i32 %x, i32 %y)
   %next = add i32 %i, 1
   %again = icmp slt i32 %next, %end
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 %i, i1 %xok, i1 %yok) ]
   ret i32 %r
@@ -191,3 +191,5 @@ exit:
 }
 
 !java-method-compilation = !{}
+
+!0 = !{!"branch_weights", i32 127, i32 1}

@@ -34,6 +34,10 @@ public:
 
   static constexpr const char *InlineScopeID = "inline-scope-id";
 
+  // Bytecode origin of a throwing check and its comparison.
+  static constexpr const char *NullCheck = "jeandle.null.check";
+  static constexpr const char *RangeCheck = "jeandle.range.check";
+
   // Positive permission for a cold null failure with recompilation feedback.
   // The deopt call retains it when the guarding branch is widened or rebuilt.
   static constexpr const char *ImplicitNullCheck =
@@ -42,6 +46,9 @@ public:
   // Set by inclusive loop versioning on the latch of the slow-path clone so the
   // later strip-mining pass skips it instead of trying to version it again.
   static constexpr const char *InclusiveSlowPath = "jeandle.inclusive.slow";
+
+  // HotSpot poll-word load, with the request mask as its sole operand.
+  static constexpr const char *PollWord = "jeandle.poll.word";
 
   static constexpr const char *SkipSafepointCoverageVerifier =
       "skip-safepoint-coverage-verifier";

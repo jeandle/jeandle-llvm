@@ -235,3 +235,20 @@ exit: ret void
 ; LIMIT: ret void
 
 !java-method-compilation = !{}
+
+; The blockaddress operand, as well as the successor list, determines where
+; the indirect branch executes. Retargeting only the latter is invalid.
+define void @indirect_backedge(ptr %flag) "java-method" {
+entry:
+  br label %header
+header:
+  %again = load volatile i1, ptr %flag
+  %dest = select i1 %again, ptr blockaddress(@indirect_backedge, %header), ptr blockaddress(@indirect_backedge, %exit)
+  call hotspotcc void @jeandle.safepoint_poll() ["deopt"()]
+  indirectbr ptr %dest, [label %header, label %exit]
+exit: ret void
+}
+; CHECK-LABEL: define void @indirect_backedge(
+; CHECK: header:
+; CHECK: call hotspotcc void @jeandle.safepoint_poll()
+; CHECK-NEXT: indirectbr ptr %dest, [label %header, label %exit]

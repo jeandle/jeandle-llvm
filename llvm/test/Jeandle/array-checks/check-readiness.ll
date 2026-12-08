@@ -15,7 +15,7 @@
 ; CHECK: min_bound: loop main: structural=Pass (single-latch-affine), elimination=Pass (current-access-proofs)
 ; CHECK-SAME: exit-dispatch-comparisons=1, checked-post-loops=1
 ; CHECK: min_bound: loop post: structural=Fail (non-latch-exit), elimination=Fail (in-loop-check)
-; CHECK: latch_conjunction: loop loop: structural=Pass (single-latch-affine), elimination=Fail (latch-check-conjunction)
+; CHECK: latch_conjunction: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (latch-dependency-unknown)
 ; CHECK: unknown_origin: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (check-provenance-unknown)
 ; CHECK: bad_range: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (access-range-unknown)
 ; CHECK: repeated_length: loop loop: structural=Pass (single-latch-affine), elimination=Fail (in-loop-length)
@@ -62,8 +62,8 @@ dispatch:
   br i1 %more, label %post, label %exit
 post:
   %j = phi i32 [ %bound, %dispatch ], [ %jn, %post.body ]
-  %safe = icmp ult i32 %j, %len
-  br i1 %safe, label %post.body, label %bad
+  %safe = icmp ult i32 %j, %len, !jeandle.range.check !3
+  br i1 %safe, label %post.body, label %bad, !jeandle.range.check !3
 post.body:
   %jx = zext i32 %j to i64
   %q = getelementptr i32, ptr %data, i64 %jx
@@ -446,3 +446,80 @@ exit:
 
 !5 = !{i32 1, i32 2147483647}
 !6 = !{i32 7}
+
+; A rewritten branch can retain its old marker when the surviving comparison
+; only chooses the value stored.
+; CHECK: length_business_branch: loop loop: structural=Pass (single-latch-affine), elimination=Pass (current-access-proofs)
+define void @length_business_branch(ptr noundef nonnull %a) {
+entry:
+  %lp = getelementptr i8, ptr %a, i64 12
+  %data = getelementptr i8, ptr %a, i64 16
+  %len = load i32, ptr %lp, !jeandle.array.length !0, !noundef !1, !range !2
+  %enter = icmp ult i32 0, %len
+  br i1 %enter, label %loop, label %exit
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %store ]
+  %half = lshr i32 %len, 1
+  %islast = icmp ult i32 %i, %half
+  br i1 %islast, label %rare, label %store, !jeandle.range.check !3
+rare:
+  br label %store
+store:
+  %value = phi i32 [ 1, %rare ], [ 2, %loop ]
+  %ix = zext i32 %i to i64
+  %p = getelementptr i32, ptr %data, i64 %ix
+  store i32 %value, ptr %p, !jeandle.array.access !3
+  %next = add nuw i32 %i, 1
+  %again = icmp ult i32 %next, %len
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void
+}
+
+; This source branch exits the loop to perform Java work. An independently
+; folded failing access after that work does not turn the branch into a check.
+; CHECK: business_then_deopt: loop loop: structural=Fail (non-latch-exit), elimination=Unknown (check-provenance-unknown)
+declare void @effect(i32)
+declare void @llvm.experimental.deoptimize.isVoid(...)
+define void @business_then_deopt(ptr noundef nonnull %a, i32 noundef %break_at) {
+entry:
+  %lp = getelementptr i8, ptr %a, i64 12
+  %len = load i32, ptr %lp, !jeandle.array.length !0, !noundef !1, !range !2
+  %data = getelementptr i8, ptr %a, i64 16
+  %enter = icmp ult i32 0, %len
+  br i1 %enter, label %loop, label %exit
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %room = sub i32 %len, %i
+  %keep = icmp ult i32 %break_at, %room
+  br i1 %keep, label %body, label %other
+body:
+  %ix = zext i32 %i to i64
+  %p = getelementptr i32, ptr %data, i64 %ix
+  store i32 1, ptr %p, !jeandle.array.access !3
+  %next = add nuw i32 %i, 1
+  %again = icmp ult i32 %next, %len
+  br i1 %again, label %loop, label %exit
+other:
+  call void @effect(i32 %break_at)
+  call void (...) @llvm.experimental.deoptimize.isVoid(i32 -26) ["deopt"(i32 %break_at)]
+  ret void
+exit:
+  ret void
+}
+
+; Here the only backedge is the source array check. A simple latch compare
+; controls the loop precisely because failure throws.
+; CHECK: throwing_latch: loop loop: structural=Pass (single-latch-affine), elimination=Fail (in-loop-check)
+define void @throwing_latch(i32 noundef %len) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %next = add nuw i32 %i, 1
+  %ok = icmp ult i32 %next, %len, !jeandle.range.check !3
+  br i1 %ok, label %loop, label %fail, !jeandle.range.check !3
+fail:
+  call void (...) @llvm.experimental.deoptimize.isVoid(i32 -26) ["deopt"(i32 %next)]
+  ret void
+}

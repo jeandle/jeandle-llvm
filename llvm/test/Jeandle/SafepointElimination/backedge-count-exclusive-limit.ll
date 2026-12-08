@@ -140,9 +140,7 @@ exit:
 ; BUDGET-LABEL: @symbolic_guard_may_equal_budget(
 ; BUDGET:       call hotspotcc void @jeandle.safepoint_poll()
 
-; In a pre-test loop, the latch-to-header edge is taken once per body
-; iteration. Counts on either side of INT_MAX satisfy the full unsigned
-; 32-bit iteration-range policy.
+; Both sides of INT_MAX exceed the short-loop bound with batching disabled.
 define void @pretest_i32_below_int_max(ptr %sink) "java-method" {
 entry:
   br label %header
@@ -163,9 +161,9 @@ exit:
 }
 
 ; INT-LABEL: @pretest_i32_below_int_max(
-; INT-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; INT:   call hotspotcc void @jeandle.safepoint_poll
 
-; INT_MAX backedges remain below the UINT32_MAX exclusive threshold.
+; Equality at INT_MAX also retains the poll.
 define void @pretest_i32_at_int_max(ptr %sink) "java-method" {
 entry:
   br label %header
@@ -186,10 +184,9 @@ exit:
 }
 
 ; INT-LABEL: @pretest_i32_at_int_max(
-; INT-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; INT:   call hotspotcc void @jeandle.safepoint_poll
 
-; IsIntCountedEquivalent remains a numerical threshold rather than an IV-type
-; recognizer: an i64 count below INT_MAX is accepted.
+; The width of the controller does not change the bound.
 define void @pretest_i64_below_int_max(ptr %sink) "java-method" {
 entry:
   br label %header
@@ -210,9 +207,9 @@ exit:
 }
 
 ; INT-LABEL: @pretest_i64_below_int_max(
-; INT-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; INT:   call hotspotcc void @jeandle.safepoint_poll
 
-; The same proven i64 bound is accepted independently of the IV type.
+; The same long-running i64 loop must retain its poll.
 define void @pretest_i64_at_int_max(ptr %sink) "java-method" {
 entry:
   br label %header
@@ -233,6 +230,6 @@ exit:
 }
 
 ; INT-LABEL: @pretest_i64_at_int_max(
-; INT-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; INT:   call hotspotcc void @jeandle.safepoint_poll
 
 !java-method-compilation = !{}

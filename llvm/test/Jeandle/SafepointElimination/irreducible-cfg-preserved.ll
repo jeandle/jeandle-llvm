@@ -8,8 +8,7 @@
 ; dominator chain, keep the header poll, and erase the cycle's polls — leaving
 ; a thread that spins in A<->B with no safepoint. The whole-function
 ; irreducible-CFG bail must prevent that: all three polls survive. The verifier
-; also skips the function because neither safepoint transform changes its loop
-; polls.
+; checks that removing blocks which poll cuts every cycle in the CFG.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

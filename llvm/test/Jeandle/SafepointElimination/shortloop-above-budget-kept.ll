@@ -1,11 +1,7 @@
 ; RUN: opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S < %s \
 ; RUN:   | FileCheck %s
 
-; With strip mining off (-jeandle-loop-strip-mining-iter=0), an int counted
-; loop loses its poll (C2 counted_loop with LoopStripMiningIter == 0) regardless
-; of its trip count: it terminates within the IV's type range, so its
-; time-to-safepoint is finite even though the trip count (5000) is above the
-; default budget (1000) — counted-loop deletion does not consult the budget.
+; The 5000-iteration loop exceeds the short-loop budget with batching off.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -29,4 +25,4 @@ exit:
 !java-method-compilation = !{}
 
 ; CHECK-LABEL: @above_budget(
-; CHECK-NOT: call hotspotcc void @jeandle.safepoint_poll
+; CHECK: call hotspotcc void @jeandle.safepoint_poll

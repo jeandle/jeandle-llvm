@@ -738,10 +738,9 @@ buildStripMinePlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
                       << ": not innermost\n");
     return std::nullopt;
   }
-  jeandle::LoopSafepointFacts Facts = jeandle::LoopSafepointFacts::get(*L, SE);
   // A loop whose symbolic maximum backedge count is below the shared budget
   // already meets the short-loop policy and needs no outer loop.
-  if (Facts.IsWithinBudget) {
+  if (jeandle::loopWithinPollBudget(*L, SE)) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                       << ": within budget (short loop)\n");
     return std::nullopt;

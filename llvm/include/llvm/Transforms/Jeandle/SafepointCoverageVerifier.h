@@ -21,7 +21,12 @@ namespace llvm {
 /// not part of the main IR verifier.
 class SafepointCoverageVerifier
     : public PassInfoMixin<SafepointCoverageVerifier> {
+  bool AfterLowering;
+
 public:
+  explicit SafepointCoverageVerifier(bool AfterLowering = false)
+      : AfterLowering(AfterLowering) {}
+  void printPipeline(raw_ostream &OS, function_ref<StringRef(StringRef)>);
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
@@ -31,6 +36,7 @@ namespace jeandle {
 /// every violation but continues; Fatal aborts on the first violating function.
 enum class SafepointCoverageCheck { Off, Warn, Fatal };
 SafepointCoverageCheck getSafepointCoverageCheck();
+bool shouldVerifyLoweredSafepoints();
 } // namespace jeandle
 
 } // namespace llvm

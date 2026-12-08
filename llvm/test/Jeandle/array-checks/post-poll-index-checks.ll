@@ -11,7 +11,7 @@ declare i32 @llvm.experimental.deoptimize.i32(...)
 declare hotspotcc void @jeandle.safepoint_poll()
 declare void @change_offset(ptr)
 
-define i32 @field_offset(ptr addrspace(1) noundef nonnull %array, ptr noundef nonnull %field, i32 noundef %n) "java-method" {
+define i32 @field_offset(ptr addrspace(1) noundef nonnull %array, ptr noundef nonnull %field, i32 noundef range(i32 0, 129) %n) "java-method" {
 ; BEFORE-LABEL: define i32 @field_offset(
 ; BEFORE: %length = call i32 @jeandle.arraylength
 ; BEFORE: loop{{.*}}:
@@ -23,7 +23,7 @@ define i32 @field_offset(ptr addrspace(1) noundef nonnull %array, ptr noundef no
 ; AFTER-NOT: icmp
 ; AFTER: %v = load atomic i32
 ; AFTER-NOT: icmp
-; AFTER: %[[LIMIT:.*]] = icmp slt i32 %next, %exit.mainloop.at
+; AFTER: %[[LIMIT:.*]] = icmp ult i32 %next, %exit.mainloop.at
 ; AFTER-NEXT: br i1 %[[LIMIT]], label %loop, label %main.exit.selector
 entry:
   %length = call i32 @jeandle.arraylength(ptr addrspace(1) %array)
@@ -53,7 +53,7 @@ fail:
   ret i32 %deopt
 }
 
-define i32 @mutating_offset(ptr addrspace(1) noundef nonnull %array, ptr noundef nonnull %field, i32 noundef %n) "java-method" {
+define i32 @mutating_offset(ptr addrspace(1) noundef nonnull %array, ptr noundef nonnull %field, i32 noundef range(i32 0, 129) %n) "java-method" {
 ; BEFORE-LABEL: define i32 @mutating_offset(
 ; BEFORE: %offset = load atomic i32
 ; BEFORE: %ok = icmp ult i32

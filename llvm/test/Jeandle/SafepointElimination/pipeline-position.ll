@@ -1,7 +1,7 @@
 ; RUN: opt -S --jeandle -jeandle-pea-iterations=0 \
 ; RUN:   -jeandle-verify-safepoint-coverage=off \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning --print-pipeline-passes %s 2>&1 \
-; RUN:   | FileCheck %s --implicit-check-not='verify<jeandle-safepoint-coverage>' \
+; RUN:   | FileCheck %s --implicit-check-not='verify<jeandle-safepoint-coverage>' --implicit-check-not='verify<jeandle-lowered-safepoint-coverage>' \
 ; RUN:                    --implicit-check-not='safepoint-poll-elimination<cleanup>'
 ; RUN: opt -S --jeandle -jeandle-pea-iterations=0 \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning \
@@ -68,6 +68,7 @@
 ; VERIFY-SAME: function(jeandle-check-optimization)
 ; VERIFY-SAME: java-operation-lower<phase=1>
 ; VERIFY-SAME: expand-narrow-oop-cast
+; VERIFY-SAME: verify<jeandle-lowered-safepoint-coverage>
 ; VERIFY-SAME: rewrite-statepoints-for-gc
 ; VERIFY-SAME: jeandle-narrow-oop-marker
 ; VERIFY-SAME: java-operation-lower<phase=9>

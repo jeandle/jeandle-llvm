@@ -23,8 +23,8 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
-#include <climits>
 
 using namespace llvm;
 
@@ -32,10 +32,12 @@ static cl::opt<bool> EnableSafepointElimination(
     "jeandle-enable-safepoint-elim", cl::init(true),
     cl::desc("Master switch for Jeandle safepoint poll transformations."));
 
+static constexpr uint64_t DefaultPollInterval = 1000;
+
 static cl::opt<uint64_t> LoopStripMiningIter(
-    "jeandle-loop-strip-mining-iter", cl::init(1000),
+    "jeandle-loop-strip-mining-iter", cl::init(DefaultPollInterval),
     cl::desc("Short-loop poll-elimination budget and strip-mining batch size. "
-             "0 disables strip mining."));
+             "0 disables batching and keeps the default short-loop bound."));
 
 static cl::opt<bool> EnableInclusiveLoopVersioning(
     "jeandle-enable-inclusive-loop-versioning", cl::init(true),
@@ -268,8 +270,11 @@ static bool hasNonWrappingUpdate(PHINode &Phi, BasicBlock *Latch,
 
 static bool
 isProgressFromImpl(Value *V, Value *Base, bool Signed, bool Increasing,
-                   ScalarEvolution &SE, unsigned Depth,
+                   ScalarEvolution &SE, jeandle::SafepointWorkBudget &Work,
+                   unsigned Depth,
                    DenseMap<std::pair<Value *, unsigned>, bool> &Cache) {
+  if (!Work.spend())
+    return false;
   if (V == Base)
     return true;
   if (Depth == 8)
@@ -301,7 +306,7 @@ isProgressFromImpl(Value *V, Value *Base, bool Signed, bool Increasing,
     }
     if (auto *Phi = dyn_cast<PHINode>(V))
       return llvm::all_of(Phi->incoming_values(), [&](Value *Incoming) {
-        return isProgressFromImpl(Incoming, Base, Signed, Increasing, SE,
+        return isProgressFromImpl(Incoming, Base, Signed, Increasing, SE, Work,
                                   Depth + 1, Cache);
       });
     if (auto *BO = dyn_cast<BinaryOperator>(V)) {
@@ -316,8 +321,9 @@ isProgressFromImpl(Value *V, Value *Base, bool Signed, bool Increasing,
                          ? C->getValue().isNegative() != Increasing
                          : BO->getOpcode() == Instruction::Sub &&
                                C->getValue().isNegative() == Increasing;
-      return Forward && isProgressFromImpl(BO->getOperand(0), Base, Signed,
-                                           Increasing, SE, Depth + 1, Cache);
+      return Forward &&
+             isProgressFromImpl(BO->getOperand(0), Base, Signed, Increasing, SE,
+                                Work, Depth + 1, Cache);
     }
     return false;
   }();
@@ -326,27 +332,52 @@ isProgressFromImpl(Value *V, Value *Base, bool Signed, bool Increasing,
 }
 
 static bool isProgressFrom(Value *V, Value *Base, bool Signed, bool Increasing,
-                           ScalarEvolution &SE) {
+                           ScalarEvolution &SE,
+                           jeandle::SafepointWorkBudget &Work) {
   DenseMap<std::pair<Value *, unsigned>, bool> Cache;
-  return isProgressFromImpl(V, Base, Signed, Increasing, SE, 0, Cache);
+  return isProgressFromImpl(V, Base, Signed, Increasing, SE, Work, 0, Cache);
 }
 
-static Value *getClampedDistance(Value *Limit, Value *Start, bool Signed,
-                                 bool Increasing, ScalarEvolution &SE) {
+static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
+                                      bool Increasing, ScalarEvolution &SE,
+                                      jeandle::SafepointWorkBudget &Work) {
   if (auto *BO = dyn_cast<BinaryOperator>(Limit)) {
     bool NoWrap = (BO->getOpcode() == Instruction::Add ||
                    BO->getOpcode() == Instruction::Sub) &&
                   (Signed ? BO->hasNoSignedWrap() : BO->hasNoUnsignedWrap());
-    if (!NoWrap)
+    if (!NoWrap) {
+      // base + trunc(min(limit.wide - base.wide, cap)) cannot be more
+      // than cap ahead of base in signed order. A negative difference
+      // reconstructs the original representable limit exactly. For a
+      // positive difference, signed wrap can only lower the result.
+      using namespace PatternMatch;
+      if (!Signed || !Increasing || BO->getOpcode() != Instruction::Add)
+        return nullptr;
+      for (unsigned I : {0u, 1u}) {
+        Value *Base = BO->getOperand(I), *End;
+        ConstantInt *Cap = nullptr;
+        if (match(BO->getOperand(1 - I),
+                  m_Trunc(m_Intrinsic<Intrinsic::smin>(
+                      m_Sub(m_Value(End), m_SExt(m_Specific(Base))),
+                      m_ConstantInt(Cap)))) &&
+            !Cap->isNegative() &&
+            SE.getSignedRange(SE.getSCEV(End)).getMinSignedBits() <=
+                Base->getType()->getIntegerBitWidth() &&
+            isProgressFrom(Start, Base, Signed, Increasing, SE, Work))
+          return Cap;
+      }
       return nullptr;
+    }
     if (Increasing && BO->getOpcode() == Instruction::Add) {
-      if (isProgressFrom(Start, BO->getOperand(0), Signed, Increasing, SE))
+      if (isProgressFrom(Start, BO->getOperand(0), Signed, Increasing, SE,
+                         Work))
         return BO->getOperand(1);
-      if (isProgressFrom(Start, BO->getOperand(1), Signed, Increasing, SE))
+      if (isProgressFrom(Start, BO->getOperand(1), Signed, Increasing, SE,
+                         Work))
         return BO->getOperand(0);
     }
     if (!Increasing && BO->getOpcode() == Instruction::Sub &&
-        isProgressFrom(Start, BO->getOperand(0), Signed, Increasing, SE))
+        isProgressFrom(Start, BO->getOperand(0), Signed, Increasing, SE, Work))
       return BO->getOperand(1);
   }
   if (Signed)
@@ -371,27 +402,27 @@ static Value *getClampedDistance(Value *Limit, Value *Start, bool Signed,
   if (!Sat ||
       Sat->getIntrinsicID() !=
           (Increasing ? Intrinsic::uadd_sat : Intrinsic::usub_sat) ||
-      !isProgressFrom(Start, Sat->getArgOperand(0), Signed, Increasing, SE))
+      !isProgressFrom(Start, Sat->getArgOperand(0), Signed, Increasing, SE,
+                      Work))
     return nullptr;
   return Sat->getArgOperand(1);
 }
 
-bool llvm::jeandle::isBoundedStripMinedInner(Loop &L, ScalarEvolution &SE,
-                                             DominatorTree &DT) {
+bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
+                                             DominatorTree &DT,
+                                             SafepointWorkBudget &Work) {
   uint64_t Budget = getLoopStripMiningIter();
-  if (!Budget || !L.isInnermost() || !isMarkedStripMinedInner(L))
+  if (!Budget || !L.isInnermost() || !Work.spend(L.getNumBlocks()))
     return false;
-  if (backedgeCountProvablyLessThan(L, Budget, SE))
-    return true;
   BasicBlock *Latch = L.getLoopLatch();
-  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Preheader = L.getLoopPredecessor();
   if (!Latch || !Preheader)
     return false;
-  SmallVector<BasicBlock *, 4> Exiting;
-  L.getExitingBlocks(Exiting);
-  for (BasicBlock *BB : Exiting) {
+  for (BasicBlock *BB : L.blocks()) {
     auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
-    if (!Br || !Br->isConditional() || !DT.dominates(BB, Latch))
+    if (!Br || !Br->isConditional() ||
+        L.contains(Br->getSuccessor(0)) == L.contains(Br->getSuccessor(1)) ||
+        !DT.dominates(BB, Latch))
       continue;
     auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
     if (!Cmp)
@@ -400,6 +431,8 @@ bool llvm::jeandle::isBoundedStripMinedInner(Loop &L, ScalarEvolution &SE,
     if (!L.contains(Br->getSuccessor(0)))
       Pred = CmpInst::getInversePredicate(Pred);
     for (PHINode &Phi : L.getHeader()->phis()) {
+      if (!Work.spend())
+        return false;
       if (!Phi.getType()->isIntegerTy())
         continue;
       const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&Phi));
@@ -477,12 +510,10 @@ bool llvm::jeandle::isBoundedStripMinedInner(Loop &L, ScalarEvolution &SE,
       if (!NoWrap)
         continue;
       Value *Distance =
-          getClampedDistance(Limit, Start, Signed, Increasing, SE);
+          getClampedDistanceBound(Limit, Start, Signed, Increasing, SE, Work);
       if (!Distance)
         continue;
       const SCEV *Dist = SE.getSCEV(Distance);
-      if (Signed && SE.getSignedRangeMin(Dist).isNegative())
-        continue;
       // At most N-1 true continuation tests. Use a wider type for the
       // multiplication so extreme budgets cannot truncate the proof.
       unsigned Width = Step->getAPInt().getBitWidth() + 65;
@@ -495,24 +526,30 @@ bool llvm::jeandle::isBoundedStripMinedInner(Loop &L, ScalarEvolution &SE,
       }
       APInt Max =
           Signed ? SE.getSignedRangeMax(Dist) : SE.getUnsignedRangeMax(Dist);
-      if (Max.zext(Width).ule(Allowed))
+      if (Signed) {
+        // A negative distance puts the limit behind the initial value. For
+        // positive distances, nsw truncation preserves any tighter upper
+        // bound on the wide, clamped operand.
+        if (auto *T = dyn_cast<TruncInst>(Distance);
+            T && T->hasNoSignedWrap()) {
+          APInt WideMax = SE.getSignedRangeMax(SE.getSCEV(T->getOperand(0)));
+          if (WideMax.isSignedIntN(Max.getBitWidth()))
+            Max = APIntOps::smin(Max, WideMax.trunc(Max.getBitWidth()));
+        }
+        if (Max.isNegative())
+          Max.clearAllBits();
+      }
+      if (Max.getActiveBits() <= Width && Max.zextOrTrunc(Width).ule(Allowed))
         return true;
     }
   }
   return false;
 }
 
-llvm::jeandle::LoopSafepointFacts
-llvm::jeandle::LoopSafepointFacts::get(Loop &L, ScalarEvolution &SE) {
-  LoopSafepointFacts Facts;
+bool llvm::jeandle::loopWithinPollBudget(Loop &L, ScalarEvolution &SE) {
   uint64_t Budget = getLoopStripMiningIter();
-  Facts.IsWithinBudget =
-      Budget != 0 && backedgeCountProvablyLessThan(L, Budget, SE);
-  // Accept at most the full 32-bit iteration range without inferring a
-  // Java induction type from the current (possibly widened) LLVM type.
-  Facts.IsWithinIntBackedgeLimit =
-      backedgeCountProvablyLessThan(L, UINT32_MAX, SE);
-  return Facts;
+  return backedgeCountProvablyLessThan(L, Budget ? Budget : DefaultPollInterval,
+                                       SE);
 }
 
 namespace {
@@ -592,12 +629,14 @@ bool jeandle::SafepointLoopAnalysis::hasCoverage(Loop &L, bool CallsOnly) {
 }
 
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
-  if (isBoundedStripMinedInner(L, SE, DT))
+  if (isMarkedStripMinedInner(L) && hasBoundedBatchTripCount(L, SE, DT, Work))
     return true;
-  auto Facts = getFacts(L);
-  return (L.isInnermost() && Facts.IsWithinBudget) ||
-         (!isMarkedStripMinedInner(L) && !isStripMiningEnabled() &&
-          Facts.IsWithinIntBackedgeLimit);
+  if (!L.isInnermost())
+    return false;
+  auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
+  if (Inserted && checkLoop(L))
+    It->second = loopWithinPollBudget(L, SE);
+  return It->second;
 }
 
 bool jeandle::SafepointLoopAnalysis::hasIndependentCoverage(
@@ -651,14 +690,6 @@ bool jeandle::SafepointLoopAnalysis::retainPolls(Loop &L,
     return false;
   Retained.insert_range(Selected);
   return true;
-}
-
-jeandle::LoopSafepointFacts jeandle::SafepointLoopAnalysis::getFacts(Loop &L) {
-  auto [It, Inserted] = FactsCache.try_emplace(&L);
-  if (Inserted && checkLoop(L)) {
-    It->second = LoopSafepointFacts::get(L, SE);
-  }
-  return It->second;
 }
 
 bool jeandle::AncestorPollRequirements::isRequired(const CallInst &Poll,

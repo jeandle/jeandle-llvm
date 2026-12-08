@@ -15,7 +15,7 @@ for step in (2, 4, -2, -4):
     predicates = ('slt', 'sle', 'ult', 'ule', 'ne') if step > 0 else ('sgt', 'sge', 'ugt', 'uge', 'ne')
     for pred in predicates:
         name = f'loop{len(functions)}'
-        functions.append(f'''define i32 @{name}(i8 noundef %start, i8 noundef %limit, i32 noundef %offset) {{
+        functions.append(f'''define i32 @{name}(i8 noundef %start, i8 noundef %limit, i32 noundef %offset, i32 noundef range(i32 0, -2147483648) %length) {{
 entry:
   %enter = icmp {pred} i8 %start, %limit
   br i1 %enter, label %preheader, label %exit
@@ -28,14 +28,14 @@ loop:
   %old = load i32, ptr @effects
   %effect = add i32 %old, 1
   store i32 %effect, ptr @effects
-  %ok = icmp ult i32 %index, 32
+  %ok = icmp ult i32 %index, %length
   br i1 %ok, label %body, label %fail
 body:
   %sum.next = add i32 %sum, %index
   %index.next = add i32 %index, {step}
   %next = add i8 %i, {step}
   %again = icmp {pred} i8 %next, %limit
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   ret i32 %sum
 exit:
@@ -72,7 +72,7 @@ cases:
   %offset.address = getelementptr [7 x i32], ptr @offsets, i64 0, i64 %offset.index
   %offset = load i32, ptr %offset.address
   store i32 0, ptr @effects
-  %result = call i32 %function(i8 %start, i8 %limit, i32 %offset)
+  %result = call i32 %function(i8 %start, i8 %limit, i32 %offset, i32 32)
   %effects = load i32, ptr @effects
   %print = call i32 (ptr, ...) @printf(ptr @fmt, i32 %result, i32 %effects)
   %next = add i64 %i, 1
@@ -82,7 +82,7 @@ exit:
   ret i32 0
 }
 '''
-source = header + tables + '\n'.join(functions) + main + '\n!java-method-compilation = !{}\n'
+source = header + tables + '\n'.join(functions) + main + '\n!0 = !{!"branch_weights", i32 127, i32 1}\n!java-method-compilation = !{}\n'
 original, optimized = out / 'original.ll', out / 'optimized.ll'
 original.write_text(source)
 subprocess.run([opt, '-passes=loop-simplify,lcssa,jeandle-affine-check-versioning',

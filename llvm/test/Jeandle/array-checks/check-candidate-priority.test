@@ -1,0 +1,5 @@
+; RUN: %python %S/Inputs/check-candidate-priority.py > %t.ll
+; RUN: opt -passes=jeandle-affine-check-versioning -verify-each -S %t.ll | FileCheck %s
+; CHECK-LABEL: @priority(
+; CHECK: call void @observe(i1 %cmp139)
+; CHECK: %guard = and i1 true, %wc

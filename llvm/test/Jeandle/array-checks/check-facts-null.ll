@@ -92,3 +92,71 @@ cycle:
 !java-method-compilation = !{!0}
 !0 = !{}
 !1 = !{}
+
+define i1 @paired(ptr noundef %a, ptr noundef %b) {
+; CHECK-LABEL: @paired(
+; CHECK: good:
+; CHECK: ret i1 true
+entry:
+  %az = icmp eq ptr %a, null
+  %bz = icmp eq ptr %b, null
+  %both = and i1 %az, %bz
+  br i1 %both, label %exit, label %good
+good:
+  %p = select i1 %az, ptr %b, ptr %a
+  %ok = icmp ne ptr %p, null
+  ret i1 %ok
+exit:
+  ret i1 false
+}
+
+define i1 @paired_wrong_arm(ptr noundef %a, ptr noundef %b) {
+; CHECK-LABEL: @paired_wrong_arm(
+; CHECK: ret i1 %ok
+entry:
+  %az = icmp eq ptr %a, null
+  %bz = icmp eq ptr %b, null
+  %both = and i1 %az, %bz
+  br i1 %both, label %exit, label %good
+good:
+  %p = select i1 %az, ptr %a, ptr %b
+  %ok = icmp ne ptr %p, null
+  ret i1 %ok
+exit:
+  ret i1 false
+}
+
+define i1 @paired_join(ptr noundef %a, ptr noundef %b, i1 noundef %skip) {
+; CHECK-LABEL: @paired_join(
+; CHECK: ret i1 %ok
+entry:
+  %az = icmp ne ptr %a, null
+  br i1 %skip, label %join, label %test
+test:
+  %bz = icmp ne ptr %b, null
+  %either = or i1 %az, %bz
+  br i1 %either, label %join, label %exit
+join:
+  %p = select i1 %az, ptr %a, ptr %b
+  %ok = icmp ne ptr %p, null
+  ret i1 %ok
+exit:
+  ret i1 false
+}
+
+define i1 @paired_short_circuit(ptr noundef %a, ptr noundef %b) {
+; CHECK-LABEL: @paired_short_circuit(
+; CHECK: good:
+; CHECK: ret i1 true
+entry:
+  %present = icmp ne ptr %a, null
+  %backup = icmp ne ptr %b, null
+  %either = select i1 %backup, i1 true, i1 %present
+  br i1 %either, label %good, label %exit
+good:
+  %p = select i1 %present, ptr %a, ptr %b
+  %ok = icmp ne ptr %p, null
+  ret i1 %ok
+exit:
+  ret i1 false
+}

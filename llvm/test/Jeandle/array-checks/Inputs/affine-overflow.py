@@ -37,7 +37,7 @@ body:
  %xnext = add i32 %x, {index_step}
  %next = add i8 %i, {step}
  %again = icmp {pred} i8 %next, %limit
- br i1 %again, label %loop, label %exit
+ br i1 %again, label %loop, label %exit, !prof !0
 fail:
  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) ["deopt"(i8 %i)]
  ret i32 %r
@@ -58,7 +58,7 @@ for n,_ in enumerate(preds):
 for j,(n,start,end,offset) in enumerate(cases):
  main.extend([f' store i32 0, ptr @effects',f' %r{j} = call i32 @loop{n}(i8 {start}, i8 {end}, i32 {offset})',f' %e{j} = load i32, ptr @effects', f' %p{j} = call i32 (ptr, ...) @printf(ptr @fmt, i32 %r{j}, i32 %e{j})'])
 main+=[' ret i32 0','}']
-source=header+'\n'.join(functions+main)+'\n!java-method-compilation = !{}\n'
+source=header+'\n'.join(functions+main)+'\n!0 = !{!"branch_weights", i32 127, i32 1}\n!java-method-compilation = !{}\n'
 p=out/'affine-arithmetic.ll'; p.write_text(source)
 transformed=subprocess.check_output([str(opt),'-passes=loop-simplify,lcssa,jeandle-affine-check-versioning','-verify-each','-S',str(p)], text=True)
 assert transformed.count('.affine.fast:') >= 7

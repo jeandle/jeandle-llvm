@@ -71,3 +71,28 @@ entry:
 }
 
 !java-method-compilation = !{}
+
+; Only the rarely taken arm of the inlined method consumes the comparison.
+define i32 @cold_consumer(ptr addrspace(1) %arg, i1 %rare) {
+; CHECK-LABEL: define i32 @cold_consumer(
+; CHECK-NOT: deoptimize
+; CHECK: icmp eq ptr addrspace(1) %arg, null
+; CHECK-NOT: deoptimize
+; CHECK: }
+entry:
+  %ok = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 true)
+  br i1 %ok, label %pass, label %fail
+pass:
+  br i1 %rare, label %cold, label %hot, !prof !0
+cold:
+  %isnull = icmp eq ptr addrspace(1) %arg, null
+  call void @opaque(ptr addrspace(1) %arg)
+  %v = select i1 %isnull, i32 2, i32 3
+  ret i32 %v
+hot:
+  ret i32 4
+fail:
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 2) ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %r
+}
+!0 = !{!"branch_weights", i32 1, i32 10000}

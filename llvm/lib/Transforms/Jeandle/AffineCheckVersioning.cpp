@@ -55,8 +55,7 @@ static cl::opt<bool> WidenCheckedIndices(
 
 static cl::opt<unsigned> MinVersionedTripCount(
     "jeandle-affine-min-trip-count", cl::init(10), cl::Hidden,
-    cl::desc(
-        "Trip estimate below which affine guards require cost justification"));
+    cl::desc("Minimum estimated trip count for forming an affine prefix"));
 
 namespace {
 
@@ -834,6 +833,20 @@ void removeProvedConditions(const VersionPlan &Plan) {
   }
 }
 
+constexpr unsigned UnprofiledGuardTrips = 10;
+
+// Side exits can make an exact trip count unavailable. Even a hot latch
+// estimate cannot amortize the guard beyond the proven maximum trip count.
+unsigned estimateGuardTrips(Loop *L, ScalarEvolution &SE, unsigned Fallback) {
+  auto Estimate = getLoopEstimatedTripCount(L);
+  if (!Estimate)
+    if (unsigned Exact = SE.getSmallConstantTripCount(L))
+      Estimate = Exact;
+  unsigned Trips = Estimate.value_or(Fallback);
+  unsigned Max = SE.getSmallConstantMaxTripCount(L);
+  return Max ? std::min(Trips, Max) : Trips;
+}
+
 // A checked exception handler can be a frequent exit. For a unit controller
 // with indices offset + i * scale, enter an unchecked prefix even when the
 // complete trip range would fail. The post loop resumes all original PHIs.
@@ -850,9 +863,6 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
       !SE.isLoopEntryGuardedByCond(L, Plan.Predicate, SE.getSCEV(Plan.Init),
                                    SE.getSCEV(Plan.Limit)))
     return false;
-  if (auto Trips = getLoopEstimatedTripCount(L))
-    if (*Trips < MinVersionedTripCount)
-      return false;
 
   const SCEV *Step = Plan.Checks.front().Step;
   Value *Length = Plan.Checks.front().Length;
@@ -869,6 +879,14 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
   } else if (auto *U = dyn_cast<SCEVUnknown>(Step))
     Scale = U->getValue();
   else
+    return false;
+
+  // A variable scale adds a runtime division to every loop invocation. Only
+  // form this prefix with trip-count evidence. Full-loop versioning can still
+  // price its division-free endpoint guard using the conservative estimate.
+  unsigned Fallback = isa<ConstantInt>(Scale) ? UnprofiledGuardTrips : 0;
+  unsigned Trips = estimateGuardTrips(L, SE, Fallback);
+  if (!Trips || Trips < MinVersionedTripCount)
     return false;
 
   unsigned MaxOffset = 0;
@@ -934,15 +952,31 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
   auto RecordPost = [&](Loop *NewLoop, bool) { Post = NewLoop; };
   LoopConstrainer Constrainer(*L, LI, RecordPost, *Structure, SE, DT,
                               Plan.IV->getType(), Ranges);
-  auto FoldPostCheck = [&](const ValueToValueMapTy &Map) {
-    if (PostCheck)
-      if (auto *Clone = dyn_cast_or_null<BranchInst>(Map.lookup(PostCheck)))
-        if (Clone->isConditional())
-          Clone->setCondition(B.getFalse());
-  };
-  if (!Constrainer.run(FoldPostCheck)) {
+  // Cloning preserves instruction metadata. Identify this particular check
+  // across LCSSA and dedicated-exit construction, even with shared handlers.
+  const unsigned CheckID =
+      B.getContext().getMDKindID("jeandle.affine.post.check");
+  MDNode *Tag = nullptr;
+  if (PostCheck) {
+    Tag = MDNode::getDistinct(B.getContext(), {});
+    PostCheck->setMetadata(CheckID, Tag);
+  }
+  bool Constrained = Constrainer.run();
+  if (PostCheck)
+    PostCheck->setMetadata(CheckID, nullptr);
+  if (!Constrained) {
     RecursivelyDeleteTriviallyDeadInstructions(End);
     return false;
+  }
+  if (PostCheck) {
+    for (BasicBlock *BB : Post->blocks()) {
+      auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+      if (BI && BI->getMetadata(CheckID) == Tag) {
+        BI->setMetadata(CheckID, nullptr);
+        if (BI->isConditional())
+          BI->setCondition(B.getFalse());
+      }
+    }
   }
   removeProvedConditions(Plan);
   addStringMetadataToLoop(L, VersionedMD, 1);
@@ -1121,9 +1155,8 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     emitMissed(ORE, L, "CloneBudget", "function clone budget exceeded");
     return false;
   }
-  auto EstimatedTrips = getLoopEstimatedTripCount(L);
-  if (BFI || (EstimatedTrips && *EstimatedTrips < MinVersionedTripCount)) {
-    unsigned TripCount = EstimatedTrips.value_or(MinVersionedTripCount);
+  {
+    unsigned TripCount = estimateGuardTrips(L, SE, UnprofiledGuardTrips);
     constexpr auto Kind = TargetTransformInfo::TCK_RecipThroughput;
     InstructionCost EntryCost = TTI.getCFInstrCost(Instruction::Br, Kind);
     SmallPtrSet<Instruction *, 32> EntryNodes;
@@ -1160,9 +1193,9 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
           Pruned = true;
         }
     } while (Pruned);
-    SmallPtrSet<Value *, 16> Proved;
+    DenseMap<Value *, Value *> Replacements;
     for (const RangeCheck &Check : Plan.Checks)
-      Proved.insert(Check.Condition);
+      Replacements[Check.Condition] = B.getInt1(Check.SuccessOnTrue);
     InstructionCost Savings = 0;
     auto CountSaving = [&](Instruction *I) {
       uint64_t Visits = TripCount;
@@ -1176,13 +1209,28 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
       }
       Savings += TTI.getInstructionCost(I, Kind) * Visits;
     };
+    // A mixed condition may simplify to its remaining leaf. Its branch and
+    // any shared comparisons survive, but the boolean operation is saved.
     for (const CheckCondition &Condition : Plan.Conditions) {
-      for (Instruction *I : Condition.Nodes)
-        if (all_of(I->operand_values(), [&](Value *V) {
-              return isa<ConstantInt>(V) || Proved.contains(V);
-            }))
-          Proved.insert(I);
-      if (Proved.contains(Condition.Branch->getCondition()))
+      for (Instruction *I : Condition.Nodes) {
+        if (Replacements.contains(I))
+          continue;
+        SmallVector<Value *, 3> Operands(I->operand_values());
+        bool Replaced = false;
+        for (Value *&Op : Operands)
+          if (Value *Known = Replacements.lookup(Op)) {
+            Op = Known;
+            Replaced = true;
+          }
+        if (Replaced)
+          if (Value *V = simplifyInstructionWithOperands(I, Operands, Q)) {
+            Replacements[I] = V;
+            if (Removed.contains(I))
+              CountSaving(I);
+          }
+      }
+      if (isa_and_nonnull<ConstantInt>(
+              Replacements.lookup(Condition.Branch->getCondition())))
         CountSaving(Condition.Branch);
     }
     SmallPtrSet<ICmpInst *, 8> Counted;

@@ -1,4 +1,5 @@
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S %s | FileCheck %s
+; RUN: sed 's/, !prof !0$//' %s | opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S | FileCheck --check-prefix=UNPROFILED %s
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each %s -o %t
 ; RUN: lli %t
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -jeandle-affine-min-trip-count=0 -S %s | FileCheck --check-prefix=MIN %s
@@ -10,6 +11,12 @@
 ; The second check can fail after the sum has already changed. Negative, zero,
 ; and wrapping steps must reach the original checked accesses.
 define i32 @scan(i32 noundef %scale, i32 noundef %limit, i32 noundef range(i32 0, -2147483648) %length) {
+; An unknown trip count cannot amortize a variable-denominator division in
+; the entry. A profitable full-loop version may still avoid the checks.
+; UNPROFILED-LABEL: define i32 @scan(
+; UNPROFILED-NOT: udiv i32
+; UNPROFILED-NOT: loop.postloop:
+; UNPROFILED-LABEL: define i32 @rotated(
 ; CHECK-LABEL: define i32 @scan(
 ; CHECK: udiv i32
 ; CHECK: loop:
@@ -38,7 +45,7 @@ body:
   %sum2 = add i32 %sum1, 1
   %next = add i32 %i, 1
   %again = icmp slt i32 %next, %limit
-  br i1 %again, label %loop, label %exit
+  br i1 %again, label %loop, label %exit, !prof !0
 fail:
   %partial = phi i32 [ %sum, %loop ], [ %sum1, %second ]
   ret i32 %partial
@@ -175,9 +182,11 @@ exit:
 @last_seen = global i32 -1
 
 define i32 @wrapping_step(i32 noundef %limit, i32 noundef range(i32 0, -2147483648) %length) {
+; Only two successful iterations are possible at this stride. The default
+; prefix threshold skips division and dispatch for such a short prefix.
 ; CHECK-LABEL: define i32 @wrapping_step(
-; CHECK: loop.postloop:
-; CHECK: br i1 false
+; CHECK-NOT: loop.postloop:
+; CHECK: ret i32
 ; MIN-LABEL: define i32 @wrapping_step(
 ; MIN: loop.postloop:
 ; MIN: br i1 false
@@ -321,3 +330,5 @@ define i32 @main() {
 }
 
 !java-method-compilation = !{}
+
+!0 = !{!"branch_weights", i32 127, i32 1}

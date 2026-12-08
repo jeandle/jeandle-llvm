@@ -12,6 +12,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GuardUtils.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
@@ -26,6 +27,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -74,6 +76,59 @@ static cl::opt<bool> CheckUnrollPolicy(
 static cl::opt<bool> LateCheckOptimization(
     "jeandle-late-check-optimization", cl::init(true), cl::Hidden,
     cl::desc("Revisit array checks after counted safepoint polls are removed"));
+
+bool llvm::isJavaCheckBranch(const BranchInst &BI) {
+  if (!BI.isConditional() || isa<Constant>(BI.getCondition()))
+    return false;
+  // A rewritten branch may retain its old metadata after the actual check
+  // folds away. Match the source on the comparison still feeding the branch.
+  for (StringRef Kind :
+       {jeandle::Metadata::NullCheck, jeandle::Metadata::RangeCheck}) {
+    MDNode *Origin = BI.getMetadata(Kind);
+    if (!Origin)
+      continue;
+    auto IsSource = [&](Value *V) {
+      auto *Cmp = dyn_cast<ICmpInst>(V);
+      return Cmp && Cmp->getMetadata(Kind) == Origin;
+    };
+    Value *X, *Y;
+    if (IsSource(BI.getCondition()) ||
+        (match(BI.getCondition(), m_LogicalAnd(m_Value(X), m_Value(Y))) &&
+         (IsSource(X) || IsSource(Y))))
+      return true;
+  }
+
+  // CFG cleanup can rebuild a check without copying its metadata. Require
+  // both the expected predicate and a direct recovery edge. A Java branch
+  // can enter ordinary code that happens to deoptimize at a later bytecode.
+  const auto *Cmp = dyn_cast<ICmpInst>(BI.getCondition());
+  if (!Cmp)
+    return false;
+  using Deopt = jeandle::Deoptimization;
+  for (unsigned Fail : {0u, 1u}) {
+    const BasicBlock *Succ = BI.getSuccessor(Fail);
+    auto *Call = Succ->getTerminatingDeoptimizeCall();
+    if (!Call || Call->arg_empty() ||
+        Succ->getFirstNonPHIIt() != Call->getIterator())
+      continue;
+    auto *Request = dyn_cast<ConstantInt>(Call->getArgOperand(0));
+    if (!Request || !Request->getType()->isIntegerTy(32) ||
+        !Request->isNegative())
+      continue;
+    unsigned Reason =
+        ~uint32_t(Request->getZExtValue()) >> Deopt::_reason_shift;
+    auto PassPred =
+        Fail == 1 ? Cmp->getPredicate() : Cmp->getInversePredicate();
+    if (Reason == Deopt::Reason_range_check &&
+        (PassPred == ICmpInst::ICMP_ULT || PassPred == ICmpInst::ICMP_UGT))
+      return true;
+    if (Reason == Deopt::Reason_null_check && PassPred == ICmpInst::ICMP_NE &&
+        (isa<ConstantPointerNull>(Cmp->getOperand(0)) ||
+         isa<ConstantPointerNull>(Cmp->getOperand(1))))
+      return true;
+  }
+  return false;
+}
 
 PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
                                              FunctionAnalysisManager &FAM) {
@@ -615,8 +670,20 @@ static bool resolveArgumentNullProfiles(Function &F,
         return false;
       return any_of(Cmp->uses(), [&](Use &UseOfTest) {
         auto *Call = dyn_cast<CallBase>(UseOfTest.getUser());
-        return !(Call && Call->isBundleOperand(&UseOfTest)) &&
-               DT.dominates(Marker, UseOfTest);
+        if ((Call && Call->isBundleOperand(&UseOfTest)) ||
+            !DT.dominates(Marker, UseOfTest))
+          return false;
+        auto *User = cast<Instruction>(UseOfTest.getUser());
+        BasicBlock *UseBB = User->getParent();
+        if (auto *Phi = dyn_cast<PHINode>(User))
+          UseBB = Phi->getIncomingBlock(UseOfTest);
+        if (UseBB == Marker->getParent())
+          return true;
+        // Do not add a guard on every invocation for a null test that only
+        // runs on a cold arm of the inlined method.
+        auto &BFI = FAM.getResult<BlockFrequencyAnalysis>(F);
+        return BFI.getBlockFreq(UseBB) >=
+               BFI.getBlockFreq(Marker->getParent()) * BranchProbability(1, 16);
       });
     });
     IRBuilder<> B(Marker);
@@ -735,13 +802,20 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     if (!OptimizeChecks || !LateCheckOptimization ||
         F.getInstructionCount() > 10000)
       return PreservedAnalyses::all();
-    bool HasLength = false;
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
-        if (auto *CB = dyn_cast<CallBase>(&I))
-          if (Function *Callee = CB->getCalledFunction())
-            HasLength |= Callee->getName() == "jeandle.arraylength";
-    if (!HasLength)
+    bool HasArrayEvidence = any_of(F, [&](BasicBlock &BB) {
+      auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
+      if (BI && isJavaCheckBranch(*BI))
+        return true;
+      return any_of(BB, [](Instruction &I) {
+        if (I.hasMetadata("jeandle.array.length") ||
+            I.hasMetadata("jeandle.array.access"))
+          return true;
+        auto *CB = dyn_cast<CallBase>(&I);
+        return CB && CB->getCalledFunction() &&
+               CB->getCalledFunction()->getName() == "jeandle.arraylength";
+      });
+    });
+    if (!HasArrayEvidence)
       return PreservedAnalyses::all();
     auto &LI = FAM.getResult<LoopAnalysis>(F);
     bool HasLoopWork = false;
@@ -752,7 +826,8 @@ PreservedAnalyses CheckOptimization::run(Function &F,
       auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
       HasLoopWork |=
           !BI || (BI->isConditional() && (&BB != L->getLoopLatch() ||
-                                          !isa<ICmpInst>(BI->getCondition())));
+                                          !isa<ICmpInst>(BI->getCondition()) ||
+                                          isJavaCheckBranch(*BI)));
       for (Instruction &I : BB)
         if (auto *CB = dyn_cast<CallBase>(&I)) {
           if (isa<AssumeInst>(CB))
@@ -761,6 +836,8 @@ PreservedAnalyses CheckOptimization::run(Function &F,
           HasLoopWork |=
               !Callee || Callee->getName() != "jeandle.safepoint_poll";
         }
+      if (HasLoopWork)
+        break;
     }
     // An unchecked main with only a direct latch comparison needs no second
     // check pipeline. Retain candidates with side exits, compound latches or
@@ -941,4 +1018,17 @@ PreservedAnalyses CheckOptimization::run(Function &F,
                       MDNode::get(F.getContext(), {}));
   }
   return Changed ? PreservedAnalyses::none() : PA;
+}
+
+// IndVars can make both a header guard and its deoptimization state invariant
+// on the first iteration. Trivial unswitching moves this exit without cloning.
+PreservedAnalyses UnswitchDeoptExit::run(Loop &L, LoopAnalysisManager &AM,
+                                         LoopStandardAnalysisResults &AR,
+                                         LPMUpdater &U) {
+  auto *BI = dyn_cast<BranchInst>(L.getHeader()->getTerminator());
+  if (BI && BI->isConditional() && L.isLoopInvariant(BI->getCondition()))
+    for (BasicBlock *Succ : BI->successors())
+      if (!L.contains(Succ) && Succ->getTerminatingDeoptimizeCall())
+        return SimpleLoopUnswitchPass().run(L, AM, AR, U);
+  return PreservedAnalyses::all();
 }

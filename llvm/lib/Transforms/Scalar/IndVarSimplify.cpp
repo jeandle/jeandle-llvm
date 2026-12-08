@@ -603,11 +603,6 @@ bool IndVarSimplify::rewriteFirstIterationLoopExitValues(Loop *L) {
           PN.setIncomingValue(IncomingValIdx,
                               ExitVal->getIncomingValue(PreheaderIdx));
           SE->forgetValue(&PN);
-          // The deopt state now describes the first iteration. Give the
-          // existing unswitch pass a chance to move the check to loop entry.
-          if (IncomingBB == L->getHeader() &&
-              ExitBB->getTerminatingDeoptimizeCall())
-            RunUnswitching = true;
         }
       }
     }

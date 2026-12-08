@@ -27,12 +27,15 @@
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 
 #define DEBUG_TYPE "jeandle-check-facts"
 
 using namespace llvm;
 using namespace llvm::jeandle;
+using namespace llvm::PatternMatch;
 
 const char *llvm::jeandle::checkProofReasonName(CheckProofReason Reason) {
   switch (Reason) {
@@ -78,6 +81,49 @@ Value *llvm::jeandle::checkArrayIdentity(Value *V, Instruction *Point,
   return V;
 }
 
+// A null-coalescing select is null exactly when both operands are null.
+// Look for an edge excluding that case, including short-circuit boolean IR.
+static bool isNonNullCoalescingSelect(SelectInst &SI, Instruction *Point,
+                                      DominatorTree &DT, AssumptionCache &AC) {
+  Value *X;
+  auto IsNull = [](auto Operand) {
+    return m_c_SpecificICmp(ICmpInst::ICMP_EQ, Operand, m_Zero());
+  };
+  auto NonNull = [](auto Operand) {
+    return m_c_SpecificICmp(ICmpInst::ICMP_NE, Operand, m_Zero());
+  };
+  bool SelectOnNull = match(SI.getCondition(), IsNull(m_Value(X)));
+  if (!SelectOnNull && !match(SI.getCondition(), NonNull(m_Value(X))))
+    return false;
+  Value *Y = SelectOnNull ? SI.getTrueValue() : SI.getFalseValue();
+  if (X != (SelectOnNull ? SI.getFalseValue() : SI.getTrueValue()) ||
+      !isGuaranteedNotToBeUndefOrPoison(SI.getCondition(), &AC, Point, &DT) ||
+      !isGuaranteedNotToBeUndefOrPoison(X, &AC, Point, &DT) ||
+      !isGuaranteedNotToBeUndefOrPoison(Y, &AC, Point, &DT))
+    return false;
+
+  auto *Node = DT.getNode(Point->getParent());
+  for (unsigned Depth = 0; Node && Depth < 16;
+       ++Depth, Node = Node->getIDom()) {
+    auto *Br = dyn_cast<BranchInst>(Node->getBlock()->getTerminator());
+    if (!Br || !Br->isConditional())
+      continue;
+    unsigned Good;
+    if (match(Br->getCondition(),
+              m_c_LogicalAnd(IsNull(m_Specific(X)), IsNull(m_Specific(Y)))))
+      Good = 1;
+    else if (match(Br->getCondition(), m_c_LogicalOr(NonNull(m_Specific(X)),
+                                                     NonNull(m_Specific(Y)))))
+      Good = 0;
+    else
+      continue;
+    if (DT.dominates(BasicBlockEdge(Br->getParent(), Br->getSuccessor(Good)),
+                     Point->getParent()))
+      return true;
+  }
+  return false;
+}
+
 CheckProof llvm::jeandle::knownDefinedNonNull(Value *V, Instruction *Point,
                                               DominatorTree &DT,
                                               AssumptionCache &AC,
@@ -99,6 +145,9 @@ CheckProof llvm::jeandle::knownDefinedNonNull(Value *V, Instruction *Point,
       isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT) &&
       isKnownNonZero(V, Q))
     return Result(CheckProofReason::Proven);
+  if (auto *SI = dyn_cast<SelectInst>(V))
+    if (isNonNullCoalescingSelect(*SI, Point, DT, AC))
+      return Result(CheckProofReason::Proven);
   while (!Pending.empty()) {
     Value *Current = Pending.pop_back_val();
     if (!Seen.insert(Current).second)
@@ -362,17 +411,17 @@ class RangeProof {
     unsigned Width = V->getType()->getIntegerBitWidth();
     if (auto *C = dyn_cast<ConstantInt>(V))
       return ConstantRange(C->getValue());
-    if (!spend() || Depth == 12 || !ControlActive.insert(V).second)
+    if (!spend() || Depth == 12)
       return ConstantRange::getFull(Width);
-    auto Finish = [&](ConstantRange R) {
-      ControlActive.erase(V);
-      return R;
-    };
     if (auto It = ControlRanges.find(V); It != ControlRanges.end())
-      return Finish(It->second);
+      return It->second;
     ConstantRange R = ConstantRange::getFull(Width);
     if (isa<Argument, CallBase, LoadInst>(V))
       R = computeConstantRange(V, false, false);
+    // A relation is visited from both endpoints. The declared domain of
+    // either endpoint remains available when its relations are already active.
+    if (!ControlActive.insert(V).second)
+      return R;
     for (const Relation &Rel : Relations) {
       if (!spend())
         break;
@@ -407,13 +456,26 @@ class RangeProof {
           R = R.intersectWith(ConstantRange(Start, Limits.getUnsignedMax()));
       }
     }
+    ControlActive.erase(V);
     ControlRanges.try_emplace(V, R);
-    return Finish(R);
+    return R;
   }
 
   bool flagsCannotPoison(Instruction *I) {
     if (!I->hasPoisonGeneratingFlags())
       return true;
+    if (isa<ZExtInst>(I))
+      return controlRange(I->getOperand(0)).isAllNonNegative();
+    if (auto *Trunc = dyn_cast<TruncInst>(I)) {
+      ConstantRange R = controlRange(Trunc->getOperand(0));
+      unsigned Width = Trunc->getType()->getIntegerBitWidth();
+      return !R.isEmptySet() &&
+             (!Trunc->hasNoUnsignedWrap() ||
+              R.getUnsignedMax().getActiveBits() <= Width) &&
+             (!Trunc->hasNoSignedWrap() ||
+              (R.getSignedMin().isSignedIntN(Width) &&
+               R.getSignedMax().isSignedIntN(Width)));
+    }
     auto *BO = dyn_cast<BinaryOperator>(I);
     if (!BO || (BO->getOpcode() != Instruction::Add &&
                 BO->getOpcode() != Instruction::Sub &&
@@ -575,6 +637,11 @@ public:
       case Instruction::ZExt:
         Supported = true;
         break;
+      case Instruction::LShr:
+        if (auto *Amount = dyn_cast<ConstantInt>(I->getOperand(1)))
+          Supported =
+              Amount->getValue().ult(I->getType()->getIntegerBitWidth());
+        break;
       case Instruction::URem:
         Supported =
             !range(I->getOperand(1))
@@ -648,6 +715,29 @@ public:
     APInt BMin = BR.getUnsignedMin().zextOrTrunc(Width);
     if (Strict ? AMax.ult(BMin) : AMax.ule(BMin))
       return true;
+    // B - 1 - I is a valid reverse index exactly when I <u B.
+    Value *I;
+    if ((match(A, m_c_Add(m_Specific(B), m_Not(m_Value(I)))) ||
+         match(A, m_Sub(m_Add(m_Specific(B), m_AllOnes()), m_Value(I))) ||
+         match(A, m_Sub(m_Sub(m_Specific(B), m_One()), m_Value(I)))) &&
+        less(I, B, true, Depth + 1))
+      return true;
+
+    // floor(U * B / 2^K) < B when B > 0 and U < 2^K. Unsigned
+    // modular multiplication and truncation can only reduce that quotient.
+    Value *Quotient = A;
+    if (auto *T = dyn_cast<TruncInst>(Quotient))
+      Quotient = T->getOperand(0);
+    Value *X, *Y;
+    const APInt *K;
+    if (!BMin.isZero() &&
+        match(Quotient, m_LShr(m_Mul(m_Value(X), m_Value(Y)), m_APInt(K))) &&
+        K->ult(Quotient->getType()->getIntegerBitWidth())) {
+      for (auto [Factor, Limit] : {std::pair{X, Y}, std::pair{Y, X}})
+        if (unsignedValue(Limit) == B &&
+            range(Factor).getUnsignedMax().getActiveBits() <= K->getZExtValue())
+          return true;
+    }
     if (auto *PN = dyn_cast<PHINode>(A))
       if (auto Domain = unitLoopDomain(PN))
         if (unsignedValue(Domain->Limit) == B) {
@@ -806,7 +896,12 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
   auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
   auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
   SmallVector<std::pair<ICmpInst *, bool>, 8> Folded;
-  unsigned Candidates = 0;
+  struct Candidate {
+    ICmpInst *Cmp;
+    Value *Index, *Length;
+    bool Result;
+  };
+  SmallVector<Candidate, 16> Candidates;
   for (BasicBlock &BB : F)
     for (Instruction &I : BB) {
       auto *Cmp = dyn_cast<ICmpInst>(&I);
@@ -842,25 +937,52 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
       default:
         continue;
       }
-      if (++Candidates > 128)
-        break;
-      CheckProof Proof = proveUnsignedLessThan(Index, Length, Cmp, DT, AC, &SE);
-      if (Proof) {
-        Folded.emplace_back(Cmp, Result);
-        ORE.emit([&]() {
-          return OptimizationRemark("jeandle-check-facts", "StaticRange", Cmp)
-                 << "proved unsigned range at native width "
-                 << ore::NV("Width", Proof.NativeWidth);
-        });
-      } else {
-        ORE.emit([&]() {
-          return OptimizationRemarkMissed("jeandle-check-facts", "UnknownRange",
-                                          Cmp)
-                 << "retained range check: "
-                 << ore::NV("Reason", checkProofReasonName(Proof.Reason));
-        });
+      Candidates.push_back({Cmp, Index, Length, Result});
+    }
+  constexpr unsigned MaxQueries = 128;
+  if (Candidates.size() > MaxQueries) {
+    // Reserve the proof budget for comparisons feeding actual Java checks,
+    // including boolean trees formed by guard widening.
+    SmallPtrSet<Value *, 32> Conditions;
+    SmallVector<Value *, 16> Pending;
+    for (BasicBlock &BB : F)
+      if (auto *Br = dyn_cast<BranchInst>(BB.getTerminator()))
+        if (isJavaCheckBranch(*Br))
+          Pending.push_back(Br->getCondition());
+    while (!Pending.empty()) {
+      Value *V = Pending.pop_back_val();
+      if (!Conditions.insert(V).second)
+        continue;
+      Value *LHS, *RHS;
+      if (match(V, m_LogicalAnd(m_Value(LHS), m_Value(RHS))) ||
+          match(V, m_LogicalOr(m_Value(LHS), m_Value(RHS)))) {
+        Pending.push_back(LHS);
+        Pending.push_back(RHS);
       }
     }
+    std::stable_partition(
+        Candidates.begin(), Candidates.end(),
+        [&](const Candidate &C) { return Conditions.contains(C.Cmp); });
+    Candidates.truncate(MaxQueries);
+  }
+  for (auto [Cmp, Index, Length, Result] : Candidates) {
+    CheckProof Proof = proveUnsignedLessThan(Index, Length, Cmp, DT, AC, &SE);
+    if (Proof) {
+      Folded.emplace_back(Cmp, Result);
+      ORE.emit([&]() {
+        return OptimizationRemark("jeandle-check-facts", "StaticRange", Cmp)
+               << "proved unsigned range at native width "
+               << ore::NV("Width", Proof.NativeWidth);
+      });
+    } else {
+      ORE.emit([&]() {
+        return OptimizationRemarkMissed("jeandle-check-facts", "UnknownRange",
+                                        Cmp)
+               << "retained range check: "
+               << ore::NV("Reason", checkProofReasonName(Proof.Reason));
+      });
+    }
+  }
   for (auto [Cmp, Result] : Folded)
     Cmp->replaceAllUsesWith(ConstantInt::get(Cmp->getType(), Result));
   return !Folded.empty();

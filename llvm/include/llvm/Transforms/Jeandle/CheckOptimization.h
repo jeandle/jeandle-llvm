@@ -11,9 +11,16 @@
 #ifndef LLVM_TRANSFORMS_JEANDLE_CHECKOPTIMIZATION_H
 #define LLVM_TRANSFORMS_JEANDLE_CHECKOPTIMIZATION_H
 
+#include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/PassManager.h"
 
 namespace llvm {
+
+class BranchInst;
+
+// Classify surviving source comparisons and direct check-recovery edges.
+// This is a discovery hint. It supplies no range or nullness proof.
+bool isJavaCheckBranch(const BranchInst &BI);
 
 class CheckPreparation : public PassInfoMixin<CheckPreparation> {
 public:
@@ -36,6 +43,14 @@ public:
 class CheckLoopUnrollPolicy : public PassInfoMixin<CheckLoopUnrollPolicy> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
+
+class LPMUpdater;
+
+class UnswitchDeoptExit : public PassInfoMixin<UnswitchDeoptExit> {
+public:
+  PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM,
+                        LoopStandardAnalysisResults &AR, LPMUpdater &U);
 };
 
 } // namespace llvm

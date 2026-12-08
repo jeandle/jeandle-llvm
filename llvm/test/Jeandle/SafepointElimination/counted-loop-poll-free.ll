@@ -1,12 +1,7 @@
 ; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
 ; RUN:   -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
 
-; C2 deletes every safepoint poll of an int counted loop when strip mining is
-; off (counted_loop with LoopStripMiningIter == 0): the loop terminates within
-; the IV's type range, so its time-to-safepoint is finite. The back-edge poll
-; below is removed and the coverage verifier certifies the now-poll-free loop.
-; Both an unbounded (runtime-limit) and a bounded (constant-limit) counted loop
-; lose their polls.
+; Only the short constant-bound loop is exempt with batching disabled.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -28,8 +23,8 @@ exit:
 ; Pre-test (while-form) loop with a runtime bound and no nuw/nsw on the IV
 ; increment, as the Java frontend emits it: the exit test compares the
 ; PRE-inc IV and the latch increments. SCEV's symbolic max backedge-taken
-; count is smax(0, n) with constant max exactly INT_MAX, below the full
-; 32-bit iteration-range threshold even though its LLVM update has no flags.
+; count is smax(0, n) with constant maximum INT_MAX, above the short-loop
+; budget. The backedge poll must remain.
 define void @pretest_counted(i32 %n) "java-method" {
 entry:
   br label %loop.header
@@ -58,7 +53,7 @@ loop.header:
   %p = getelementptr inbounds i32, ptr %a, i32 %iv
   store i32 0, ptr %p
   %iv.next = add nuw nsw i32 %iv, 1
-  %exit.cond = icmp slt i32 %iv.next, 5000
+  %exit.cond = icmp slt i32 %iv.next, 1000
   br i1 %exit.cond, label %loop.header, label %exit
 
 exit:
@@ -68,8 +63,8 @@ exit:
 !java-method-compilation = !{}
 
 ; CHECK-LABEL: @unbounded_counted(
-; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; CHECK:       call hotspotcc void @jeandle.safepoint_poll
 ; CHECK-LABEL: @pretest_counted(
-; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; CHECK:       call hotspotcc void @jeandle.safepoint_poll
 ; CHECK-LABEL: @bounded_counted(
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll

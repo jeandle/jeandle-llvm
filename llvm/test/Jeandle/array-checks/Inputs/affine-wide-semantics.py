@@ -43,7 +43,7 @@ body:
  %xnext = add i64 %x, {stride}
  %next = add i64 %i, {step}
  %again = icmp {pred} i64 %next, {bound}
- br i1 %again, label %loop, label %exit
+ br i1 %again, label %loop, label %exit, !prof !0
 fail:
  ret i32 %sum
 exit:
@@ -82,7 +82,7 @@ for j, (n, bits, start, limit, offset, scale) in enumerate(cases):
                  f' %e{j} = load i32, ptr @effects',
                  f' %p{j} = call i32 (ptr, ...) @printf(ptr @fmt, i32 %r{j}, i32 %e{j})'])
 main.extend([' ret i32 0', '}'])
-source = header + '\n'.join(functions + main) + '\n!java-method-compilation = !{}\n'
+source = header + '\n'.join(functions + main) + '\n!0 = !{!"branch_weights", i32 127, i32 1}\n!java-method-compilation = !{}\n'
 p = out / 'wide.ll'
 p.write_text(source)
 transformed = subprocess.check_output([opt, '-passes=loop-simplify,lcssa,jeandle-affine-check-versioning', '-verify-each', '-S', str(p)], text=True)

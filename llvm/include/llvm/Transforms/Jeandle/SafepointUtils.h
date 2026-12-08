@@ -51,12 +51,7 @@ bool isInclusiveLoopVersioningEnabled();
 bool backedgeCountProvablyLessThan(Loop &L, uint64_t ExclusiveLimit,
                                    ScalarEvolution &SE);
 
-struct LoopSafepointFacts {
-  bool IsWithinBudget = false;
-  bool IsWithinIntBackedgeLimit = false;
-
-  static LoopSafepointFacts get(Loop &L, ScalarEvolution &SE);
-};
+bool loopWithinPollBudget(Loop &L, ScalarEvolution &SE);
 
 using RequiredPolls = SmallPtrSet<CallInst *, 8>;
 
@@ -79,7 +74,7 @@ class SafepointLoopAnalysis {
     bool Covered = false;
   };
   DenseMap<Loop *, Coverage> CoverageCache;
-  DenseMap<Loop *, LoopSafepointFacts> FactsCache;
+  DenseMap<Loop *, bool> ShortLoopCache;
   DenseMap<Loop *, bool> EmptyCache;
   Coverage &getCoverage(Loop &L);
 
@@ -99,7 +94,6 @@ public:
   // Grow a whole-tree retention plan without changing the IR. Failure makes
   // the entire deletion plan unusable, including earlier successful loops.
   bool retainPolls(Loop &L, RequiredPolls &Retained);
-  LoopSafepointFacts getFacts(Loop &L);
   bool isEmptyLoopCandidate(Loop &L);
 };
 
@@ -129,8 +123,9 @@ bool isStripMinedPoll(const Instruction &I);
 // Locate a candidate nest; this attribute is not a bound proof.
 bool isMarkedStripMinedInner(Loop &L);
 
-// Revalidate the current counter or counted clamp and the outer poll.
-bool isBoundedStripMinedInner(Loop &L, ScalarEvolution &SE, DominatorTree &DT);
+// Prove the current counted-clamp bound independently of poll placement.
+bool hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
+                              SafepointWorkBudget &Work);
 
 constexpr unsigned StripMineStrideOverflowWidenBits = 64;
 

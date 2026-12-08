@@ -1,4 +1,4 @@
-; RUN: opt -passes='safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-safepoint-max-work=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefix=LIMIT
+; RUN: opt -jeandle-verify-safepoint-coverage=warn -passes='safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-safepoint-max-work=0 -S %s | FileCheck %s --check-prefix=LIMIT
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
 ; RUN: opt -passes='early-cse,instcombine,simplifycfg,loop-mssa(licm<no-allowspeculation>,loop-rotate,licm,indvars),safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
 

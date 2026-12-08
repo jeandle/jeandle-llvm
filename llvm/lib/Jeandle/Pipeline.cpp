@@ -456,7 +456,13 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // inhibit field-load hoisting and profitable unrolling in cache setter loops.
   // Preserve safepoint coverage and lower raw oop-derived barrier addresses
   // only after O3/RS4GC.
-  PM.addPass(std::move(PB.buildPerModuleDefaultPipeline(Level)));
+  // Keep the extension local when opt builds multiple pipelines with one PB.
+  PassBuilder JavaPB = PB;
+  JavaPB.registerLateLoopOptimizationsEPCallback(
+      [](LoopPassManager &LPM, OptimizationLevel) {
+        LPM.addPass(UnswitchDeoptExit());
+      });
+  PM.addPass(JavaPB.buildPerModuleDefaultPipeline(Level));
   // Second LibmIdentityFolding run: catch dpow exponents the O3 pipeline
   // revealed as constants (see the first run above).
   PM.addPass(createModuleToFunctionPassAdaptor(NumericIntrinsicFoldingPass()));
@@ -478,6 +484,9 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(CheckReadiness()));
+  if (shouldVerifyLoweredSafepoints())
+    PM.addPass(createModuleToFunctionPassAdaptor(
+        SafepointCoverageVerifier(/*AfterLowering=*/true)));
   PM.addPass(RewriteStatepointsForGC());
   PM.addPass(createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
   // Phase 9 is reserved for JavaOps that must be lowered after O3/RS4GC.

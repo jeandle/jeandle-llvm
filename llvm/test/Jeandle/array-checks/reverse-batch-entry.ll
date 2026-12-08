@@ -1,4 +1,6 @@
-; RUN: opt -passes='default<O3>' -unswitch-threshold=1 -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='jeandle<O3>' -jeandle-pea=false -jeandle-loop-strip-mining-iter=0 \
+; RUN:   -jeandle-vm-callback-log=%S/../Inputs/pre-pea-high-tier-e2e.cblog -unswitch-threshold=1 -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='default<O3>,function(loop(jeandle-unswitch-deopt-exit),simplifycfg)' -unswitch-threshold=1 -verify-each -S %s | FileCheck %s
 ;
 ; IndVars expresses the descending range test in terms of the initial index.
 ; Its failure must use the batch-entry index and accumulator.
