@@ -238,9 +238,26 @@ bool llvm::jeandle::lock::hasOnlyExpectedLockSlotUses(
 
 bool llvm::jeandle::lock::hasOnlyRewritableDeoptLockUses(
     const MonitorRegion &Region, ArrayRef<Value *> DiscardedLocks,
-    Value *RetainedObject) {
+    Value *RetainedObject,
+    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate) {
+  Value *RetainedLock =
+      Region.RetainedEnter.Lock->stripPointerCastsAndAliases();
+
+  auto isRegionLock = [&](Value *Lock) {
+    Value *Slot = Lock->stripPointerCastsAndAliases();
+    return Slot == RetainedLock || llvm::is_contained(DiscardedLocks, Slot);
+  };
+
   for (CallBase *CB : Region.RegionCalls) {
-    if (!CB->getOperandBundle(LLVMContext::OB_deopt))
+    // A removed monitor call takes its own operand bundle with it.  There is
+    // nothing to rewrite, and its bundle may legitimately describe only the
+    // inner lock at the acquisition point.
+    if (llvm::any_of(Region.RemovedMonitorOps,
+                     [CB](const MonitorOp &Op) { return Op.Call == CB; }))
+      continue;
+
+    auto DeoptOpt = CB->getOperandBundle(LLVMContext::OB_deopt);
+    if (!DeoptOpt)
       continue;
 
     // A non-parsable bundle cannot prove which cells refer to a discarded
@@ -249,12 +266,11 @@ bool llvm::jeandle::lock::hasOnlyRewritableDeoptLockUses(
     if (!Parsed.Bundle)
       return false;
 
-    OperandBundleUse Deopt = *CB->getOperandBundle(LLVMContext::OB_deopt);
+    OperandBundleUse Deopt = *DeoptOpt;
     for (const jeandle::pea::DeoptStructuralCell &Cell :
          Parsed.Bundle->Fingerprint.Cells) {
       Value *Input = Deopt.Inputs[Cell.OperandIndex].get();
-      if (!llvm::is_contained(DiscardedLocks,
-                              Input->stripPointerCastsAndAliases()))
+      if (!isRegionLock(Input))
         continue;
       // A BasicLock slot is only meaningful in a monitor-lock cell.  Any other
       // cell (for example an original-PC value) cannot be rewritten by RAUW
@@ -263,18 +279,96 @@ bool llvm::jeandle::lock::hasOnlyRewritableDeoptLockUses(
         return false;
     }
 
+    // Every monitor record that names a slot of this region participates in
+    // normalization.  The bundle lists monitors outermost first.
+    SmallVector<const jeandle::pea::ParsedDeoptMonitor *, 4> Records;
     for (const jeandle::pea::ParsedDeoptScope &Scope : Parsed.Bundle->Scopes)
       for (const jeandle::pea::ParsedDeoptMonitor &Monitor : Scope.Monitors) {
         Value *Lock = Deopt.Inputs[Monitor.LockCell.OperandIndex].get();
-        if (!llvm::is_contained(DiscardedLocks,
-                                Lock->stripPointerCastsAndAliases()))
+        if (!isRegionLock(Lock))
           continue;
-        if (Monitor.Eliminated)
+        // An index=1 record is a PEA-eliminated monitor whose owner is a VO
+        // wire ID; it is not part of this transform.  Index=2 records were
+        // produced by an earlier coarsening step and already keep their own
+        // BasicLock slot, so they can coexist with a later fold.
+        if (Monitor.OwnerIsWireID)
           return false;
         Value *Owner = Deopt.Inputs[Monitor.OwnerCell.OperandIndex].get();
         if (stripMonitorIdentity(Owner) != stripMonitorIdentity(RetainedObject))
           return false;
+        Records.push_back(&Monitor);
       }
+
+    if (Records.empty())
+      continue;
+
+    // Repeated records for the same BasicLock describe one acquisition
+    // observed from several inline scopes.  Normalization may safely RAUW
+    // them onto RetainedLock: the VM then sees exactly one real monitor, which
+    // preserves the historical single-slot representation and avoids an
+    // unnecessary monitor entry on the hot path.
+    SmallVector<Value *, 4> Slots;
+    for (const jeandle::pea::ParsedDeoptMonitor *Monitor : Records)
+      Slots.push_back(Deopt.Inputs[Monitor->LockCell.OperandIndex]
+                          .get()
+                          ->stripPointerCastsAndAliases());
+    bool AllSameSlot =
+        llvm::all_of(Slots, [&](Value *Slot) { return Slot == Slots.front(); });
+    if (AllSameSlot)
+      continue;
+
+    // TODO: Support mixed shared/distinct bundles by grouping records by
+    // BasicLock slot.  A group with more than one record is one acquisition
+    // observed from several inline scopes (keep one real record and fold the
+    // duplicates); a singleton group is an independent acquisition and
+    // becomes an index=2 eliminated record.  Keep rejecting until a real
+    // workload needs this shape.
+    //
+    // Once two records disagree on the slot, every slot in the bundle must be
+    // distinct.  A bundle that duplicates some slots but not others is
+    // ambiguous: we cannot tell which equal slots denote the same lexical
+    // acquisition.
+    if (llvm::any_of(Slots,
+                     [&](Value *Slot) { return llvm::count(Slots, Slot) > 1; }))
+      return false;
+
+    // Prefer the record that already owns the retained slot.  A bundle from
+    // the second region often names only that region's lock, in which case
+    // RAUW onto RetainedLock is exactly right because the bundle has a single
+    // monitor record.  If several records name distinct discarded slots, the
+    // first one becomes the real retained record and the others are encoded as
+    // index=2.
+    unsigned RealIndex = Records.size();
+    for (unsigned I = 0; I != Records.size(); ++I) {
+      if (Records[I]->Eliminated)
+        continue;
+      Value *Lock = Deopt.Inputs[Records[I]->LockCell.OperandIndex].get();
+      if (Lock->stripPointerCastsAndAliases() == RetainedLock) {
+        RealIndex = I;
+        break;
+      }
+    }
+    if (RealIndex == Records.size())
+      for (unsigned I = 0; I != Records.size(); ++I)
+        if (!Records[I]->Eliminated) {
+          RealIndex = I;
+          break;
+        }
+    // An all-eliminated bundle has no real monitor to anchor the slot
+    // rewrite.  Such a bundle is outside the current coarsening contract.
+    if (RealIndex == Records.size())
+      return false;
+
+    // Every remaining record has its own BasicLock slot.  Encode it as an
+    // eliminated record so relock_objects replays its monitor enter.
+    for (unsigned I = 0; I != Records.size(); ++I) {
+      if (I == RealIndex || Records[I]->Eliminated)
+        continue;
+      if (RecordsToEliminate)
+        RecordsToEliminate->push_back({cast<CallInst>(CB),
+                                       Records[I]->EncodingCell.OperandIndex,
+                                       Records[I]->LockCell.OperandIndex});
+    }
   }
   return true;
 }

@@ -212,6 +212,30 @@ TEST(PartialEscapeUtilsTest, AcceptsSimplifiedHeaderWithoutOrigPc) {
   ASSERT_EQ(Result.Bundle->Scopes[0].Locals.size(), 1u);
 }
 
+TEST(PartialEscapeUtilsTest, AcceptsCoarsenedEliminatedMonitor) {
+  LLVMContext Ctx;
+  std::unique_ptr<Module> M;
+  const uint64_t EliminatedMonitor = deoptEncoding(
+      2, jeandle::DeoptValueEncoding::MonitorType, jeandle::T_OBJECT);
+  CallBase *CB =
+      parseOnlyCall((Twine("i32 5, i32 5, i64 ") + Twine(EliminatedMonitor) +
+                     ", ptr addrspace(1) %oop, ptr %lock")
+                        .str(),
+                    Ctx, M);
+  ASSERT_NE(CB, nullptr);
+
+  jeandle::pea::DeoptBundleParseResult Result =
+      jeandle::pea::parseDeoptBundle(*CB);
+  ASSERT_TRUE(Result.Bundle.has_value());
+  ASSERT_EQ(Result.Bundle->Scopes.size(), 1u);
+  ASSERT_EQ(Result.Bundle->Scopes[0].Monitors.size(), 1u);
+  const jeandle::pea::ParsedDeoptMonitor &Monitor =
+      Result.Bundle->Scopes[0].Monitors[0];
+  EXPECT_TRUE(Monitor.Eliminated);
+  EXPECT_FALSE(Monitor.OwnerIsWireID);
+  EXPECT_FALSE(Monitor.OwnerWireID.has_value());
+}
+
 TEST(PartialEscapeUtilsTest, LongAndDoubleUseOneWirePairEach) {
   LLVMContext Ctx;
   std::unique_ptr<Module> M;
@@ -290,7 +314,7 @@ TEST(PartialEscapeUtilsTest, RejectsMalformedSemanticDeoptGrammar) {
   const uint64_t MismatchedVORefLocal = deoptEncoding(
       2, jeandle::DeoptValueEncoding::VORefLocalType, jeandle::T_OBJECT);
   const uint64_t InvalidMonitorIndex = deoptEncoding(
-      2, jeandle::DeoptValueEncoding::MonitorType, jeandle::T_OBJECT);
+      3, jeandle::DeoptValueEncoding::MonitorType, jeandle::T_OBJECT);
   const uint64_t InvalidMonitorType = deoptEncoding(
       0, jeandle::DeoptValueEncoding::MonitorType, jeandle::T_INT);
 

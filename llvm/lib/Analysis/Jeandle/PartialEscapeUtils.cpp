@@ -1523,18 +1523,22 @@ private:
                     const CheckedDeoptValueEncoding &Encoding) {
     if (Inputs.size() - Pos < 3)
       return failBool(DeoptBundleParseErrorCode::TruncatedRecord, Pos);
-    if ((Encoding.Index != 0 && Encoding.Index != 1) ||
+    if ((Encoding.Index != 0 && Encoding.Index != 1 && Encoding.Index != 2) ||
         Encoding.BasicType != T_OBJECT)
       return failBool(DeoptBundleParseErrorCode::InvalidMonitor, Pos);
 
     ParsedDeoptMonitor Monitor;
     Monitor.Encoding = Encoding;
-    Monitor.Eliminated = Encoding.Index == 1;
+    // index=1 is a PEA-eliminated lock on a virtual object; index=2 is a
+    // coarsened recursive lock whose owner is still a live oop. Both are
+    // eliminated: deoptimization must replay the matching monitor enter.
+    Monitor.Eliminated = Encoding.Index != 0;
+    Monitor.OwnerIsWireID = Encoding.Index == 1;
     Monitor.EncodingCell =
         recordCell(DeoptSemanticCellRole::MonitorEncoding, Pos, true);
     ++Pos;
     Monitor.OwnerCell = {DeoptSemanticCellRole::MonitorOwner, Pos};
-    if (Monitor.Eliminated) {
+    if (Monitor.OwnerIsWireID) {
       std::optional<int32_t> Owner = parseWireID(Inputs[Pos]);
       if (!Owner)
         return failBool(DeoptBundleParseErrorCode::InvalidMonitor, Pos);

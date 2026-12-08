@@ -158,6 +158,13 @@ public:
     //            analog). The basic_lock slot is preserved verbatim;
     //            ObjectSynchronizer::enter initializes it. The PEA transform
     //            emits this form as part of the complete deopt-pool rewrite.
+    //   index=2  COARSENED recursive lock. `object` is a live oop (like
+    //            index=0, NOT a vo-id): lock coarsening removed this acquire
+    //            because an identical monitor is already held, but the
+    //            interpreter frame still needs one monitor entry to preserve
+    //            the recursion depth. The parser builds MonitorValue with
+    //            eliminated=true and a real owner, so relock_objects replays
+    //            ObjectSynchronizer::enter once per removed acquisition.
     MonitorType = 3,
     // ScalarValueType encodes a PEA virtual-object (VO) descriptor inside a
     // "deopt" operand bundle so HotSpot can reallocate the object at deopt

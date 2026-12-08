@@ -17,7 +17,9 @@
 #ifndef LLVM_TRANSFORMS_JEANDLE_LOCKSLOTNORMALIZATION_H
 #define LLVM_TRANSFORMS_JEANDLE_LOCKSLOTNORMALIZATION_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/Jeandle/LockAnalysis.h"
 
 namespace llvm {
 class CallInst;
@@ -31,11 +33,16 @@ struct MonitorRegion;
 struct LockSlotNormalization {
   Value *RetainedLock = nullptr;
   SmallVector<Value *, 4> DiscardedLocks;
+  /// Deopt monitor records that keep their own BasicLock slot.  Their
+  /// encoding is rewritten to index=2 instead of being RAUW'd.
+  SmallVector<EliminatedMonitorRecord, 4> RecordsToEliminate;
   /// Clone of the retained exit, inserted before each early exit point.
   CallInst *ExitTemplate = nullptr;
 };
 
-LockSlotNormalization planLockSlotNormalization(const MonitorRegion &Region);
+LockSlotNormalization planLockSlotNormalization(
+    const MonitorRegion &Region,
+    ArrayRef<EliminatedMonitorRecord> RecordsToEliminate = {});
 
 /// Rewrite every use of the discarded slots to the retained slot, erase the
 /// stale lifetime markers and redundant monitor operations, and delete empty

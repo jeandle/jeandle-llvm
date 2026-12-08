@@ -20,12 +20,14 @@
 
 #include <string>
 
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/Jeandle/LockAnalysis.h"
+
 namespace llvm {
 class DominatorTree;
 
 namespace jeandle::lock {
 struct AdjacentRegion;
-class LockStackAnalysis;
 struct MonitorRegion;
 
 class LockStructureVerifier {
@@ -41,9 +43,14 @@ public:
   /// Common proof for a region already discovered by either candidate search.
   /// When Stack is provided, retained exits must close a frame removed by this
   /// rewrite (or the retained enter itself), preventing a leaked inner lock.
+  /// When RecordsToEliminate is provided, it receives the deopt monitor
+  /// records that must keep their own BasicLock slot as eliminated recursive
+  /// records during slot normalization.
   bool verifyBeforeRewrite(const MonitorRegion &Region,
                            const LockStackAnalysis *Stack = nullptr,
-                           std::string *Reason = nullptr) const;
+                           std::string *Reason = nullptr,
+                           SmallVectorImpl<EliminatedMonitorRecord>
+                               *RecordsToEliminate = nullptr) const;
 };
 
 } // namespace jeandle::lock

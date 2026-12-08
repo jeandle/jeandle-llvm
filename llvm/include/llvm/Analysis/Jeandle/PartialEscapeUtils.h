@@ -206,11 +206,16 @@ struct ParsedDeoptScopeValue {
 
 // One monitor record of a deopt scope: owner object plus lock slot.
 struct ParsedDeoptMonitor {
-  // The monitor's deopt value encoding; index 1 marks an eliminated
-  // (scalar-replaced) monitor, 0 a surviving one.
+  // The monitor's deopt value encoding; index 0 is a surviving monitor, 1 an
+  // eliminated monitor on a scalar-replaced object, and 2 an eliminated
+  // coarsened recursive monitor on a live oop.
   CheckedDeoptValueEncoding Encoding;
-  // True when the monitor was eliminated and its owner is a VO reference.
+  // True when the monitor is eliminated and deoptimization must replay the
+  // matching monitor enter.
   bool Eliminated = false;
+  // True for index=1, whose owner operand is a VO wire ID rather than a live
+  // oop.  Index=2 keeps a live oop owner just like index=0.
+  bool OwnerIsWireID = false;
   // Cells of the encoding, owner, and lock operands.
   DeoptSemanticCell EncodingCell;
   DeoptSemanticCell OwnerCell;

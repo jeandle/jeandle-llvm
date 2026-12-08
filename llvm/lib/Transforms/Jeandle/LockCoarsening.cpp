@@ -194,6 +194,32 @@ static bool recordRegionExit(Instruction &I, const MonitorOp &Enter,
   return true;
 }
 
+/// How a use of a discarded BasicLock slot is handled by normalization.
+enum class SlotUseKind {
+  /// The monitor JavaOp itself is deleted with the redundant region.
+  RemovedMonitor,
+  /// A lifetime marker must be explicitly erased or kept by the finder.
+  LifetimeMarker,
+  /// A call-like user is audited and rewritten by the verifier.
+  RegionCall,
+  /// Any other use cannot be redirected mechanically.
+  Unsupported,
+};
+
+static SlotUseKind classifySlotUse(const User &Usr,
+                                   const MonitorRegion &Region) {
+  if (llvm::any_of(Region.RemovedMonitorOps,
+                   [&](const MonitorOp &Op) { return Op.Call == &Usr; })) {
+    return SlotUseKind::RemovedMonitor;
+  }
+  const auto *I = dyn_cast<Instruction>(&Usr);
+  if (I && isLifetimeMarker(*I))
+    return SlotUseKind::LifetimeMarker;
+  if (isa<CallBase>(Usr))
+    return SlotUseKind::RegionCall;
+  return SlotUseKind::Unsupported;
+}
+
 /// Return true when calling Callee cannot make the monitor state observable.
 /// The frontend emits small private helpers (for example
 /// jeandle.current_thread_obj) as nounwind functions whose bodies only read
@@ -544,7 +570,7 @@ findAdjacentCandidate(CallInst &FirstEnterCall, LockStackAnalysis &Stack,
 /// Only the inner acquisition is removed; the outer one keeps covering it.
 static std::optional<MonitorRegion>
 findNestedCandidate(CallInst &InnerEnterCall, LockStackAnalysis &Stack,
-                    LockStructureVerifier &, const DominatorTree &) {
+                    LockStructureVerifier &, const DominatorTree &DT) {
   std::optional<MonitorOp> InnerEnter = getMonitorOp(InnerEnterCall);
   if (!InnerEnter || !InnerEnter->IsEnter)
     return std::nullopt;
@@ -569,6 +595,20 @@ findNestedCandidate(CallInst &InnerEnterCall, LockStackAnalysis &Stack,
       OuterEnter->Mode != InnerEnter->Mode ||
       !sameMonitorObject(*OuterEnter, *InnerEnter))
     return std::nullopt;
+
+  // A discarded-slot lifetime marker is safe to redirect only after the outer
+  // lock has been released on every path reaching it.  Require every retained
+  // exit to dominate the marker: the discard is then already complete, so the
+  // redirected marker cannot shorten the live range of a held BasicLock.
+  // Markers inside the outer lock's live range (stale-lifetime.ll) still fall
+  // through to the rejection below.
+  const LockRegion *OuterRegion = Stack.getRegionForEnter(OuterEnter->Call);
+  auto isAfterAllRetainedExits = [&](Instruction &I) {
+    if (!OuterRegion || OuterRegion->Exits.empty())
+      return false;
+    return llvm::all_of(OuterRegion->Exits,
+                        [&](CallInst *Exit) { return DT.dominates(Exit, &I); });
+  };
 
   Value *InnerLock = InnerEnter->Lock->stripPointerCastsAndAliases();
   Value *OuterLock = OuterEnter->Lock->stripPointerCastsAndAliases();
@@ -609,12 +649,64 @@ findNestedCandidate(CallInst &InnerEnterCall, LockStackAnalysis &Stack,
       return std::nullopt;
   }
 
-  // Any deopt-bearing call inside the inner region may name the inner slot.
-  for (User *Usr : InnerLock->users())
-    if (auto *CB = dyn_cast<CallBase>(Usr))
-      if (CB != InnerEnter->Call &&
-          !llvm::is_contained(Candidate.RegionCalls, CB))
-        Candidate.RegionCalls.push_back(CB);
+  // Classify every remaining use of the discarded slot explicitly.  The
+  // classification belongs here rather than in the shared slot audit: nested
+  // is the only finder that enumerates all users, while the other finders
+  // collect only calls they already inspected.  Putting a lifetime special
+  // case in the shared audit would therefore change otherwise unrelated
+  // candidates and regress the straight-line path.
+  for (const Use &U : InnerLock->uses()) {
+    User *Usr = U.getUser();
+    switch (classifySlotUse(*Usr, Candidate)) {
+    case SlotUseKind::RemovedMonitor:
+      continue;
+    case SlotUseKind::LifetimeMarker: {
+      auto *Marker = cast<IntrinsicInst>(Usr);
+      if (llvm::is_contained(Candidate.LifetimeMarkersToErase, Marker) ||
+          llvm::is_contained(Candidate.LifetimeMarkersToKeep, Marker))
+        continue;
+      // Inlining can leave an extra lifetime.end for the inner slot in the
+      // enclosing function's tail block.  Redirecting that end is safe only
+      // when every outer unlock dominates it.  A start marker, or an end
+      // marker inside the outer lock's live range, is not covered by this
+      // rule and must keep the stale-lifetime guardrail.
+      bool HasRegisteredEnd =
+          llvm::any_of(Candidate.LifetimeMarkersToErase, [&](Instruction *I) {
+            return isLifetimeFor(I, Intrinsic::lifetime_end, InnerLock);
+          });
+      if (Marker->getIntrinsicID() == Intrinsic::lifetime_start &&
+          HasRegisteredEnd) {
+        Candidate.LifetimeMarkersToErase.push_back(Marker);
+        continue;
+      }
+      if (Marker->getIntrinsicID() != Intrinsic::lifetime_end ||
+          !isAfterAllRetainedExits(*Marker)) {
+        // A slot can have a second tail lifetime.end when its alloca is
+        // reused by another inlined invocation.  If candidate discovery
+        // already found the real close next to the inner monitor exit, the
+        // tail marker is redundant; erase it instead of leaving a second live
+        // range on the retained slot.  Without that anchor the marker is the
+        // only lifetime boundary (stale-lifetime.ll), which is not provably
+        // redundant, so keep rejecting.
+        if (HasRegisteredEnd) {
+          Candidate.LifetimeMarkersToErase.push_back(Marker);
+          continue;
+        }
+        return std::nullopt;
+      }
+      Candidate.LifetimeMarkersToKeep.push_back(Marker);
+      continue;
+    }
+    case SlotUseKind::RegionCall:
+      break;
+    case SlotUseKind::Unsupported:
+      return std::nullopt;
+    }
+
+    auto *CB = cast<CallBase>(Usr);
+    if (!llvm::is_contained(Candidate.RegionCalls, CB))
+      Candidate.RegionCalls.push_back(CB);
+  }
 
   return Candidate;
 }
@@ -1102,15 +1194,18 @@ static bool coarsenOne(Function &F, LockStackAnalysis &Stack,
         if (!Candidate)
           continue;
 
+        SmallVector<EliminatedMonitorRecord, 4> RecordsToEliminate;
         std::string Reason;
-        if (!Verifier.verifyBeforeRewrite(*Candidate, &Stack, &Reason)) {
+        if (!Verifier.verifyBeforeRewrite(*Candidate, &Stack, &Reason,
+                                          &RecordsToEliminate)) {
           ++NumVerifierRejectedCandidates;
           LLVM_DEBUG(dbgs() << "Jeandle " << Rule.Name
                             << " lock coarsening rejected: " << Reason << "\n");
           continue;
         }
 
-        LockSlotNormalization Plan = planLockSlotNormalization(*Candidate);
+        LockSlotNormalization Plan =
+            planLockSlotNormalization(*Candidate, RecordsToEliminate);
         applyLockSlotNormalization(*Candidate, Plan);
         ++NumCoarsenedBoundaries;
         LLVM_DEBUG(dbgs() << "Jeandle " << Rule.Name
