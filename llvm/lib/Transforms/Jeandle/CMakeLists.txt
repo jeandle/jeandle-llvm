@@ -3,6 +3,7 @@ add_llvm_component_library(LLVMJeandleTransforms
   ArrayLengthOptimization.cpp
   CheckFacts.cpp
   CheckOptimization.cpp
+  InitializedArrayLoads.cpp
   ConstrainedMainChecks.cpp
   CheckReadiness.cpp
   LoopCheckAnchors.cpp

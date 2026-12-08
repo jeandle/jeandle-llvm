@@ -210,6 +210,26 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
 }
 
 namespace {
+// Lowering a widenable latch can leave the induction test in the header.
+// IRCE needs the test on the backedge to split out the checked post-loop.
+class RotateCheckedLoop : public PassInfoMixin<RotateCheckedLoop> {
+public:
+  PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM,
+                        LoopStandardAnalysisResults &AR, LPMUpdater &U) {
+    BasicBlock *Latch = L.getLoopLatch();
+    if (!L.isInnermost() || !Latch || !Latch->getSingleSuccessor() ||
+        !L.isLoopExiting(L.getHeader()))
+      return PreservedAnalyses::all();
+    for (BasicBlock *BB : L.blocks()) {
+      auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+      if (BB != L.getHeader() && BI && L.isLoopExiting(BB) &&
+          isJavaCheckBranch(*BI))
+        return LoopRotatePass().run(L, AM, AR, U);
+    }
+    return PreservedAnalyses::all();
+  }
+};
+
 // LFTR can replace ordered loop exits with equality. A unit-step recurrence
 // reaches its limit before wrapping when its entry value is on the ordered
 // side and the check executes before every backedge. Restore that form for
@@ -358,6 +378,26 @@ public:
 };
 } // namespace
 
+void llvm::collectJavaCheckConditions(Function &F,
+                                      SmallPtrSetImpl<Value *> &Conditions) {
+  SmallVector<Value *, 16> Pending;
+  for (BasicBlock &BB : F)
+    if (auto *Br = dyn_cast<BranchInst>(BB.getTerminator()))
+      if (isJavaCheckBranch(*Br))
+        Pending.push_back(Br->getCondition());
+  while (!Pending.empty()) {
+    Value *V = Pending.pop_back_val();
+    if (!Conditions.insert(V).second)
+      continue;
+    Value *LHS, *RHS;
+    if (match(V, m_LogicalAnd(m_Value(LHS), m_Value(RHS))) ||
+        match(V, m_LogicalOr(m_Value(LHS), m_Value(RHS)))) {
+      Pending.push_back(LHS);
+      Pending.push_back(RHS);
+    }
+  }
+}
+
 PreservedAnalyses NullCheckElimination::run(Function &F,
                                             FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || F.isDeclaration() || F.getInstructionCount() > 10000 ||
@@ -370,7 +410,7 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
   auto &NullAC = FAM.getResult<AssumptionAnalysis>(F);
   auto &NullLI = FAM.getResult<LoopAnalysis>(F);
   SmallVector<std::pair<ICmpInst *, bool>, 8> Known;
-  unsigned Queries = 0;
+  SmallVector<std::pair<ICmpInst *, Value *>, 16> Candidates;
   for (BasicBlock &BB : F)
     for (Instruction &I : BB) {
       auto *Cmp = dyn_cast<ICmpInst>(&I);
@@ -381,10 +421,22 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
         Pointer = Cmp->getOperand(1);
       else if (isa<ConstantPointerNull>(Cmp->getOperand(1)))
         Pointer = Cmp->getOperand(0);
-      if (Pointer && Queries++ < 128 &&
-          jeandle::knownDefinedNonNull(Pointer, Cmp, NullDT, NullAC, NullLI))
-        Known.emplace_back(Cmp, Cmp->getPredicate() == ICmpInst::ICMP_NE);
+      if (Pointer)
+        Candidates.emplace_back(Cmp, Pointer);
     }
+  constexpr unsigned MaxQueries = 128;
+  if (Candidates.size() > MaxQueries) {
+    SmallPtrSet<Value *, 32> Conditions;
+    collectJavaCheckConditions(F, Conditions);
+    std::stable_partition(
+        Candidates.begin(), Candidates.end(),
+        [&](const auto &C) { return Conditions.contains(C.first); });
+    Candidates.truncate(MaxQueries);
+  }
+  for (auto [Cmp, Pointer] : Candidates) {
+    if (jeandle::knownDefinedNonNull(Pointer, Cmp, NullDT, NullAC, NullLI))
+      Known.emplace_back(Cmp, Cmp->getPredicate() == ICmpInst::ICMP_NE);
+  }
   if (!Known.empty()) {
     for (auto [Cmp, Result] : Known)
       Cmp->replaceAllUsesWith(ConstantInt::get(Cmp->getType(), Result));
@@ -857,9 +909,14 @@ PreservedAnalyses CheckOptimization::run(Function &F,
           jeandle::Metadata::JavaMethodCompilation))
     return countLoopCheckAnchorScaffolding(F) ? LowerAnchors()
                                               : PreservedAnalyses::all();
-  bool Changed = OptimizeChecks && jeandle::foldResidualCheckFacts(F, FAM);
+  bool Changed =
+      OptimizeChecks && !Late && markFullyInitializedArrayLoads(F, FAM);
   if (Changed)
     FAM.invalidate(F, PreservedAnalyses::none());
+  if (OptimizeChecks && jeandle::foldResidualCheckFacts(F, FAM)) {
+    FAM.invalidate(F, PreservedAnalyses::none());
+    Changed = true;
+  }
   Changed |= foldClampedRangeChecks(F, FAM);
   if (Changed)
     FAM.invalidate(F, PreservedAnalyses::none());
@@ -970,8 +1027,12 @@ PreservedAnalyses CheckOptimization::run(Function &F,
         PM.addPass(ArrayLengthOptimization());
       }
     }
-    PM.addPass(LoopSimplifyPass());
-    PM.addPass(LCSSAPass());
+    if (WithinBudget && (HasAnchors || Guards))
+      PM.addPass(createFunctionToLoopPassAdaptor(RotateCheckedLoop()));
+    else {
+      PM.addPass(LoopSimplifyPass());
+      PM.addPass(LCSSAPass());
+    }
     PM.addPass(IRCEPass());
     if (WithinBudget)
       PM.addPass(ConstrainedMainChecks());

@@ -294,6 +294,55 @@ static bool isBoundedInduction(Value *Index, Value *Length, Instruction *Check,
                   SE.getSignedRangeMax(StepS));
 }
 
+// A positive divisor makes the sign of a nonzero signed remainder equal to
+// the sign of the dividend. The Java floor-mod correction adds the divisor
+// precisely for negative remainders, including for MIN_VALUE dividends.
+static bool isCorrectedRemainder(Value *Index, Value *Divisor) {
+  Value *Rem, *Cond;
+  bool AddOnTrue;
+  auto Remainder = m_SRem(m_Value(), m_Specific(Divisor));
+  if (match(Index,
+            m_c_Add(m_CombineAnd(m_Value(Rem), Remainder),
+                    m_Select(m_Value(Cond), m_Specific(Divisor), m_Zero()))))
+    AddOnTrue = true;
+  else if (match(Index, m_c_Add(m_CombineAnd(m_Value(Rem), Remainder),
+                                m_Select(m_Value(Cond), m_Zero(),
+                                         m_Specific(Divisor)))))
+    AddOnTrue = false;
+  else {
+    auto *Sel = dyn_cast<SelectInst>(Index);
+    if (!Sel)
+      return false;
+    Rem = Sel->getFalseValue();
+    AddOnTrue = match(Rem, Remainder);
+    if (!AddOnTrue)
+      Rem = Sel->getTrueValue();
+    if (!match(Rem, Remainder) ||
+        !match(AddOnTrue ? Sel->getTrueValue() : Sel->getFalseValue(),
+               m_c_Add(m_Specific(Rem), m_Specific(Divisor))))
+      return false;
+    Cond = Sel->getCondition();
+  }
+  auto TestsSign = [AddOnTrue](Value *Test, Value *Subject) {
+    auto *Cmp = dyn_cast<ICmpInst>(Test);
+    bool Negative;
+    const APInt *K;
+    return Cmp && Cmp->getOperand(0) == Subject &&
+           match(Cmp->getOperand(1), m_APInt(K)) &&
+           isSignBitCheck(Cmp->getPredicate(), *K, Negative) &&
+           Negative == AddOnTrue;
+  };
+  if (TestsSign(Cond, Rem))
+    return true;
+  Value *Sign;
+  auto ZeroTest =
+      m_c_SpecificICmp(AddOnTrue ? ICmpInst::ICMP_NE : ICmpInst::ICMP_EQ,
+                       m_Specific(Rem), m_Zero());
+  return (AddOnTrue ? match(Cond, m_c_LogicalAnd(ZeroTest, m_Value(Sign)))
+                    : match(Cond, m_c_LogicalOr(ZeroTest, m_Value(Sign)))) &&
+         TestsSign(Sign, cast<BinaryOperator>(Rem)->getOperand(0));
+}
+
 class RangeProof {
   Instruction *Point;
   DominatorTree &DT;
@@ -624,7 +673,9 @@ public:
       auto *I = dyn_cast<Instruction>(Current);
       if (!I || !flagsCannotPoison(I))
         return false;
-      bool Supported = isa<PHINode, SelectInst>(I);
+      bool Supported =
+          isa<PHINode, SelectInst>(I) ||
+          (isa<ICmpInst>(I) && I->getOperand(0)->getType()->isIntegerTy());
       switch (I->getOpcode()) {
       case Instruction::Add:
       case Instruction::Sub:
@@ -697,6 +748,33 @@ public:
     return false;
   }
 
+  bool orderedOnIncomingEdges(PHINode *A, PHINode *B, ICmpInst::Predicate P) {
+    BasicBlock *Join = A->getParent();
+    if (Join != B->getParent() || A->getType() != B->getType() ||
+        A->getNumIncomingValues() > 8)
+      return false;
+    const DataLayout &DL = Join->getDataLayout();
+    for (unsigned I = 0; I < A->getNumIncomingValues(); ++I) {
+      if (!spend())
+        return false;
+      BasicBlock *Pred = A->getIncomingBlock(I);
+      Value *X = A->getIncomingValue(I), *Y = B->getIncomingValueForBlock(Pred);
+      auto *Term = Pred->getTerminator();
+      if (isImpliedByDomCondition(P, X, Y, Term, DL).value_or(false))
+        continue;
+      // A conditional predecessor can establish the relation on the edge
+      // itself. An unconditional jump or two edges to Join imply nothing.
+      auto *Br = dyn_cast<BranchInst>(Term);
+      if (!Br || !Br->isConditional() ||
+          Br->getSuccessor(0) == Br->getSuccessor(1) ||
+          !isImpliedCondition(Br->getCondition(), P, X, Y, DL,
+                              Br->getSuccessor(0) == Join)
+               .value_or(false))
+        return false;
+    }
+    return true;
+  }
+
   bool less(Value *A, Value *B, bool Strict, unsigned Depth = 0) {
     if (!spend() || Depth == 8)
       return false;
@@ -715,6 +793,13 @@ public:
     APInt BMin = BR.getUnsignedMin().zextOrTrunc(Width);
     if (Strict ? AMax.ult(BMin) : AMax.ule(BMin))
       return true;
+    if (BR.isAllPositive() && isCorrectedRemainder(A, B))
+      return true;
+    if (auto *APhi = dyn_cast<PHINode>(A))
+      if (auto *BPhi = dyn_cast<PHINode>(B))
+        if (orderedOnIncomingEdges(
+                APhi, BPhi, Strict ? ICmpInst::ICMP_ULT : ICmpInst::ICMP_ULE))
+          return true;
     // B - 1 - I is a valid reverse index exactly when I <u B.
     Value *I;
     if ((match(A, m_c_Add(m_Specific(B), m_Not(m_Value(I)))) ||
@@ -891,10 +976,6 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
                                            FunctionAnalysisManager &FAM) {
   if (F.getInstructionCount() > 10000)
     return false;
-  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
-  auto &AC = FAM.getResult<AssumptionAnalysis>(F);
-  auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
-  auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
   SmallVector<std::pair<ICmpInst *, bool>, 8> Folded;
   struct Candidate {
     ICmpInst *Cmp;
@@ -944,27 +1025,18 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
     // Reserve the proof budget for comparisons feeding actual Java checks,
     // including boolean trees formed by guard widening.
     SmallPtrSet<Value *, 32> Conditions;
-    SmallVector<Value *, 16> Pending;
-    for (BasicBlock &BB : F)
-      if (auto *Br = dyn_cast<BranchInst>(BB.getTerminator()))
-        if (isJavaCheckBranch(*Br))
-          Pending.push_back(Br->getCondition());
-    while (!Pending.empty()) {
-      Value *V = Pending.pop_back_val();
-      if (!Conditions.insert(V).second)
-        continue;
-      Value *LHS, *RHS;
-      if (match(V, m_LogicalAnd(m_Value(LHS), m_Value(RHS))) ||
-          match(V, m_LogicalOr(m_Value(LHS), m_Value(RHS)))) {
-        Pending.push_back(LHS);
-        Pending.push_back(RHS);
-      }
-    }
+    collectJavaCheckConditions(F, Conditions);
     std::stable_partition(
         Candidates.begin(), Candidates.end(),
         [&](const Candidate &C) { return Conditions.contains(C.Cmp); });
     Candidates.truncate(MaxQueries);
   }
+  if (Candidates.empty())
+    return false;
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+  auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+  auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
   for (auto [Cmp, Index, Length, Result] : Candidates) {
     CheckProof Proof = proveUnsignedLessThan(Index, Length, Cmp, DT, AC, &SE);
     if (Proof) {

@@ -49,9 +49,6 @@ public:
 
   // HotSpot poll-word load, with the request mask as its sole operand.
   static constexpr const char *PollWord = "jeandle.poll.word";
-
-  static constexpr const char *SkipSafepointCoverageVerifier =
-      "skip-safepoint-coverage-verifier";
 };
 
 enum AddrSpace : unsigned {

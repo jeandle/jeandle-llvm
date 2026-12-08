@@ -4,8 +4,8 @@
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/wrong-bit.ll 2>&1 | FileCheck %s --check-prefix=BIT
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/reset.ll 2>&1 | FileCheck %s --check-prefix=RESET
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/irreducible.ll 2>&1 | FileCheck %s --check-prefix=IRREDUCIBLE
-; IRREDUCIBLE: coverage not verified for 'irreducible': irreducible CFG with a poll-free cycle
-; IRREDUCIBLE: Jeandle safepoint coverage verification incomplete
+; IRREDUCIBLE: irreducible CFG with a poll-free cycle in function 'irreducible'
+; IRREDUCIBLE: Jeandle safepoint coverage verification failed
 ; RUN: opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/unrolled.ll
 ; RUN: sed 's/add i64 %base, %rem/add i64 %base, 0/' %t/unrolled.ll > %t/misaligned.ll
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/misaligned.ll 2>&1 | FileCheck %s --check-prefix=ALIGN

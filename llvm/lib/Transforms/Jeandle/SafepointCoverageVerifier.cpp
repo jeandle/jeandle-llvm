@@ -21,10 +21,12 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
@@ -123,10 +125,11 @@ bool coveredBefore(Loop &L, ArrayRef<BasicBlock *> Ends,
   return true;
 }
 
-// LoopInfo does not enumerate irreducible cycles. Removing blocks that service
-// requests must leave an acyclic graph to certify such a function.
+// Natural backedges have been checked individually, including their trip
+// bounds. After cutting those edges and blocks that service requests, a
+// remaining cycle has neither a natural-loop proof nor a safepoint.
 bool coversIrreducibleCycles(ReversePostOrderTraversal<const Function *> &RPO,
-                             bool AfterLowering,
+                             DominatorTree &DT, bool AfterLowering,
                              jeandle::SafepointWorkBudget &Work) {
   DenseMap<const BasicBlock *, unsigned> InDegree;
   for (const BasicBlock *BB : RPO) {
@@ -139,7 +142,7 @@ bool coversIrreducibleCycles(ReversePostOrderTraversal<const Function *> &RPO,
   SmallVector<const BasicBlock *> Ready;
   for (auto &[BB, Degree] : InDegree) {
     Degree = llvm::count_if(predecessors(BB), [&](const BasicBlock *Pred) {
-      return InDegree.contains(Pred);
+      return InDegree.contains(Pred) && !DT.dominates(BB, Pred);
     });
     if (!Degree)
       Ready.push_back(BB);
@@ -150,7 +153,7 @@ bool coversIrreducibleCycles(ReversePostOrderTraversal<const Function *> &RPO,
     ++Visited;
     for (const BasicBlock *Succ : successors(BB)) {
       auto It = InDegree.find(Succ);
-      if (It != InDegree.end() && --It->second == 0)
+      if (It != InDegree.end() && !DT.dominates(Succ, BB) && --It->second == 0)
         Ready.push_back(Succ);
     }
   }
@@ -238,11 +241,35 @@ bool hasPollingCounter(Loop &L, DominatorTree &DT,
   return false;
 }
 
+// InstCombine may turn the entry test on a clamped trip count into one on
+// its source IV. Reevaluate the clamp using the IV range on this edge.
+bool hasMinimumClampedCount(Value *Count, Type *CompareTy, ConstantInt *Step,
+                            BasicBlock *Pred, BasicBlock *Header,
+                            LazyValueInfo &LVI) {
+  Value *IV;
+  ConstantInt *End, *Cap;
+  if (!match(Count, m_Trunc(m_Intrinsic<Intrinsic::umin>(
+                        m_Sub(m_ConstantInt(End), m_SExt(m_Value(IV))),
+                        m_ConstantInt(Cap)))))
+    return false;
+  ConstantRange Start = LVI.getConstantRangeOnEdge(IV, Pred, Header);
+  if (Start.isEmptySet())
+    return false;
+  ConstantRange Distance =
+      ConstantRange(End->getValue()).sub(Start.signExtend(End->getBitWidth()));
+  ConstantRange Chunk = Distance.umin(ConstantRange(Cap->getValue()))
+                            .truncate(Count->getType()->getIntegerBitWidth())
+                            .zextOrTrunc(CompareTy->getIntegerBitWidth());
+  return Chunk.getUnsignedMin().uge(
+      Step->getValue().zextOrTrunc(Chunk.getBitWidth()));
+}
+
 // A runtime-unrolled loop can start after a separate remainder loop. Recover
 // its start on both incoming edges: Base when the remainder is zero and
 // Base + (Chunk % Step) on exit from the prologue. The main loop then reaches
 // Base + Chunk after exactly floor(Chunk / Step) iterations.
 bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
+                           DominatorTree &DT, LazyValueInfo &LVI,
                            jeandle::SafepointWorkBudget &Work) {
   BasicBlock *Latch = L.getLoopLatch();
   BasicBlock *Pred = L.getLoopPredecessor();
@@ -314,7 +341,9 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
         continue;
       const SCEV *S = InCompareType(Step);
       const SCEV *Rem = SE.getURemExpr(Chunk, S);
-      if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_UGE, Chunk, S)) {
+      if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_UGE, Chunk, S) &&
+          !hasMinimumClampedCount(Count, Limit->getType(), Step, Pred,
+                                  L.getHeader(), LVI)) {
         auto *EntryBr = dyn_cast<BranchInst>(Pred->getTerminator());
         auto *Test = EntryBr && EntryBr->isConditional()
                          ? dyn_cast<ICmpInst>(EntryBr->getCondition())
@@ -355,20 +384,24 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
             V = SE.getTruncateOrZeroExtend(V, Limit->getType());
             if (V == SE.getAddExpr(Base, Rem))
               return true;
-            if (V != Base)
-              return false;
-            auto *Choice = dyn_cast<BranchInst>(
-                Start->getIncomingBlock(Incoming)->getTerminator());
-            auto *Test = Choice && Choice->isConditional()
-                             ? dyn_cast<ICmpInst>(Choice->getCondition())
-                             : nullptr;
-            return Test && Test->isEquality() &&
-                   match(Test->getOperand(1), m_Zero()) &&
-                   InCompareType(Test->getOperand(0)) == Rem &&
-                   Choice->getSuccessor(Test->getPredicate() !=
-                                        ICmpInst::ICMP_EQ) ==
-                       Start->getParent() &&
-                   Choice->getSuccessor(0) != Choice->getSuccessor(1);
+            // For a singly peeled prologue the adjustment can be a
+            // constant. Query the actual remainder on this PHI edge.
+            for (BasicBlock *Arm : Start->blocks()) {
+              auto *Br = dyn_cast<BranchInst>(Arm->getTerminator());
+              auto *Test = Br && Br->isConditional()
+                               ? dyn_cast<ICmpInst>(Br->getCondition())
+                               : nullptr;
+              if (!Test || !Test->isEquality() ||
+                  !match(Test->getOperand(1), m_Zero()) ||
+                  !DT.dominates(Test->getOperand(0), BB->getTerminator()) ||
+                  InCompareType(Test->getOperand(0)) != Rem)
+                continue;
+              auto *C = dyn_cast_or_null<ConstantInt>(LVI.getConstantOnEdge(
+                  Test->getOperand(0), BB, Start->getParent()));
+              if (C && V == SE.getAddExpr(Base, InCompareType(C)))
+                return true;
+            }
+            return false;
           }))
         return true;
     }
@@ -395,35 +428,12 @@ void SafepointCoverageVerifier::printPipeline(
 
 PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
                                                  FunctionAnalysisManager &AM) {
-  // The verifier is a backstop for normal Java-method compilations. A module
-  // carrying the skip-safepoint-coverage-verifier named metadata opts out —
-  // this is set only for compilation paths with different safepoint semantics
-  // (e.g. intrinsic lowering / runtime stubs), not for every Java method.
-  if (F.getParent()->getNamedMetadata(
-          jeandle::Metadata::SkipSafepointCoverageVerifier))
-    return PreservedAnalyses::all();
-
   if (CoverageCheck == SafepointCoverageCheck::Off ||
       !jeandle::isRootJavaMethodFunction(F))
     return PreservedAnalyses::all();
 
   auto &LI = AM.getResult<LoopAnalysis>(F);
-  ReversePostOrderTraversal<const Function *> RPOT(&F);
   jeandle::SafepointWorkBudget Work;
-  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI)) {
-    if (!coversIrreducibleCycles(RPOT, AfterLowering, Work)) {
-      errs() << "SafepointCoverageVerifier: coverage not verified for '"
-             << F.getName() << "': "
-             << (Work.exhausted() ? "analysis budget exhausted"
-                                  : "irreducible CFG with a poll-free cycle")
-             << "\n";
-      if (CoverageCheck == SafepointCoverageCheck::Fatal)
-        report_fatal_error(
-            "Jeandle safepoint coverage verification incomplete");
-    }
-    return PreservedAnalyses::all();
-  }
-
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
 
@@ -432,22 +442,18 @@ PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
   for (Loop *L : LI.getLoopsInPreorder()) {
     SmallVector<BasicBlock *, 4> Latches;
     L->getLoopLatches(Latches);
-    bool Covered = A.checkLoop(*L) && !Latches.empty() &&
-                   (A.hasCoverage(*L) || A.isExempt(*L) ||
-                    (AfterLowering &&
-                     (coveredBefore(*L, Latches, Work) ||
-                      hasPollingCounter(*L, DT, Work) ||
-                      jeandle::hasBoundedBatchTripCount(*L, SE, DT, Work) ||
-                      isBoundedUnrolledLoop(*L, LI, SE, Work))));
+    bool Covered =
+        A.checkLoop(*L) && !Latches.empty() &&
+        (A.hasCoverage(*L) || A.isExempt(*L) ||
+         (AfterLowering &&
+          (coveredBefore(*L, Latches, Work) ||
+           hasPollingCounter(*L, DT, Work) ||
+           jeandle::hasBoundedBatchTripCount(*L, SE, DT, Work) ||
+           isBoundedUnrolledLoop(*L, LI, SE, DT,
+                                 AM.getResult<LazyValueAnalysis>(F), Work))));
 
-    if (Work.exhausted()) {
-      errs() << "SafepointCoverageVerifier: coverage not verified for '"
-             << F.getName() << "': analysis budget exhausted\n";
-      if (CoverageCheck == SafepointCoverageCheck::Fatal)
-        report_fatal_error(
-            "Jeandle safepoint coverage verification incomplete");
+    if (Work.exhausted())
       break;
-    }
     if (Covered) {
       LLVM_DEBUG(dbgs() << "  covered: loop " << L->getHeader()->getName()
                         << " in " << F.getName() << "\n");
@@ -459,7 +465,27 @@ PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
            << "' has an uncovered backedge path and no provable trip bound\n";
   }
 
-  if (Broken && CoverageCheck == SafepointCoverageCheck::Fatal)
-    report_fatal_error("Jeandle safepoint coverage verification failed");
+  if (!Work.exhausted()) {
+    ReversePostOrderTraversal<const Function *> RPOT(&F);
+    if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI) &&
+        !coversIrreducibleCycles(RPOT, DT, AfterLowering, Work) &&
+        !Work.exhausted()) {
+      errs() << "SafepointCoverageVerifier: irreducible CFG with a poll-free "
+                "cycle in function '"
+             << F.getName() << "'\n";
+      Broken = true;
+    }
+  }
+  if (Work.exhausted())
+    errs() << "SafepointCoverageVerifier: coverage not verified for '"
+           << F.getName() << "': analysis budget exhausted\n";
+  if (CoverageCheck == SafepointCoverageCheck::Fatal) {
+    if (Broken)
+      report_fatal_error("Jeandle safepoint coverage verification failed");
+    // An explicit strict check also requires that the proof finish. A
+    // default debug JIT can reach its analysis limit on valid Java methods.
+    if (Work.exhausted() && CoverageCheck.getNumOccurrences())
+      report_fatal_error("Jeandle safepoint coverage verification incomplete");
+  }
   return PreservedAnalyses::all();
 }

@@ -11,16 +11,22 @@
 #ifndef LLVM_TRANSFORMS_JEANDLE_CHECKOPTIMIZATION_H
 #define LLVM_TRANSFORMS_JEANDLE_CHECKOPTIMIZATION_H
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/PassManager.h"
 
 namespace llvm {
 
 class BranchInst;
+class Value;
 
 // Classify surviving source comparisons and direct check-recovery edges.
 // This is a discovery hint. It supplies no range or nullness proof.
 bool isJavaCheckBranch(const BranchInst &BI);
+void collectJavaCheckConditions(Function &F,
+                                SmallPtrSetImpl<Value *> &Conditions);
+
+bool markFullyInitializedArrayLoads(Function &F, FunctionAnalysisManager &FAM);
 
 class CheckPreparation : public PassInfoMixin<CheckPreparation> {
 public:

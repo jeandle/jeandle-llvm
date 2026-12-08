@@ -1,3 +1,5 @@
+; The default JIT verifier can exhaust its work on covered loops without aborting.
+; RUN: opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-safepoint-max-work=0 -disable-output %s
 ; RUN: not --crash opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-safepoint-max-work=0 -disable-output %s 2>&1 | FileCheck %s --check-prefix=INCOMPLETE
 ; RUN: opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=warn -jeandle-safepoint-max-work=0 -disable-output %s 2>&1 | FileCheck %s --check-prefix=WARN
 ; INCOMPLETE: coverage not verified for 'siblings': analysis budget exhausted
