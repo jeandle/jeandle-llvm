@@ -427,6 +427,29 @@ static std::pair<unsigned, unsigned> computeDeoptStackLayout(CallBase &CB) {
     } else if (DeoptInfo.valueType() ==
                jeandle::DeoptValueEncoding::LocalType) {
       InsertPos += 2;
+    } else if (DeoptInfo.valueType() ==
+                   jeandle::DeoptValueEncoding::ScalarValueType ||
+               DeoptInfo.valueType() ==
+                   jeandle::DeoptValueEncoding::VORefLocalType ||
+               DeoptInfo.valueType() ==
+                   jeandle::DeoptValueEncoding::VORefStackType) {
+      auto Parsed = jeandle::pea::parseDeoptBundle(CB);
+      if (!Parsed.Bundle || Parsed.Bundle->Scopes.empty())
+        reportInvalidDeoptBundle(CB, "invalid pooled pre-call state");
+      const auto &Bundle = *Parsed.Bundle;
+      const auto &Scope = Bundle.Scopes.back();
+      unsigned End = Deopt.Inputs.size();
+      if (!Scope.Monitors.empty())
+        End = Scope.Monitors.front().EncodingCell.OperandIndex;
+      else if (Scope.OrigPc)
+        End = Scope.OrigPc->EncodingCell.OperandIndex;
+      else if (!Bundle.NarrowOopMarkers.empty())
+        End = Bundle.NarrowOopMarkers.front().EncodingCell.OperandIndex;
+      unsigned StackSlots =
+          Scope.Stack.empty()
+              ? 0
+              : Scope.Stack.back().PhysicalSlot + Scope.Stack.back().SlotWidth;
+      return {End, StackSlots};
     } else {
       break;
     }

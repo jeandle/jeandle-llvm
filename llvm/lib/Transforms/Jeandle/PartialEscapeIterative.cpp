@@ -141,6 +141,9 @@ static bool commonSubIntWidenings(DominatorTree &DT) {
 
 PreservedAnalyses PartialEscapeIterative::run(Function &F,
                                               FunctionAnalysisManager &FAM) {
+  if (ReachedIterationLimit)
+    *ReachedIterationLimit = false;
+
   // Gate on jeandle.java_method_compilation. Mirrors the gating in
   // PartialEscapeAnalysis::run and PartialEscapeTransform::run so non-Java
   // functions skip the loop entirely.
@@ -263,6 +266,9 @@ PreservedAnalyses PartialEscapeIterative::run(Function &F,
            << " rounds=" << ExecutedRounds
            << " stop=" << (ReachedFixpoint ? "fixpoint" : "iteration-cap")
            << "\n";
+
+  if (ReachedIterationLimit)
+    *ReachedIterationLimit = !ReachedFixpoint;
 
   return AnyChanged ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

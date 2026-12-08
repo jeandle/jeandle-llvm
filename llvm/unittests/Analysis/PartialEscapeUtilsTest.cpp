@@ -196,6 +196,46 @@ TEST(PartialEscapeUtilsTest, ParsesCompleteSemanticDeoptBundle) {
     EXPECT_EQ(Serialized[I], static_cast<Value *>(Bundle.OriginalInputs[I]));
 }
 
+TEST(PartialEscapeUtilsTest, ParsesDecodedNullOopInEverySemanticRole) {
+  LLVMContext Ctx;
+  std::unique_ptr<Module> M;
+  CallBase *CB = parseOnlyCall(
+      R"(i32 7, i32 7,
+         i64 262156, i64 4096, i32 1,
+           i64 51539607564, ptr addrspace(1) addrspacecast (ptr addrspace(3) null to ptr addrspace(1)),
+         i64 12, ptr addrspace(1) addrspacecast (ptr addrspace(3) null to ptr addrspace(1)),
+         i64 65548, ptr addrspace(1) addrspacecast (ptr addrspace(3) null to ptr addrspace(1)),
+         i64 196620, ptr addrspace(1) addrspacecast (ptr addrspace(3) null to ptr addrspace(1)), ptr %lock)",
+      Ctx, M);
+  ASSERT_NE(CB, nullptr);
+  auto Result = jeandle::pea::parseDeoptBundle(*CB);
+  ASSERT_TRUE(Result.Bundle.has_value());
+  EXPECT_EQ(Result.Bundle->Descriptors.size(), 1u);
+  EXPECT_EQ(Result.Bundle->Scopes[0].Locals.size(), 1u);
+  EXPECT_EQ(Result.Bundle->Scopes[0].Stack.size(), 1u);
+  EXPECT_EQ(Result.Bundle->Scopes[0].Monitors.size(), 1u);
+  EXPECT_TRUE(jeandle::pea::matchesParsedDeoptBundle(*Result.Bundle, *CB));
+}
+
+TEST(PartialEscapeUtilsTest, RejectsUnsupportedConstantOops) {
+  for (StringRef Oop :
+       {"poison", "undef", "inttoptr (i64 1 to ptr addrspace(1))",
+        "addrspacecast (ptr null to ptr addrspace(1))",
+        "addrspacecast (ptr addrspace(3) inttoptr (i32 1 to ptr addrspace(3)) "
+        "to ptr addrspace(1))"}) {
+    SCOPED_TRACE(Oop.str());
+    LLVMContext Ctx;
+    std::unique_ptr<Module> M;
+    CallBase *CB = parseOnlyCall(
+        (Twine("i32 7, i32 7, i64 12, ptr addrspace(1) ") + Oop).str(), Ctx, M);
+    ASSERT_NE(CB, nullptr);
+    auto Result = jeandle::pea::parseDeoptBundle(*CB);
+    EXPECT_FALSE(Result.Bundle.has_value());
+    EXPECT_EQ(Result.Error.Code,
+              jeandle::pea::DeoptBundleParseErrorCode::InvalidSemanticValue);
+  }
+}
+
 TEST(PartialEscapeUtilsTest, AcceptsSimplifiedHeaderWithoutOrigPc) {
   LLVMContext Ctx;
   std::unique_ptr<Module> M;
