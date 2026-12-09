@@ -77,12 +77,6 @@ struct CheckCondition {
   SmallVector<Instruction *, 8> Nodes;
 };
 
-struct ExitIncoming {
-  PHINode *Phi;
-  Value *V;
-  BasicBlock *From;
-};
-
 struct VersionPlan {
   Loop *L;
   PHINode *IV;
@@ -94,7 +88,7 @@ struct VersionPlan {
   unsigned CloneCost;
   SmallVector<RangeCheck, 4> Checks;
   SmallVector<CheckCondition, 4> Conditions;
-  SmallVector<ExitIncoming, 8> Exits;
+  SmallVector<BasicBlock *, 8> Exits;
 };
 
 struct ExpandedRange {
@@ -633,7 +627,8 @@ void collectCondition(Value *V, bool Success, Loop *L, ScalarEvolution &SE,
 
 std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
                                        DominatorTree &DT, AssumptionCache &AC,
-                                       OptimizationRemarkEmitter &ORE) {
+                                       OptimizationRemarkEmitter &ORE,
+                                       unsigned CloneBudget) {
   auto Miss = [&](const char *Name,
                   StringRef Message) -> std::optional<VersionPlan> {
     emitMissed(ORE, L, Name, Message);
@@ -746,14 +741,16 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   }
   if (Plan.Checks.empty())
     return std::nullopt;
-  SmallVector<BasicBlock *, 8> Exits;
-  L->getUniqueExitBlocks(Exits);
-  for (BasicBlock *Exit : Exits)
-    for (PHINode &Phi : Exit->phis())
-      for (unsigned I = 0; I < Phi.getNumIncomingValues(); ++I)
-        if (L->contains(Phi.getIncomingBlock(I)))
-          Plan.Exits.push_back(
-              {&Phi, Phi.getIncomingValue(I), Phi.getIncomingBlock(I)});
+  L->getUniqueExitBlocks(Plan.Exits);
+  // The exits are dedicated before cloning. Each incoming value needs a
+  // cloned counterpart, and each live-out may need two dedicated-exit PHIs.
+  // A constant guard can still eliminate checks without using clone budget.
+  for (BasicBlock *Exit : Plan.Exits)
+    for (PHINode &Phi : Exit->phis()) {
+      Plan.CloneCost += 2 + Phi.getNumIncomingValues();
+      if (Plan.CloneCost > CloneBudget)
+        return Plan;
+    }
   return Plan;
 }
 
@@ -1271,12 +1268,17 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   Loop *Slow = cloneLoopWithPreheader(FastPH, CheckBB, L, VMap, ".affine.slow",
                                       &LI, &DT, SlowBlocks);
   remapInstructionsInBlocks(SlowBlocks, VMap);
-  for (const ExitIncoming &Incoming : Plan.Exits) {
-    Value *V = Incoming.V;
-    if (auto It = VMap.find(V); It != VMap.end())
-      V = It->second;
-    Incoming.Phi->addIncoming(V, cast<BasicBlock>(VMap[Incoming.From]));
-  }
+  for (BasicBlock *Exit : Plan.Exits)
+    for (PHINode &Phi : Exit->phis()) {
+      unsigned OriginalInputs = Phi.getNumIncomingValues();
+      for (unsigned I = 0; I < OriginalInputs; ++I) {
+        Value *V = Phi.getIncomingValue(I);
+        if (Value *Mapped = VMap.lookup(V))
+          V = Mapped;
+        auto *From = cast<BasicBlock>(VMap[Phi.getIncomingBlock(I)]);
+        Phi.addIncoming(V, From);
+      }
+    }
   Instruction *OldTerm = CheckBB->getTerminator();
   IRBuilder<> Entry(OldTerm);
   Entry.CreateCondBr(Guard, FastPH, Slow->getLoopPreheader());
@@ -1323,7 +1325,7 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
     bool Versioned = false;
     SmallVector<Loop *, 8> Loops = LI.getLoopsInPreorder();
     for (Loop *L : reverse(Loops)) {
-      auto Plan = planVersion(L, SE, DT, AC, ORE);
+      auto Plan = planVersion(L, SE, DT, AC, ORE, CloneBudget);
       if (!Plan)
         continue;
       const BlockFrequencyInfo *BFI = nullptr;

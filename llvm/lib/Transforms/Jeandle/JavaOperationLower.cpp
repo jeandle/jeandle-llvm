@@ -12,14 +12,19 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/InlineAdvisor.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
+#include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
@@ -102,6 +107,22 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
         if (CB->getCalledFunction() == &F)
           Calls.insert(CB);
       }
+
+    // Leaf JavaOps can introduce native loops after Java backedge polls have
+    // been processed. The verifier proves their trip bounds after inlining,
+    // where the maximum intrinsic input length is visible.
+    if (Phase == 1 && FAM && !Calls.empty() &&
+        jeandle::shouldVerifyLoweredSafepoints() &&
+        !jeandle::isStripMiningEnabled() &&
+        F.hasFnAttribute("gc-leaf-function")) {
+      for (Loop *L : FAM->getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
+        if (L->isInnermost() &&
+            !getIntLoopAttribute(L, jeandle::Metadata::LeafIntrinsicLoop)) {
+          addStringMetadataToLoop(L, jeandle::Metadata::LeafIntrinsicLoop, 1);
+          Changed = true;
+        }
+      }
+    }
 
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();

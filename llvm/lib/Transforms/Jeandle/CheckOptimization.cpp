@@ -65,9 +65,10 @@
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
-static cl::opt<bool> OptimizeChecks(
-    "jeandle-optimize-checks", cl::init(true), cl::Hidden,
-    cl::desc("Optimize Java null and array bounds checks before strip mining"));
+static cl::opt<bool>
+    OptimizeChecks("jeandle-optimize-checks", cl::init(true), cl::Hidden,
+                   cl::desc("Enable Jeandle's early and late Java null and "
+                            "array bounds check transforms"));
 
 static cl::opt<bool> CheckUnrollPolicy(
     "jeandle-check-loop-unroll-policy", cl::init(true), cl::Hidden,
@@ -128,6 +129,55 @@ bool llvm::isJavaCheckBranch(const BranchInst &BI) {
       return true;
   }
   return false;
+}
+
+// Prove shifted indices while the counted recurrence is still shared.
+// Profile-driven peeling otherwise copies the access into straight-line
+// blocks and gives the residual induction a different starting value.
+bool llvm::foldProfiledLoopRangeChecks(Function &F,
+                                       FunctionAnalysisManager &FAM,
+                                       unsigned MaxTripCount) {
+  if (!OptimizeChecks || !F.hasProfileData() ||
+      F.getInstructionCount() > 10000 ||
+      !F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation))
+    return false;
+  SmallVector<ICmpInst *, 8> Checks;
+  for (Loop *L : FAM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
+    if (!L->isInnermost() ||
+        getLoopEstimatedTripCount(L).value_or(UINT_MAX) > MaxTripCount)
+      continue;
+    for (BasicBlock *BB : L->blocks())
+      for (Instruction &I : *BB) {
+        auto *Cmp = dyn_cast<ICmpInst>(&I);
+        if (!Cmp || !Cmp->getType()->isIntegerTy(1) ||
+            Cmp->getPredicate() != ICmpInst::ICMP_ULT ||
+            !Cmp->getMetadata(jeandle::Metadata::RangeCheck) ||
+            !L->isLoopInvariant(Cmp->getOperand(1)))
+          continue;
+        Value *X, *Y;
+        if (!match(Cmp->getOperand(0), m_Add(m_Value(X), m_Value(Y))))
+          continue;
+        if (L->isLoopInvariant(X))
+          std::swap(X, Y);
+        auto *IV = dyn_cast<PHINode>(X);
+        if (IV && IV->getParent() == L->getHeader() && L->isLoopInvariant(Y) &&
+            Checks.size() < 16)
+          Checks.push_back(Cmp);
+      }
+  }
+  if (Checks.empty())
+    return false;
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+  auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+  llvm::erase_if(Checks, [&](ICmpInst *Cmp) {
+    return !jeandle::proveUnsignedLessThan(
+        Cmp->getOperand(0), Cmp->getOperand(1), Cmp, DT, AC, &SE);
+  });
+  for (ICmpInst *Cmp : Checks)
+    Cmp->replaceAllUsesWith(ConstantInt::getTrue(F.getContext()));
+  return !Checks.empty();
 }
 
 PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
@@ -750,6 +800,18 @@ static bool resolveArgumentNullProfiles(Function &F,
   return Changed;
 }
 
+PreservedAnalyses InitializedArrayLoads::run(Function &F,
+                                             FunctionAnalysisManager &FAM) {
+  if (!OptimizeChecks ||
+      !F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation) ||
+      !markFullyInitializedArrayLoads(F, FAM))
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
+}
+
 // Drop widening permissions that have no useful check left or would prevent
 // conditional virtual state from being represented by PEA. Keep permissions
 // visible until here: adding them after frame-state simplification could
@@ -917,9 +979,10 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     FAM.invalidate(F, PreservedAnalyses::none());
     Changed = true;
   }
-  Changed |= foldClampedRangeChecks(F, FAM);
-  if (Changed)
+  if (OptimizeChecks && foldClampedRangeChecks(F, FAM)) {
     FAM.invalidate(F, PreservedAnalyses::none());
+    Changed = true;
+  }
   unsigned Guards = 0;
   bool HasCheck = false;
   bool HasArrayLength = false;
@@ -941,7 +1004,7 @@ PreservedAnalyses CheckOptimization::run(Function &F,
   unsigned AnchorScaffolding = countLoopCheckAnchorScaffolding(F);
   bool HasAnchors = AnchorScaffolding != 0;
   if (!Changed && !HasCheck && !HasArrayLength && !Guards &&
-      (!OptimizeChecks || !HasIntegerCompare))
+      (!OptimizeChecks || !HasIntegerCompare || F.size() == 1))
     return HasAnchors ? LowerAnchors() : PreservedAnalyses::all();
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   bool HasLoops = !LI.empty();

@@ -1,4 +1,5 @@
 ; RUN: opt -passes='jeandle-check-optimization,instcombine,simplifycfg' -verify-each -S %s | FileCheck %s
+; RUN: opt -jeandle-optimize-checks=false -passes='jeandle-check-optimization,instcombine,simplifycfg' -verify-each -S %s | FileCheck %s --check-prefix=UPSTREAM
 ; RUN: opt -passes='instcombine,simplifycfg' -verify-each -S %s | FileCheck %s --check-prefix=UPSTREAM
 
 declare i32 @llvm.smin.i32(i32, i32)
@@ -7,6 +8,8 @@ declare void @effect(i32)
 define i1 @positive_range(i32 noundef %x, i32 noundef range(i32 1, -2147483648) %length) {
 ; UPSTREAM-LABEL: define i1 @positive_range(
 ; UPSTREAM: icmp ult
+; UPSTREAM-NEXT: ret i1
+; UPSTREAM-LABEL: define i1 @dominating_positive(
 ; CHECK-LABEL: define i1 @positive_range(
 ; CHECK-NOT: icmp ult
 ; CHECK: ret i1 true

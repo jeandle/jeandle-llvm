@@ -1,7 +1,7 @@
 ; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
 ; RUN:   -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s 2>&1 | FileCheck %s
 
-; A retained poll, a short bound or a cut across all backedges proves coverage.
+; A counted int controller or a poll cut across all backedges proves coverage.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -89,7 +89,7 @@ exit:
 
 ; CHECK-NOT: SafepointCoverageVerifier:
 ; CHECK-LABEL: @covered_by_poll(
-; CHECK:         call hotspotcc void @jeandle.safepoint_poll
+; CHECK-NOT:     call hotspotcc void @jeandle.safepoint_poll
 ; CHECK-LABEL: @covered_by_bound(
 ; CHECK-NOT:     call hotspotcc void @jeandle.safepoint_poll
 ; CHECK-LABEL: @multi_latch_covered(

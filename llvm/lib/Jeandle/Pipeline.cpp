@@ -242,6 +242,9 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(JavaOpLengthFolding()));
   PM.addPass(createModuleToFunctionPassAdaptor(LoopCheckAnchorMaintenance()));
   PM.addPass(createModuleToFunctionPassAdaptor(ArrayLengthOptimization()));
+  // Record full coverage before rotation and peeling split a fill into
+  // several loops and straight-line stores.
+  PM.addPass(createModuleToFunctionPassAdaptor(InitializedArrayLoads()));
   // Everything below up to InsertGCBarriers exists to serve PEA: the
   // high-tier loop-optimization cluster that exposes virtualization
   // opportunities, the pre-PEA cleanup that PEA's correctness depends on,
@@ -404,16 +407,13 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization()));
   const bool DeferEmptyLoopDeletion = (Level == OptimizationLevel::O3);
 
-  // The loop adaptor establishes LoopSimplify and LCSSA form on both paths.
-  // With strip mining disabled, IndVarSimplify exposes induction variables
-  // and no-wrap flags for the loop-bound proof in Early poll elimination.
-  if (StripMiningEnabled) {
-    addPreparationForStripMining(PM);
-  } else {
-    LoopPassManager LPM;
-    LPM.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
-    PM.addPass(createModuleToFunctionPassAdaptor(
-        createFunctionToLoopPassAdaptor(std::move(LPM))));
+  // Canonical latch tests expose the counter, limit and update for both
+  // counted-loop elimination and strip mining.
+  addPreparationForStripMining(PM);
+  if (!StripMiningEnabled) {
+    PM.addPass(
+        createModuleToFunctionPassAdaptor(SafepointLoopLimitVersioning()));
+    PM.addPass(createModuleToFunctionPassAdaptor(LongCountedLoop()));
   }
 
   // With strip mining enabled, Early handles only non-loop blocks. Loop polls
@@ -488,8 +488,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // deopt uses opaque, then fold the resulting single-value PHIs below.
   PM.addPass(createModuleToFunctionPassAdaptor(GVNHoistPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(NullCheckElimination()));
-  // Decode null comparisons now refer to the original narrow values. Existing
-  // edge-sensitive PHI reasoning can remove repeated checks before relocation.
   PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(CheckReadiness()));

@@ -47,6 +47,14 @@ public:
   // later strip-mining pass skips it instead of trying to version it again.
   static constexpr const char *InclusiveSlowPath = "jeandle.inclusive.slow";
 
+  // A verified Java int loop lost its last owned poll before O3.
+  static constexpr const char *IntCounted = "jeandle.int.counted";
+
+  // Maximum iterations of the bounded inner loop of a Java long counted loop.
+  static constexpr const char *LongCountedInner = "jeandle.long.counted.inner";
+  static constexpr const char *LeafIntrinsicLoop =
+      "jeandle.leaf.intrinsic.loop";
+
   // HotSpot poll-word load, with the request mask as its sole operand.
   static constexpr const char *PollWord = "jeandle.poll.word";
 };

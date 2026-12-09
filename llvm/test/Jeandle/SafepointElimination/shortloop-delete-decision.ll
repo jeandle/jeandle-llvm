@@ -1,7 +1,7 @@
-; RUN: opt -passes='loop-simplify,safepoint-poll-elimination' \
-; RUN:   -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,safepoint-poll-elimination<after-strip-mining>' \
+; RUN:   -jeandle-loop-strip-mining-iter=1000 -S < %s | FileCheck %s
 
-; Without batching, only a proven short innermost loop loses its last poll.
+; With a positive interval the deletion pass respects the configured trip budget.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

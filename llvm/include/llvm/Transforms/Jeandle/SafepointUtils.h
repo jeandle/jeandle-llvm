@@ -33,6 +33,7 @@ class SCEVAddRecExpr;
 class ScalarEvolution;
 class Value;
 class DominatorTree;
+class LazyValueInfo;
 
 namespace jeandle {
 
@@ -44,6 +45,8 @@ bool isGuaranteedSafepointCall(const Instruction &I);
 bool canRelocateSafepointPoll(CallInst &Poll, Loop &L, MemorySSA &MSSA);
 
 uint64_t getLoopStripMiningIter();
+// Maximum iterations of the int-sized inner loop of a Java long counted loop.
+uint64_t getLongCountedLoopIterations(const APInt &Step);
 bool isSafepointEliminationEnabled();
 bool isStripMiningEnabled();
 bool isInclusiveLoopVersioningEnabled();
@@ -76,6 +79,9 @@ class SafepointLoopAnalysis {
   DenseMap<Loop *, Coverage> CoverageCache;
   DenseMap<Loop *, bool> ShortLoopCache;
   DenseMap<Loop *, bool> EmptyCache;
+  DenseMap<Loop *, uint64_t> NestWorkCache;
+  LazyValueInfo *LoweredLVI;
+  uint64_t getBoundedNestWork(Loop &L);
   Coverage &getCoverage(Loop &L);
 
 public:
@@ -84,12 +90,17 @@ public:
   ScalarEvolution &SE;
   SafepointWorkBudget &Work;
   SafepointLoopAnalysis(LoopInfo &LI, DominatorTree &DT, ScalarEvolution &SE,
-                        SafepointWorkBudget &Work)
-      : LI(LI), DT(DT), SE(SE), Work(Work) {}
+                        SafepointWorkBudget &Work,
+                        LazyValueInfo *LoweredLVI = nullptr)
+      : LoweredLVI(LoweredLVI), LI(LI), DT(DT), SE(SE), Work(Work) {}
   bool checkLoop(Loop &L);
   bool hasCoverage(Loop &L, bool CallsOnly = false);
   // Numerical exemptions and all-path coverage use the current loop shape.
   bool isExempt(Loop &L);
+  bool hasIntCountedSource(Loop &L) const {
+    return !getLoopStripMiningIter() && !LoweredLVI &&
+           ShortLoopCache.lookup(&L);
+  }
   bool hasIndependentCoverage(Loop &L, const RequiredPolls &Excluded);
   // Grow a whole-tree retention plan without changing the IR. Failure makes
   // the entire deletion plan unusable, including earlier successful loops.

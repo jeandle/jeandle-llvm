@@ -18,6 +18,7 @@ namespace llvm {
 enum class SafepointStripMiningMode {
   InclusiveLoopVersioning,
   StripMining,
+  LongCountedLoop,
 };
 
 struct SafepointStripMiningOptions {
@@ -40,6 +41,20 @@ public:
 private:
   SafepointStripMiningMode Mode;
   bool DeferEmptyLoopDeletion;
+};
+
+class LongCountedLoop : public PassInfoMixin<LongCountedLoop> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    return SafepointStripMining(SafepointStripMiningMode::LongCountedLoop,
+                                /*DeferEmptyLoopDeletion=*/true)
+        .run(F, AM);
+  }
+};
+
+struct SafepointLoopLimitVersioning
+    : PassInfoMixin<SafepointLoopLimitVersioning> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
 } // namespace llvm

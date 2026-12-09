@@ -1,6 +1,12 @@
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S %s | FileCheck %s
 ; RUN: opt -passes='jeandle-check-optimization' -verify-each -S %s | FileCheck %s --check-prefix=FULL
 
+; A previous transformation leaves room for the loop body alone.
+; RUN: sed 's/) {$/) !jeandle.affine.clone.cost !1 {/' %s | opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S | FileCheck %s --check-prefix=BUDGET
+; BUDGET-LABEL: @shared_exit(
+; BUDGET-NOT: affine.fast
+; BUDGET: br i1 %ok, label %second, label %fail
+
 declare noundef range(i32 0, -2147483648) i32 @jeandle.arraylength(ptr addrspace(1) noundef) nounwind willreturn memory(read)
 declare i32 @llvm.experimental.deoptimize.i32(...)
 declare void @effect(i32)
@@ -39,3 +45,4 @@ exit:
   ret i32 42
 }
 !java-method-compilation = !{}
+!1 = !{i32 388}

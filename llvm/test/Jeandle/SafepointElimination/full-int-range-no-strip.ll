@@ -1,7 +1,7 @@
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -passes="safepoint-poll-elimination,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1 -passes="safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s --check-prefix=PER-ITER
 ; CHECK-LABEL: define void @whole_int_range(
-; CHECK: call hotspotcc void @jeandle.safepoint_poll
+; CHECK-NOT: call hotspotcc void @jeandle.safepoint_poll
 ; CHECK: ret void
 ; PER-ITER-LABEL: define void @whole_int_range(
 ; PER-ITER: call hotspotcc void @jeandle.safepoint_poll
@@ -23,8 +23,7 @@ exit: ret void
 }
 !java-method-compilation = !{}
 
-; A widened numerical bound uses the same policy. Equality at the maximum
-; backedge threshold is rejected, without truncating it into the IV type.
+; A native long loop extending past the int domain retains coverage.
 define void @widened_threshold(ptr %sink) "java-method" {
 entry: br label %loop
 loop:

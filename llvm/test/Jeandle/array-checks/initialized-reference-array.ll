@@ -5,12 +5,15 @@
 ; RUN: sed 's/phi i32 \[ 0,/phi i32 [ 1,/' %s | opt -passes=jeandle-check-optimization -verify-each -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/icmp ult i32 %index, %length/icmp ule i32 %index, %length/' %s | opt -passes=jeandle-check-optimization -verify-each -S | FileCheck %s --check-prefix=KEEP
 
+; RUN: sed 's/store atomic ptr addrspace(3) %narrow/store atomic ptr addrspace(3) null/' %s | opt -passes=jeandle-check-optimization -verify-each -S | FileCheck %s --check-prefix=KEEP
+
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare void @publish(ptr addrspace(1))
 declare void @use(ptr addrspace(3))
 
-define i1 @lookup(ptr %source, i32 noundef %length, i32 noundef %index) {
+define i1 @lookup(ptr %source, i32 noundef %length, i32 noundef %index, i32 noundef %patch,
+                  ptr addrspace(1) noundef nonnull %replacement) {
 ; FULL-LABEL: define i1 @lookup(
 ; FULL: %selected = load atomic ptr addrspace(3), {{.*}}!nonnull
 ; KEEP-LABEL: define i1 @lookup(
@@ -42,6 +45,16 @@ complete:
   br label %join
 join:
   ; publish
+  %can.patch = icmp ult i32 %patch, %length
+  br i1 %can.patch, label %write.patch, label %check.read
+write.patch:
+  %patch.base = getelementptr inbounds i8, ptr addrspace(1) %array, i64 16
+  %patchIndex = zext i32 %patch to i64
+  %other = getelementptr ptr addrspace(3), ptr addrspace(1) %patch.base, i64 %patchIndex
+  %narrow = addrspacecast ptr addrspace(1) %replacement to ptr addrspace(3)
+  store atomic ptr addrspace(3) %narrow, ptr addrspace(1) %other unordered, align 4, !jeandle.array.access !0
+  br label %check.read
+check.read:
   %in.bounds = icmp ult i32 %index, %length
   br i1 %in.bounds, label %read, label %reject
 read:

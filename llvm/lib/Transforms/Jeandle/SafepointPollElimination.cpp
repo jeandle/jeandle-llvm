@@ -223,7 +223,8 @@ bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
 // poll belongs to exactly one loop, including polls selected by ancestors.
 static bool deleteLoopPolls(Loop &L, LoopInfo &LI,
                             const RequiredPolls &Retained,
-                            SafepointPollEliminationMode Mode) {
+                            SafepointPollEliminationMode Mode,
+                            bool IntCounted) {
   bool Changed = false;
   [[maybe_unused]] unsigned Total = 0, Kept = 0;
   for (BasicBlock *BB : L.blocks()) {
@@ -243,6 +244,8 @@ static bool deleteLoopPolls(Loop &L, LoopInfo &LI,
       Changed = true;
     }
   }
+  if (Changed && !Kept && IntCounted)
+    addStringMetadataToLoop(&L, jeandle::Metadata::IntCounted, 1);
   LLVM_DEBUG(if (Total) dbgs()
              << "  poll-elimination<" << modeName(Mode) << "> loop "
              << L.getHeader()->getName() << ": retained-poll-cut (kept " << Kept
@@ -487,7 +490,8 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
   bool Changed = false;
   for (Loop *L : llvm::reverse(Loops)) {
     if (!DeferredEmptyLoops.contains(L))
-      Changed |= deleteLoopPolls(*L, LI, Retained, Mode);
+      Changed |=
+          deleteLoopPolls(*L, LI, Retained, Mode, A.hasIntCountedSource(*L));
   }
   return Changed;
 }

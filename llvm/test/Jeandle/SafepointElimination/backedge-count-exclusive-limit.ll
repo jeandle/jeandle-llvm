@@ -140,7 +140,7 @@ exit:
 ; BUDGET-LABEL: @symbolic_guard_may_equal_budget(
 ; BUDGET:       call hotspotcc void @jeandle.safepoint_poll()
 
-; Both sides of INT_MAX exceed the short-loop bound with batching disabled.
+; Int counted loops are exempt with batching disabled.
 define void @pretest_i32_below_int_max(ptr %sink) "java-method" {
 entry:
   br label %header
@@ -161,9 +161,9 @@ exit:
 }
 
 ; INT-LABEL: @pretest_i32_below_int_max(
-; INT:   call hotspotcc void @jeandle.safepoint_poll
+; INT-NOT: call hotspotcc void @jeandle.safepoint_poll
 
-; Equality at INT_MAX also retains the poll.
+; An exclusive signed limit at INT_MAX can be reached without wrapping.
 define void @pretest_i32_at_int_max(ptr %sink) "java-method" {
 entry:
   br label %header
@@ -184,9 +184,9 @@ exit:
 }
 
 ; INT-LABEL: @pretest_i32_at_int_max(
-; INT:   call hotspotcc void @jeandle.safepoint_poll
+; INT-NOT: call hotspotcc void @jeandle.safepoint_poll
 
-; The width of the controller does not change the bound.
+; A native long IV retains its poll even with a constant int-sized bound.
 define void @pretest_i64_below_int_max(ptr %sink) "java-method" {
 entry:
   br label %header

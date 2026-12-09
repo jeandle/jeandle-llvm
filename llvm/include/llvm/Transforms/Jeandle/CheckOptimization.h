@@ -26,7 +26,15 @@ bool isJavaCheckBranch(const BranchInst &BI);
 void collectJavaCheckConditions(Function &F,
                                 SmallPtrSetImpl<Value *> &Conditions);
 
+bool foldProfiledLoopRangeChecks(Function &F, FunctionAnalysisManager &FAM,
+                                 unsigned MaxTripCount);
+
 bool markFullyInitializedArrayLoads(Function &F, FunctionAnalysisManager &FAM);
+
+class InitializedArrayLoads : public PassInfoMixin<InitializedArrayLoads> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
 
 class CheckPreparation : public PassInfoMixin<CheckPreparation> {
 public:

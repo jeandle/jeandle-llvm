@@ -23,6 +23,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -211,6 +212,12 @@ PreservedAnalyses PrePEAFullUnroll::run(Function &F,
   PreservedAnalyses Result = PreservedAnalyses::all();
   unsigned PreviousLoops =
       FAM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size();
+  if (PreviousLoops &&
+      foldProfiledLoopRangeChecks(F, FAM, getPrePEAFullUnrollMaxCount())) {
+    Result = PreservedAnalyses::none();
+    Result.preserveSet<CFGAnalyses>();
+    FAM.invalidate(F, Result);
+  }
   for (;;) {
     FunctionPassManager PM;
     PM.addPass(PrePEAAllocationUnrollHints(&Budget));

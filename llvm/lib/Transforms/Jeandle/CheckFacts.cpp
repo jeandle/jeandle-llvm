@@ -24,7 +24,9 @@
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
@@ -230,68 +232,63 @@ struct Relation {
   Value *RHS;
 };
 
-// A nonnegative variable stride preserves a signed induction interval if even
-// the greatest possible last update fits in the native width.
-static bool isBoundedInduction(Value *Index, Value *Length, Instruction *Check,
-                               ScalarEvolution &SE, DominatorTree &DT,
-                               AssumptionCache &AC) {
-  auto *Phi = dyn_cast<PHINode>(Index);
-  if (!Phi || Phi->getNumIncomingValues() != 2)
+// A circular index stays in [0, Length) when the seed is in bounds and
+// the only carried value increments it or resets it at the last element.
+static bool isCircularIndex(PHINode *Phi, Value *Length, ScalarEvolution &SE,
+                            DominatorTree &DT, AssumptionCache &AC) {
+  if (Phi->getNumIncomingValues() != 2)
     return false;
-  const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Phi));
-  if (!AR || !AR->isAffine() || Phi->getParent() != AR->getLoop()->getHeader())
+  BasicBlock *Header = Phi->getParent();
+  unsigned Back = DT.dominates(Header, Phi->getIncomingBlock(0)) ? 0 : 1;
+  BasicBlock *Entry = Phi->getIncomingBlock(1 - Back);
+  if (!DT.dominates(Header, Phi->getIncomingBlock(Back)) ||
+      DT.dominates(Header, Entry))
     return false;
-  const Loop *L = AR->getLoop();
-  BasicBlock *PH = L->getLoopPredecessor(), *Latch = L->getLoopLatch();
-  if (!PH || !Latch || !L->contains(Check) || !L->isLoopInvariant(Length))
+  auto *Update = dyn_cast<SelectInst>(Phi->getIncomingValue(Back));
+  if (!Update)
     return false;
-  auto *Add = dyn_cast<BinaryOperator>(Phi->getIncomingValueForBlock(Latch));
-  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
-  auto *Cmp = L->getLatchCmpInst();
-  if (!Add || Add->getOpcode() != Instruction::Add || !Cmp)
+  Value *Last;
+  auto *Cmp = dyn_cast<ICmpInst>(Update->getCondition());
+  if (!Cmp || !Cmp->isEquality() ||
+      !match(Cmp, m_c_SpecificICmp(Cmp->getPredicate(), m_Specific(Phi),
+                                   m_Value(Last))))
     return false;
-  Value *Step =
-      Add->getOperand(0) == Phi ? Add->getOperand(1) : Add->getOperand(0);
-  if (isa<Constant>(Step) || !L->isLoopInvariant(Step) ||
-      (Add->getOperand(0) != Phi && Add->getOperand(1) != Phi))
+  bool ResetOnTrue = Cmp->getPredicate() == ICmpInst::ICMP_EQ;
+  Value *Reset = ResetOnTrue ? Update->getTrueValue() : Update->getFalseValue();
+  Value *Next = ResetOnTrue ? Update->getFalseValue() : Update->getTrueValue();
+  if (!match(Reset, m_Zero()) ||
+      !match(Next, m_c_Add(m_Specific(Phi), m_One())))
     return false;
-  bool ExitOnTrue = Br->getSuccessor(1) == Phi->getParent();
-  if (Br->getSuccessor(ExitOnTrue ? 1 : 0) != Phi->getParent() ||
-      L->contains(Br->getSuccessor(ExitOnTrue ? 0 : 1)))
-    return false;
-  auto Pred = ExitOnTrue ? Cmp->getInversePredicate() : Cmp->getPredicate();
-  Value *Limit = Cmp->getOperand(1);
-  if (Cmp->getOperand(0) != Add) {
-    if (Limit != Add)
-      return false;
-    Limit = Cmp->getOperand(0);
-    Pred = ICmpInst::getSwappedPredicate(Pred);
-  }
-  if (Pred != ICmpInst::ICMP_SLT || !L->isLoopInvariant(Limit))
+  if (!match(Last, m_Sub(m_Specific(Length), m_One())) &&
+      !(match(Last, m_c_Add(m_Specific(Length), m_AllOnes())) &&
+        !cast<BinaryOperator>(Last)->hasNoUnsignedWrap()))
     return false;
 
-  Value *Start = Phi->getIncomingValueForBlock(PH);
-  Instruction *Point = PH->getTerminator();
-  for (Value *V : {Start, Step, Limit, Length})
-    if (!DT.dominates(V, Point) ||
-        !isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT))
-      return false;
-
-  auto Guards = ScalarEvolution::LoopGuards::collect(L, SE);
-  auto AtEntry = [&](Value *V) {
-    return SE.applyLoopGuards(SE.getSCEV(V), Guards);
-  };
-  auto *StartS = AtEntry(Start), *StepS = AtEntry(Step),
-       *LimitS = AtEntry(Limit);
-  if (SE.getSignedRangeMin(StepS).isNegative() ||
-      SE.getSignedRangeMin(StartS).isNegative() ||
-      !SE.isKnownPredicate(ICmpInst::ICMP_SLT, StartS, LimitS) ||
-      !SE.isKnownPredicate(ICmpInst::ICMP_SLE, SE.getSCEV(Limit),
-                           SE.getSCEV(Length)))
+  // Establish the base case before entering the cycle. A length available
+  // on this edge and at the header is invariant until the next entry.
+  Instruction *Point = Entry->getTerminator();
+  Value *Start = Phi->getIncomingValue(1 - Back);
+  if (!DT.dominates(Length, Point) || !DT.dominates(Length, Phi) ||
+      !isGuaranteedNotToBeUndefOrPoison(Start, &AC, Point, &DT) ||
+      !isGuaranteedNotToBeUndefOrPoison(Length, &AC, Point, &DT) ||
+      !SE.isKnownNonNegative(SE.getSCEV(Length)))
     return false;
-  APInt Last = SE.getSignedRangeMax(LimitS) - 1;
-  return Last.sle(APInt::getSignedMaxValue(Last.getBitWidth()) -
-                  SE.getSignedRangeMax(StepS));
+  if (SE.isKnownPredicateAt(ICmpInst::ICMP_ULT, SE.getSCEV(Start),
+                            SE.getSCEV(Length), Point))
+    return true;
+  auto *Br = dyn_cast<BranchInst>(Point);
+  return Br && Br->isConditional() &&
+         Br->getSuccessor(0) != Br->getSuccessor(1) &&
+         isImpliedCondition(Br->getCondition(), ICmpInst::ICMP_ULT, Start,
+                            Length, Header->getDataLayout(),
+                            Br->getSuccessor(0) == Header)
+             .value_or(false);
+}
+
+static bool matchBitwiseAverage(Value *V, Value *&X, Value *&Y) {
+  return match(V,
+               m_c_Add(m_And(m_Value(X), m_Value(Y)),
+                       m_LShr(m_c_Xor(m_Deferred(X), m_Deferred(Y)), m_One())));
 }
 
 // A positive divisor makes the sign of a nonzero signed remainder equal to
@@ -534,7 +531,10 @@ class RangeProof {
     ConstantRange B = controlRange(BO->getOperand(1));
     if (A.isEmptySet() || B.isEmptySet())
       return false;
-    if (BO->hasNoUnsignedWrap()) {
+    Value *X, *Y;
+    // The unsigned bitwise average is exactly floor((X + Y) / 2)
+    // in unbounded arithmetic, so its final addition cannot wrap.
+    if (BO->hasNoUnsignedWrap() && !matchBitwiseAverage(BO, X, Y)) {
       ConstantRange::OverflowResult Overflow;
       if (BO->getOpcode() == Instruction::Add)
         Overflow = A.unsignedAddMayOverflow(B);
@@ -654,6 +654,31 @@ public:
       R = R.intersectWith(controlRange(V, Depth + 1));
     Ranges.try_emplace(V, R);
     return Finish(R);
+  }
+
+  ConstantRange loopEntryRange(Value *V) {
+    ConstantRange R = range(V);
+    if (isa<Constant>(V))
+      return R;
+    for (const Relation &Rel : Relations) {
+      if (!spend())
+        break;
+      const APInt *Bound, *Offset;
+      if (!match(Rel.RHS, m_APInt(Bound)))
+        continue;
+      if (match(Rel.LHS, m_c_Add(m_Specific(V), m_APInt(Offset)))) {
+        // InstCombine combines two endpoints as a modular offset comparison.
+        R = R.intersectWith(ConstantRange::makeExactICmpRegion(Rel.Pred, *Bound)
+                                .sub(ConstantRange(*Offset)));
+      } else if (match(Rel.LHS, m_c_Or(m_Specific(V), m_Value())) &&
+                 ConstantRange::makeExactICmpRegion(Rel.Pred, *Bound)
+                     .isAllNonNegative()) {
+        // (X | Y) >= 0 proves both X and Y nonnegative.
+        R = R.intersectWith(ConstantRange::makeExactICmpRegion(
+            ICmpInst::ICMP_SGE, APInt::getZero(Bound->getBitWidth())));
+      }
+    }
+    return R;
   }
 
   bool defined(Value *V) {
@@ -889,6 +914,9 @@ public:
       auto *Amount = dyn_cast<ConstantInt>(Shift->getOperand(1));
       return Amount && Amount->equalsInt(1) ? Shift->getOperand(0) : nullptr;
     };
+    if (matchBitwiseAverage(A, X, Y) && less(X, B, Strict, Depth + 1) &&
+        less(Y, B, Strict, Depth + 1))
+      return true;
     if (auto *Sum = dyn_cast_or_null<BinaryOperator>(HalfInput(A)))
       if (Sum->getOpcode() == Instruction::Add &&
           less(Sum->getOperand(0), B, Strict, Depth + 1) &&
@@ -947,6 +975,101 @@ public:
             (AB->getOpcode() == Instruction::Add || Positive(B0)));
   }
 };
+
+// A nonnegative variable stride preserves a signed induction interval if even
+// the greatest possible last update fits in the native width.
+static bool isBoundedInduction(Value *Counter, Value *Offset, Value *Length,
+                               Instruction *Check, ScalarEvolution &SE,
+                               DominatorTree &DT, AssumptionCache &AC) {
+  auto *Phi = dyn_cast<PHINode>(Counter);
+  if (!Phi || Phi->getNumIncomingValues() != 2)
+    return false;
+  const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Phi));
+  if (!AR || !AR->isAffine() || Phi->getParent() != AR->getLoop()->getHeader())
+    return false;
+  const Loop *L = AR->getLoop();
+  BasicBlock *PH = L->getLoopPredecessor(), *Latch = L->getLoopLatch();
+  if (!PH || !Latch || !L->contains(Check) || !L->isLoopInvariant(Length))
+    return false;
+  auto *Add = dyn_cast<BinaryOperator>(Phi->getIncomingValueForBlock(Latch));
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  auto *Cmp = L->getLatchCmpInst();
+  if (!Add || Add->getOpcode() != Instruction::Add || !Cmp)
+    return false;
+  Value *Step =
+      Add->getOperand(0) == Phi ? Add->getOperand(1) : Add->getOperand(0);
+  if ((!Offset && isa<Constant>(Step)) || !L->isLoopInvariant(Step) ||
+      (Add->getOperand(0) != Phi && Add->getOperand(1) != Phi))
+    return false;
+  bool ExitOnTrue = Br->getSuccessor(1) == Phi->getParent();
+  if (Br->getSuccessor(ExitOnTrue ? 1 : 0) != Phi->getParent() ||
+      L->contains(Br->getSuccessor(ExitOnTrue ? 0 : 1)))
+    return false;
+  auto Pred = ExitOnTrue ? Cmp->getInversePredicate() : Cmp->getPredicate();
+  Value *Limit = Cmp->getOperand(1);
+  if (Cmp->getOperand(0) != Add) {
+    if (Limit != Add)
+      return false;
+    Limit = Cmp->getOperand(0);
+    Pred = ICmpInst::getSwappedPredicate(Pred);
+  }
+  // Unit increments reach the exclusive limit exactly, so a not-equal
+  // backedge implements the same interval once Start < Limit is proven.
+  if ((Pred != ICmpInst::ICMP_SLT &&
+       !(Pred == ICmpInst::ICMP_NE && match(Step, m_One()))) ||
+      !L->isLoopInvariant(Limit))
+    return false;
+
+  Value *Start = Phi->getIncomingValueForBlock(PH);
+  Instruction *Point = PH->getTerminator();
+  for (Value *V : {Start, Step, Limit, Length})
+    if (!DT.dominates(V, Point) ||
+        !isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT))
+      return false;
+
+  if (Offset && (!L->isLoopInvariant(Offset) || !DT.dominates(Offset, Point) ||
+                 !isGuaranteedNotToBeUndefOrPoison(Offset, &AC, Point, &DT)))
+    return false;
+
+  auto Guards = ScalarEvolution::LoopGuards::collect(L, SE);
+  auto AtEntry = [&](Value *V) {
+    return SE.applyLoopGuards(SE.getSCEV(V), Guards);
+  };
+  // A guard may constrain an invariant both numerically and relative to
+  // another invariant. Intersect the original and guard-rewritten ranges:
+  // rewriting N as min(N, Length - Offset) can lose N's known lower bound.
+  RangeProof Entry(&*L->getHeader()->getFirstNonPHIIt(), DT, AC, &SE);
+  auto EntryRange = [&](Value *V) {
+    return Entry.loopEntryRange(V).intersectWith(SE.getSignedRange(AtEntry(V)));
+  };
+  ConstantRange Starts = EntryRange(Start), Steps = EntryRange(Step),
+                Limits = EntryRange(Limit);
+  if (Steps.isEmptySet() || Starts.isEmptySet() || Limits.isEmptySet() ||
+      !Steps.isAllNonNegative() || !Starts.isAllNonNegative() ||
+      !(Starts.getSignedMax().slt(Limits.getSignedMin()) ||
+        SE.isKnownPredicate(ICmpInst::ICMP_SLT, AtEntry(Start),
+                            AtEntry(Limit))))
+    return false;
+
+  const SCEV *Remaining = SE.getSCEV(Length);
+  if (Offset) {
+    // Both operands are in [0, SIGNED_MAX], so their difference is exact
+    // even when Offset > Length. Limit <= Remaining then certifies every
+    // Offset + Counter as an in-bounds, non-wrapping signed index.
+    if (!EntryRange(Length).isAllNonNegative() ||
+        !EntryRange(Offset).isAllNonNegative())
+      return false;
+    Remaining = SE.getMinusSCEV(Remaining, SE.getSCEV(Offset));
+  }
+  if (!SE.isKnownPredicateAt(ICmpInst::ICMP_SLE, SE.getSCEV(Limit), Remaining,
+                             Point))
+    return false;
+  APInt Last = Limits.getSignedMax() - 1;
+  return !Entry.budgetExhausted() &&
+         Last.sle(APInt::getSignedMaxValue(Last.getBitWidth()) -
+                  Steps.getSignedMax());
+}
+
 } // namespace
 
 CheckProof llvm::jeandle::proveUnsignedLessThan(Value *Index, Value *Length,
@@ -958,8 +1081,19 @@ CheckProof llvm::jeandle::proveUnsignedLessThan(Value *Index, Value *Length,
   if ((Width != 32 && Width != 64) || Index->getType() != Length->getType() ||
       !DT.isReachableFromEntry(Point->getParent()))
     return {CheckProofReason::Unsupported, Point, Width, Index, Length};
-  if (SE && isBoundedInduction(Index, Length, Point, *SE, DT, AC))
-    return {CheckProofReason::Proven, Point, Width, Index, Length};
+  if (SE) {
+    bool Bounded = false;
+    if (auto *Phi = dyn_cast<PHINode>(Index))
+      Bounded = isBoundedInduction(Phi, nullptr, Length, Point, *SE, DT, AC) ||
+                isCircularIndex(Phi, Length, *SE, DT, AC);
+    else if (auto *Add = dyn_cast<BinaryOperator>(Index);
+             Add && Add->getOpcode() == Instruction::Add)
+      for (unsigned I = 0; I < 2 && !Bounded; ++I)
+        Bounded = isBoundedInduction(Add->getOperand(I), Add->getOperand(1 - I),
+                                     Length, Point, *SE, DT, AC);
+    if (Bounded)
+      return {CheckProofReason::Proven, Point, Width, Index, Length};
+  }
   RangeProof Proof(Point, DT, AC, SE);
   if (!Proof.defined(Index) || !Proof.defined(Length))
     return {Proof.budgetExhausted() ? CheckProofReason::Budget
@@ -983,11 +1117,19 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
     bool Result;
   };
   SmallVector<Candidate, 16> Candidates;
+  bool HasEntryAssume = false;
   for (BasicBlock &BB : F)
     for (Instruction &I : BB) {
+      HasEntryAssume |= BB.isEntryBlock() && isa<AssumeInst>(I);
       auto *Cmp = dyn_cast<ICmpInst>(&I);
       if (!Cmp || Cmp->use_empty() ||
           !Cmp->getOperand(0)->getType()->isIntegerTy())
+        continue;
+      // A predicate materialized solely as an integer is scalar data.
+      // Keep explicit Java check origins even after CFG simplification.
+      if (!Cmp->hasMetadata(jeandle::Metadata::RangeCheck) &&
+          all_of(Cmp->users(),
+                 [](User *U) { return isa<ZExtInst, SExtInst>(U); }))
         continue;
       Value *Index = Cmp->getOperand(0), *Length = Cmp->getOperand(1);
       bool Result;
@@ -1018,6 +1160,12 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
       default:
         continue;
       }
+      // An unconstrained argument can be zero. Before any entry assumption
+      // there is no path condition that could prove an index below it.
+      if (auto *Arg = dyn_cast<Argument>(Length))
+        if (BB.isEntryBlock() && !HasEntryAssume &&
+            !Arg->hasAttribute(Attribute::Range))
+          continue;
       Candidates.push_back({Cmp, Index, Length, Result});
     }
   constexpr unsigned MaxQueries = 128;

@@ -388,3 +388,44 @@ exit:
 
 !java-method-compilation = !{!0}
 !0 = !{}
+
+; The overflow-safe unsigned average rounds toward the smaller endpoint.
+define void @bitwise_average(i32 noundef %x, i32 noundef %y, i32 noundef %len) {
+; CHECK-LABEL: @bitwise_average(
+; CHECK: call void @observe(i1 true)
+entry:
+  %a = icmp ult i32 %x, %len
+  %b = icmp ult i32 %y, %len
+  %both = and i1 %a, %b
+  br i1 %both, label %body, label %exit
+body:
+  %same = and i32 %x, %y
+  %diff = xor i32 %y, %x
+  %half = lshr i32 %diff, 1
+  %mean = add nuw i32 %half, %same
+  %ok = icmp ult i32 %mean, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}
+
+define void @mismatched_bitwise_operands(i32 noundef %x, i32 noundef %y, i32 noundef %z, i32 noundef %len) {
+; CHECK-LABEL: @mismatched_bitwise_operands(
+; CHECK: call void @observe(i1 %ok)
+entry:
+  %a = icmp ult i32 %x, %len
+  %b = icmp ult i32 %y, %len
+  %both = and i1 %a, %b
+  br i1 %both, label %body, label %exit
+body:
+  %same = and i32 %x, %y
+  %diff = xor i32 %x, %z
+  %half = lshr i32 %diff, 1
+  %index = add i32 %half, %same
+  %ok = icmp ult i32 %index, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}

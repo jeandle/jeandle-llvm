@@ -16,10 +16,10 @@
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
-#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/Transforms/Jeandle/CheckFacts.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
 
 using namespace llvm;
@@ -32,10 +32,10 @@ struct ElementAccess {
   ConstantInt *BaseOffset;
 };
 
-// Follow every use of the allocation and its two array address GEPs. One
-// syntactic store must account for every write, and the array must stay local.
+// Account for every access to the allocation. Calls that could publish the
+// array or write through an alias invalidate the all-elements proof.
 bool collectAccesses(CallBase &Array, SmallVectorImpl<ElementAccess> &Loads,
-                     ElementAccess &Store) {
+                     SmallVectorImpl<ElementAccess> &Stores) {
   unsigned Budget = 256;
   for (Use &U : Array.uses()) {
     if (!Budget--)
@@ -62,8 +62,9 @@ bool collectAccesses(CallBase &Array, SmallVectorImpl<ElementAccess> &Loads,
       if (!Budget-- || !Slot || Slot->getNumIndices() != 1 ||
           !jeandle::isJavaOopType(Slot->getSourceElementType()))
         return false;
-      auto *Index = dyn_cast<ZExtInst>(Slot->getOperand(1));
-      if (!Index || !Index->getSrcTy()->isIntegerTy(32))
+      auto *Index = dyn_cast<CastInst>(Slot->getOperand(1));
+      if (!Index || !isa<SExtInst, ZExtInst>(Index) ||
+          !Index->getSrcTy()->isIntegerTy(32))
         return false;
       for (Use &SU : Slot->uses()) {
         auto *I = dyn_cast<Instruction>(SU.getUser());
@@ -75,22 +76,27 @@ bool collectAccesses(CallBase &Array, SmallVectorImpl<ElementAccess> &Loads,
             return false;
           Loads.push_back(Access);
         } else if (auto *SI = dyn_cast<StoreInst>(I)) {
-          if (Store.MemoryOp ||
+          if (Stores.size() >= 16 ||
               SU.getOperandNo() != SI->getPointerOperandIndex() ||
               SI->getValueOperand()->getType() != Slot->getSourceElementType())
             return false;
-          Store = Access;
+          Stores.push_back(Access);
         } else {
           return false;
         }
       }
     }
   }
-  return Store.MemoryOp && !Loads.empty();
+  return !Stores.empty() && !Loads.empty();
 }
 
 bool storesNonNull(StoreInst &Store, DominatorTree &DT, AssumptionCache &AC) {
   Value *V = Store.getValueOperand();
+  // Encoding preserves both nullness and definedness of a Java reference.
+  if (auto *Encode = dyn_cast<AddrSpaceCastInst>(V))
+    if (jeandle::isNarrowOopType(V->getType()) &&
+        jeandle::isWideOopType(Encode->getSrcTy()))
+      V = Encode->getOperand(0);
   if (!isGuaranteedNotToBeUndefOrPoison(V, &AC, &Store, &DT))
     return false;
   SimplifyQuery Q(Store.getModule()->getDataLayout(), &DT, &AC, &Store);
@@ -139,45 +145,129 @@ bool afterFill(Loop &L, BasicBlockEdge Complete, Value *Length,
   return true;
 }
 
-bool markLoads(CallBase &Array, Value *Length, LoopInfo &LI, DominatorTree &DT,
-               AssumptionCache &AC) {
-  if (!Length->getType()->isIntegerTy(32) || LI.getLoopFor(Array.getParent()) ||
-      (!isGuaranteedNotToBeUndefOrPoison(Length) &&
-       !jeandle::pea::isJeandleArrayLength(dyn_cast<CallBase>(Length))))
+// The fill writes indices [0, Length) on the paths that complete the loop.
+bool afterScalarFill(ElementAccess &Write, Loop &L, Value *Length,
+                     BasicBlock *Read, DominatorTree &DT) {
+  if (Write.Index != L.getCanonicalInductionVariable())
     return false;
-  SmallVector<ElementAccess, 4> Loads;
-  ElementAccess Write{};
-  if (!collectAccesses(Array, Loads, Write))
-    return false;
-  auto &Store = *cast<StoreInst>(Write.MemoryOp);
-  Loop *L = LI.getLoopFor(Store.getParent());
-  if (!L || Write.Index != L->getCanonicalInductionVariable() ||
-      !storesNonNull(Store, DT, AC))
-    return false;
-  BasicBlock *Latch = L->getLoopLatch();
-  ICmpInst *Cmp = L->getLatchCmpInst();
-  if (!Cmp || !Cmp->isEquality() || !DT.dominates(Store.getParent(), Latch))
+  BasicBlock *Latch = L.getLoopLatch();
+  ICmpInst *Cmp = L.getLatchCmpInst();
+  if (!Cmp || !Cmp->isEquality() ||
+      !DT.dominates(Write.MemoryOp->getParent(), Latch))
     return false;
   Value *Next = cast<PHINode>(Write.Index)->getIncomingValueForBlock(Latch);
   if (!match(Cmp, m_c_ICmp(m_Specific(Next), m_Specific(Length))))
     return false;
   unsigned Done = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
   auto *Br = cast<BranchInst>(Latch->getTerminator());
-  if (Br->getSuccessor(1 - Done) != L->getHeader() ||
-      L->contains(Br->getSuccessor(Done)))
+  if (Br->getSuccessor(1 - Done) != L.getHeader() ||
+      L.contains(Br->getSuccessor(Done)))
     return false;
   BasicBlockEdge Complete(Latch, Br->getSuccessor(Done));
+  return afterFill(L, Complete, Length, Read, DT);
+}
+
+// At the header, [0, I) is initialized: I starts at zero, and both writes
+// dominate the latch. I is even, so I + 1 is representable and I + 1 < Length
+// guarantees that the increment by two cannot overflow. On the exit there
+// can be at most one remaining element.
+bool afterPairFill(ElementAccess &First, Loop &L, Value *Length,
+                   ArrayRef<ElementAccess> Stores, BasicBlock *Read,
+                   DominatorTree &DT) {
+  auto *IV = dyn_cast<PHINode>(First.Index);
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Entry = L.getLoopPredecessor();
+  BasicBlock *Header = L.getHeader();
+  if (!IV || IV->getParent() != Header || !Latch || !Entry ||
+      IV->getNumIncomingValues() != 2 ||
+      !match(IV->getIncomingValueForBlock(Entry), m_Zero()) ||
+      !match(IV->getIncomingValueForBlock(Latch),
+             m_c_Add(m_Specific(IV), m_SpecificInt(2))) ||
+      !DT.dominates(First.MemoryOp->getParent(), Latch))
+    return false;
+
+  auto *Guard = dyn_cast<BranchInst>(Header->getTerminator());
+  Value *Second;
+  if (!Guard || !Guard->isConditional() ||
+      !match(Guard->getCondition(),
+             m_SpecificICmp(ICmpInst::ICMP_SLT, m_Value(Second),
+                            m_Specific(Length))) ||
+      !match(Second, m_AddLike(m_Specific(IV), m_One())) ||
+      !L.contains(Guard->getSuccessor(0)))
+    return false;
+  BasicBlock *Tail = Guard->getSuccessor(1);
+  if (L.contains(Tail) || !DT.dominates(BasicBlockEdge(Header, Tail), Read) ||
+      !llvm::any_of(Stores, [&](const ElementAccess &S) {
+        return S.Index == Second && L.contains(S.MemoryOp) &&
+               DT.dominates(S.MemoryOp->getParent(), Latch);
+      }))
+    return false;
+
+  auto *TailGuard = dyn_cast<BranchInst>(Tail->getTerminator());
+  if (!TailGuard || !TailGuard->isConditional() ||
+      !match(TailGuard->getCondition(),
+             m_SpecificICmp(ICmpInst::ICMP_SLT, m_Specific(IV),
+                            m_Specific(Length))))
+    return false;
+  BasicBlock *Join = TailGuard->getSuccessor(1);
+  if (TailGuard->getSuccessor(0) == Join || pred_size(Join) != 2 ||
+      !DT.dominates(Join, Read))
+    return false;
+  for (BasicBlock *Pred : predecessors(Join)) {
+    if (Pred == Tail)
+      continue;
+    return llvm::any_of(Stores, [&](const ElementAccess &S) {
+      return S.Index == IV &&
+             DT.dominates(BasicBlockEdge(Tail, TailGuard->getSuccessor(0)),
+                          S.MemoryOp->getParent()) &&
+             DT.dominates(S.MemoryOp->getParent(), Pred);
+    });
+  }
+  return false;
+}
+
+bool markLoads(CallBase &Array, Value *Length, LoopInfo &LI, DominatorTree &DT,
+               AssumptionCache &AC) {
+  if (!Length->getType()->isIntegerTy(32) || LI.getLoopFor(Array.getParent()) ||
+      (!isGuaranteedNotToBeUndefOrPoison(Length) &&
+       !jeandle::pea::isJeandleArrayLength(dyn_cast<CallBase>(Length))))
+    return false;
+  SmallVector<ElementAccess, 4> Loads, Stores;
+  if (!collectAccesses(Array, Loads, Stores))
+    return false;
+  ConstantInt *Base = Stores.front().BaseOffset;
+  Type *ElementTy =
+      cast<StoreInst>(Stores.front().MemoryOp)->getValueOperand()->getType();
+  // Additional writes preserve the invariant if they assign whole elements
+  // from the same array layout and can only write defined, non-null values.
+  for (const ElementAccess &S : Stores) {
+    auto &SI = *cast<StoreInst>(S.MemoryOp);
+    if (S.BaseOffset != Base || SI.getValueOperand()->getType() != ElementTy ||
+        !storesNonNull(SI, DT, AC))
+      return false;
+  }
+
   bool Changed = false;
-  for (ElementAccess &Read : Loads) {
+  for (const ElementAccess &Read : Loads) {
     Instruction *Load = Read.MemoryOp;
+    BasicBlock *BB = Load->getParent();
     if (Load->getMetadata(LLVMContext::MD_nonnull) ||
-        Load->getType() != Store.getValueOperand()->getType() ||
-        Read.BaseOffset != Write.BaseOffset ||
-        !isGuaranteedNotToBeUndefOrPoison(Read.Index, &AC, Load, &DT) ||
+        Load->getType() != ElementTy || Read.BaseOffset != Base ||
         !isImpliedByDomCondition(ICmpInst::ICMP_ULT, Read.Index, Length, Load,
                                  Load->getModule()->getDataLayout())
-             .value_or(false) ||
-        !afterFill(*L, Complete, Length, Load->getParent(), DT))
+             .value_or(false))
+      continue;
+    if (!llvm::any_of(Stores, [&](ElementAccess &S) {
+          Loop *L = LI.getLoopFor(S.MemoryOp->getParent());
+          return L && (afterScalarFill(S, *L, Length, BB, DT) ||
+                       afterPairFill(S, *L, Length, Stores, BB, DT));
+        }))
+      continue;
+    // A guard can prove the range of a compound Java index but its arithmetic
+    // must also be defined. CheckFacts uses dominating bounds to discharge
+    // no-wrap flags when ValueTracking alone cannot establish definedness.
+    if (!isGuaranteedNotToBeUndefOrPoison(Read.Index, &AC, Load, &DT) &&
+        !jeandle::proveUnsignedLessThan(Read.Index, Length, Load, DT, AC))
       continue;
     Load->setMetadata(LLVMContext::MD_nonnull,
                       MDNode::get(Load->getContext(), {}));
@@ -190,17 +280,19 @@ bool markLoads(CallBase &Array, Value *Length, LoopInfo &LI, DominatorTree &DT,
 bool llvm::markFullyInitializedArrayLoads(Function &F,
                                           FunctionAnalysisManager &FAM) {
   Function *NewArray = F.getParent()->getFunction("jeandle.new_array");
-  if (!NewArray || NewArray->use_empty() || F.getInstructionCount() > 10000)
+  if (!NewArray)
     return false;
   SmallVector<CallBase *, 4> Arrays;
-  for (Instruction &I : instructions(F))
-    if (auto *CB = dyn_cast<CallBase>(&I))
-      if (jeandle::pea::isJeandleNewArrayCall(CB)) {
-        Arrays.push_back(CB);
-        if (Arrays.size() == 16)
-          break;
-      }
-  if (Arrays.empty())
+  for (User *U : NewArray->users()) {
+    auto *CB = dyn_cast<CallBase>(U);
+    if (CB && CB->getFunction() == &F &&
+        jeandle::pea::isJeandleNewArrayCall(CB)) {
+      Arrays.push_back(CB);
+      if (Arrays.size() == 16)
+        break;
+    }
+  }
+  if (Arrays.empty() || F.getInstructionCount() > 10000)
     return false;
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   if (LI.empty())

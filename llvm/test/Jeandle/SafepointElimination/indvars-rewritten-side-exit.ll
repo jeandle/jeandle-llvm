@@ -1,14 +1,16 @@
 ; RUN: opt -passes='loop(indvars),safepoint-poll-elimination<early>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s
+; RUN:   -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefixes=CHECK,COUNTED
 ; RUN: opt -passes='loop(indvars),safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-loop-strip-mining-iter=4294967295 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s
+; RUN:   -jeandle-loop-strip-mining-iter=4294967295 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefixes=CHECK,BUDGET
 
 ; Indvars caches the bound inferred from the unsigned range check, then
 ; replaces the check with equality against a clamped limit. The rewritten
-; loop must retain coverage when a fresh analysis cannot recover the bound.
+; latch still compares the IV against the ordered int limit. The positive
+; budget requires a numerical bound on the current IR.
 ; CHECK-LABEL: define void @bounded_access(
 ; CHECK: call i32 @llvm.umax.i32
-; CHECK: call hotspotcc void @jeandle.safepoint_poll()
+; COUNTED-NOT: call hotspotcc void @jeandle.safepoint_poll()
+; BUDGET: call hotspotcc void @jeandle.safepoint_poll()
 ; CHECK: ret void
 
 target datalayout = "n32:64"

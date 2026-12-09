@@ -478,7 +478,9 @@ LoadInst *createConstOopLoad(Module &M, IRBuilder<> &Builder, int OopId) {
   GlobalVariable *GV = cast<GlobalVariable>(M.getOrInsertGlobal(Name, OopTy));
   GV->setDSOLocal(true);
   LoadInst *LI = Builder.CreateLoad(OopTy, GV, "folded.oop");
-  LI->setMetadata(LLVMContext::MD_nonnull, MDNode::get(Ctx, {}));
+  auto *Empty = MDNode::get(Ctx, {});
+  LI->setMetadata(LLVMContext::MD_nonnull, Empty);
+  LI->setMetadata(LLVMContext::MD_noundef, Empty);
   return LI;
 }
 

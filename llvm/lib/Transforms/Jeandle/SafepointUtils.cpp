@@ -11,6 +11,7 @@
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -22,6 +23,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
@@ -37,7 +39,7 @@ static constexpr uint64_t DefaultPollInterval = 1000;
 static cl::opt<uint64_t> LoopStripMiningIter(
     "jeandle-loop-strip-mining-iter", cl::init(DefaultPollInterval),
     cl::desc("Short-loop poll-elimination budget and strip-mining batch size. "
-             "0 disables batching and keeps the default short-loop bound."));
+             "0 exempts int counted loops without a trip-count budget."));
 
 static cl::opt<bool> EnableInclusiveLoopVersioning(
     "jeandle-enable-inclusive-loop-versioning", cl::init(true),
@@ -79,6 +81,18 @@ bool jeandle::SafepointLoopAnalysis::checkLoop(Loop &L) {
 }
 
 uint64_t llvm::jeandle::getLoopStripMiningIter() { return LoopStripMiningIter; }
+
+uint64_t llvm::jeandle::getLongCountedLoopIterations(const APInt &Step) {
+  if (Step.getBitWidth() != 64 || Step.isZero() || !Step.isSignedIntN(32))
+    return 0;
+  uint64_t Magnitude = Step.abs().getZExtValue();
+  if (Magnitude >= INT32_MAX)
+    return 0;
+  // C2 reserves a stride and one extra unit for the final update of its
+  // int-sized inner loop, and requires room for at least two iterations.
+  uint64_t Iterations = (INT32_MAX - Magnitude - 1) / Magnitude;
+  return Iterations >= 2 ? Iterations : 0;
+}
 
 bool llvm::jeandle::isSafepointEliminationEnabled() {
   return EnableSafepointElimination;
@@ -411,8 +425,7 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
 bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
                                              DominatorTree &DT,
                                              SafepointWorkBudget &Work) {
-  uint64_t Budget = getLoopStripMiningIter();
-  if (!Budget || !L.isInnermost() || !Work.spend(L.getNumBlocks()))
+  if (!L.isInnermost() || !Work.spend(L.getNumBlocks()))
     return false;
   BasicBlock *Latch = L.getLoopLatch();
   BasicBlock *Preheader = L.getLoopPredecessor();
@@ -441,6 +454,11 @@ bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
       const auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
       if (!Step || Step->getAPInt().isZero() ||
           Step->getAPInt().isMinSignedValue())
+        continue;
+      uint64_t Budget = getLoopStripMiningIter();
+      if (!Budget)
+        Budget = getLongCountedLoopIterations(Step->getAPInt());
+      if (!Budget)
         continue;
       Value *Checked = Cmp->getOperand(0);
       Value *Limit = Cmp->getOperand(1);
@@ -546,10 +564,13 @@ bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
   return false;
 }
 
+static uint64_t getShortLoopBudget() {
+  uint64_t Budget = jeandle::getLoopStripMiningIter();
+  return Budget ? Budget : DefaultPollInterval;
+}
+
 bool llvm::jeandle::loopWithinPollBudget(Loop &L, ScalarEvolution &SE) {
-  uint64_t Budget = getLoopStripMiningIter();
-  return backedgeCountProvablyLessThan(L, Budget ? Budget : DefaultPollInterval,
-                                       SE);
+  return backedgeCountProvablyLessThan(L, getShortLoopBudget(), SE);
 }
 
 namespace {
@@ -628,14 +649,376 @@ bool jeandle::SafepointLoopAnalysis::hasCoverage(Loop &L, bool CallsOnly) {
   return !Work.exhausted() && (CallsOnly ? C.Calls : C.Covered);
 }
 
+// Runtime unrolling with an epilogue starts the main loop at zero and
+// exits on equality with the full-chunk prefix. A zero or misaligned prefix
+// could require wraparound or be unreachable.
+static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
+                                      jeandle::SafepointLoopAnalysis &A,
+                                      std::optional<uint64_t> MaxLimit = {}) {
+  using namespace PatternMatch;
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Pred = L.getLoopPredecessor();
+  auto *Cmp = L.getLatchCmpInst();
+  if (!Pred || !Cmp || !Cmp->isEquality())
+    return 0;
+  auto *Br = cast<BranchInst>(Latch->getTerminator());
+  if (Br->getSuccessor(0) == Br->getSuccessor(1) ||
+      Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ) !=
+          L.getHeader())
+    return 0;
+
+  Value *Next = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
+  if (!L.isLoopInvariant(Limit))
+    std::swap(Next, Limit);
+  Value *Source;
+  ConstantInt *Mask, *Step;
+  Value *Counter;
+  if (!L.isLoopInvariant(Limit) ||
+      !match(Limit, m_And(m_Value(Source), m_ConstantInt(Mask))) ||
+      !match(Next, m_Add(m_Value(Counter), m_ConstantInt(Step))))
+    return 0;
+  auto *IV = dyn_cast<PHINode>(Counter);
+  if (!IV || IV->getParent() != L.getHeader() ||
+      IV->getIncomingValueForBlock(Latch) != Next ||
+      !match(IV->getIncomingValueForBlock(Pred), m_Zero()) ||
+      !Step->getValue().isPowerOf2() || Step->isOne() ||
+      !isGuaranteedNotToBeUndef(Source, nullptr, Pred->getTerminator(), &A.DT))
+    return 0;
+  const APInt &Stride = Step->getValue();
+  const APInt &Bits = Mask->getValue();
+  if (!(Bits & (Stride - 1)).isZero())
+    return 0;
+
+  auto Trips = [&](Value *Count) -> uint64_t {
+    ConstantRange R = LVI.getConstantRangeOnEdge(Count, Pred, L.getHeader());
+    // The zero-trip guard can be outside a containing loop, with the
+    // unroll threshold on the local entry edge. Both facts constrain Count.
+    if (R.contains(APInt::getZero(R.getBitWidth())) &&
+        A.SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_NE,
+                                      A.SE.getSCEV(Count),
+                                      A.SE.getZero(Count->getType())))
+      R = R.difference(ConstantRange(APInt::getZero(R.getBitWidth())));
+    if (R.isEmptySet())
+      return 0;
+    if (R.getUnsignedMin().ult(Stride)) {
+      // The full signed int distance may need all 32 unsigned bits.
+      // start < end excludes zero; start - end <=u -stride then proves
+      // end - start >=u stride, so rounding the prefix down stays positive.
+      Value *Start, *End;
+      if (!MaxLimit || !Count->getType()->isIntegerTy(32) ||
+          !match(Count, m_Sub(m_Value(End), m_Value(Start))) ||
+          !A.SE.isLoopEntryGuardedByCond(
+              &L, ICmpInst::ICMP_SLT, A.SE.getSCEV(Start), A.SE.getSCEV(End)) ||
+          !A.SE.isLoopEntryGuardedByCond(
+              &L, ICmpInst::ICMP_ULE, A.SE.getNegativeSCEV(A.SE.getSCEV(Count)),
+              A.SE.getConstant(-Stride)))
+        return 0;
+    }
+    APInt End = APIntOps::umin(Bits, R.getUnsignedMax());
+    if (MaxLimit && End.ugt(*MaxLimit))
+      return 0;
+    APInt Trips = End.udiv(Stride);
+    return Trips.getActiveBits() <= 64 ? Trips.getZExtValue() : 0;
+  };
+  if (Bits == -Stride)
+    if (uint64_t N = Trips(Source))
+      return N;
+  // InstCombine distributes successive masks onto the same source. A
+  // guarded count that retains the same high bits rounds down to Limit.
+  for (User *U : Source->users()) {
+    if (!A.Work.spend())
+      break;
+    auto *Count = dyn_cast<Instruction>(U);
+    ConstantInt *CountBits;
+    if (Count &&
+        match(Count, m_c_And(m_Specific(Source), m_ConstantInt(CountBits))) &&
+        (CountBits->getValue() & -Stride) == Bits &&
+        A.DT.dominates(Count, Pred->getTerminator()))
+      if (uint64_t N = Trips(Count))
+        return N;
+  }
+  return 0;
+}
+
+// In a reducible nest a parent iteration can enter each direct child at
+// most once. Count header visits across the nest, bounding even sequential
+// siblings and visits to the parent that skip a child.
+uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
+  auto It = NestWorkCache.find(&L);
+  if (It != NestWorkCache.end())
+    return It->second;
+  if (!checkLoop(L))
+    return 0;
+  uint64_t Budget = getShortLoopBudget();
+  uint64_t Trips = SE.getSmallConstantMaxTripCount(&L);
+  if (LoweredLVI && (!Trips || Trips > Budget))
+    Trips = getAlignedPrefixTrips(L, *LoweredLVI, *this);
+
+  uint64_t Total = 0;
+  if (Trips && Trips <= Budget) {
+    uint64_t PerIteration = 1;
+    for (Loop *Child : L.getSubLoops()) {
+      uint64_t ChildWork = getBoundedNestWork(*Child);
+      if (!ChildWork || ChildWork > Budget / Trips - PerIteration) {
+        PerIteration = 0;
+        break;
+      }
+      PerIteration += ChildWork;
+    }
+    Total = PerIteration * Trips;
+  }
+  NestWorkCache[&L] = Total;
+  return Total;
+}
+
+// Java byte and short increments are int arithmetic followed by narrowing.
+// InstCombine can leave the extension on the backedge, or narrow the PHI.
+static Value *stripNarrowIntUpdate(Value *V, unsigned &Bits, bool &Unsigned) {
+  if (auto *Ext = dyn_cast<CastInst>(V)) {
+    auto *Tr = dyn_cast<TruncInst>(Ext->getOperand(0));
+    if ((isa<SExtInst>(Ext) || isa<ZExtInst>(Ext)) && Tr &&
+        Ext->getType()->isIntegerTy(32) &&
+        (Tr->getType()->isIntegerTy(8) || Tr->getType()->isIntegerTy(16)) &&
+        Tr->getSrcTy()->isIntegerTy(32)) {
+      Bits = Tr->getType()->getIntegerBitWidth();
+      Unsigned = isa<ZExtInst>(Ext);
+      return Tr->getOperand(0);
+    }
+  }
+  using namespace PatternMatch;
+  Value *Sum;
+  ConstantInt *Mask;
+  if (match(V, m_c_And(m_Value(Sum), m_ConstantInt(Mask))) &&
+      V->getType()->isIntegerTy(32) && Mask->getValue().isMask()) {
+    unsigned Width = Mask->getValue().popcount();
+    if (Width == 8 || Width == 15 || Width == 16) {
+      Bits = Width;
+      Unsigned = true;
+      return Sum;
+    }
+  }
+  return V;
+}
+
+// Recognize the recurrence actually tested on every backedge. A finite SCEV
+// trip count alone also describes native long IVs and modular int recurrences.
+static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
+                             ICmpInst &Cmp, ICmpInst::Predicate Pred,
+                             Value *Checked, Value *Limit, ScalarEvolution &SE,
+                             DominatorTree &DT, bool LoweredInt) {
+  Type *CmpTy = Checked->getType();
+  if (!CmpTy->isIntegerTy() || !L.isLoopInvariant(Limit))
+    return false;
+  Value *V = Checked;
+  unsigned Bits = 32;
+  bool NarrowUnsigned = false;
+  if (auto *Cast = dyn_cast<CastInst>(V)) {
+    if (isa<TruncInst>(Cast) && CmpTy->isIntegerTy(32))
+      V = Cast->getOperand(0);
+    else if ((isa<SExtInst>(Cast) || isa<ZExtInst>(Cast)) &&
+             Cast->getSrcTy()->getIntegerBitWidth() <= 32 &&
+             stripNarrowIntUpdate(Cast, Bits, NarrowUnsigned) == Cast) {
+      NarrowUnsigned = isa<ZExtInst>(Cast);
+      V = Cast->getOperand(0);
+    }
+  }
+  unsigned VBits = V->getType()->getIntegerBitWidth();
+  if (VBits > 32 && !CmpTy->isIntegerTy(32) && !LoweredInt)
+    return false;
+  if (VBits < 32 && VBits != 8 && VBits != 16)
+    return false;
+
+  auto *Phi = dyn_cast<PHINode>(V);
+  if (!Phi) {
+    auto *Update =
+        dyn_cast<BinaryOperator>(stripNarrowIntUpdate(V, Bits, NarrowUnsigned));
+    if (!Update)
+      return false;
+    Phi = dyn_cast<PHINode>(Update->getOperand(0));
+    if (!Phi && Update->getOpcode() == Instruction::Add)
+      Phi = dyn_cast<PHINode>(Update->getOperand(1));
+  }
+  if (!Phi || Phi->getParent() != L.getHeader())
+    return false;
+  Value *Next = Phi->getIncomingValueForBlock(Latch);
+  bool PostIncrement = V == Next;
+  if (V != Phi && !PostIncrement)
+    return false;
+  auto *Update = dyn_cast<BinaryOperator>(
+      stripNarrowIntUpdate(Next, Bits, NarrowUnsigned));
+  if (!Update)
+    return false;
+  Bits = std::min(Bits, VBits);
+  using namespace PatternMatch;
+  ConstantInt *C;
+  bool Sub = match(Update, m_Sub(m_Specific(Phi), m_ConstantInt(C)));
+  if (!Sub && !match(Update, m_c_Add(m_Specific(Phi), m_ConstantInt(C))))
+    return false;
+  APInt Step = Sub ? -C->getValue() : C->getValue();
+  if (!Step.isSignedIntN(32) || Step.isZero() || Step.abs().ugt(INT32_MAX / 2))
+    return false;
+
+  bool Increasing = Step.isStrictlyPositive();
+  bool Equality = Pred == ICmpInst::ICMP_NE;
+  bool UnsignedCmp = ICmpInst::isUnsigned(Pred) && !Cmp.hasSameSign();
+  bool Unsigned = UnsignedCmp || NarrowUnsigned;
+  auto Strict = Increasing ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_SGT;
+  auto Inclusive = ICmpInst::getNonStrictPredicate(Strict);
+  auto SignedPred = ICmpInst::getSignedPredicate(Pred);
+  if (Equality ? !(Step.abs().isOne() || LoweredInt)
+               : (SignedPred != Strict && SignedPred != Inclusive))
+    return false;
+
+  // Compute the proof in at least i32 so a narrow endpoint or a stride
+  // margin cannot wrap inside the proof itself.
+  Type *ProofTy = CmpTy->getIntegerBitWidth() < 32
+                      ? Type::getInt32Ty(Cmp.getContext())
+                      : CmpTy;
+  Value *Initial = Phi->getIncomingValueForBlock(Entry);
+  const SCEV *Start = SE.getSCEV(Initial);
+  if (VBits > CmpTy->getIntegerBitWidth())
+    Start = SE.getTruncateExpr(Start, CmpTy);
+  Start = Unsigned ? SE.getTruncateOrZeroExtend(Start, ProofTy)
+                   : SE.getTruncateOrSignExtend(Start, ProofTy);
+  const SCEV *End = SE.getSCEV(Limit);
+  End = UnsignedCmp ? SE.getTruncateOrZeroExtend(End, ProofTy)
+                    : SE.getTruncateOrSignExtend(End, ProofTy);
+  if (!SE.isAvailableAtLoopEntry(Start, &L) ||
+      !SE.isAvailableAtLoopEntry(End, &L))
+    return false;
+  std::optional<ScalarEvolution::LoopGuards> Guards;
+  auto OnEntry = [&](ICmpInst::Predicate P, const SCEV *A, const SCEV *B) {
+    if (SE.isLoopEntryGuardedByCond(&L, P, A, B))
+      return true;
+    if (!LoweredInt)
+      return false;
+    if (!Guards)
+      Guards.emplace(ScalarEvolution::LoopGuards::collect(&L, SE));
+    return SE.isKnownPredicate(P, SE.applyLoopGuards(A, *Guards),
+                               SE.applyLoopGuards(B, *Guards));
+  };
+  auto Ordered = [&](ICmpInst::Predicate P) {
+    // A second use of undef need not take the value seen by the entry test.
+    return isGuaranteedNotToBeUndef(Initial, nullptr, &Cmp, &DT) &&
+           isGuaranteedNotToBeUndef(Limit, nullptr, &Cmp, &DT) &&
+           OnEntry(P, Start, End);
+  };
+
+  // For unsigned i32, stay in the common nonnegative signed/unsigned domain.
+  // A narrower zero-extended byte or char may use its entire unsigned range.
+  bool UnsignedNarrow =
+      Bits < 32 && (NarrowUnsigned || (VBits == Bits && UnsignedCmp));
+  int64_t Min = Unsigned ? 0 : -(int64_t(1) << (Bits - 1));
+  int64_t Max = (int64_t(1) << (Bits - !UnsignedNarrow)) - 1;
+  auto Number = [&](int64_t N) {
+    return SE.getConstant(ProofTy, N, /*isSigned=*/true);
+  };
+  if (Bits < ProofTy->getIntegerBitWidth() || Unsigned) {
+    for (const SCEV *Value : {Start, End})
+      if (!OnEntry(ICmpInst::ICMP_SGE, Value, Number(Min)) ||
+          !OnEntry(ICmpInst::ICMP_SLE, Value, Number(Max)))
+        return false;
+  }
+
+  if (Equality) {
+    // SCEV can recover the exact iteration of an unrolled equality from its
+    // prologue. The matching int nsw update separately rules out traversing
+    // the signed boundary on the way to that exit.
+    if (LoweredInt && !Unsigned && Update->getType()->isIntegerTy(Bits) &&
+        Update->hasNoSignedWrap() &&
+        !isa<SCEVCouldNotCompute>(SE.getExitCount(&L, Cmp.getParent())))
+      return true;
+    if (!Ordered(PostIncrement ? Strict : Inclusive))
+      return false;
+    // Runtime unrolling can replace a unit-step equality by a power-of-two
+    // stride. Both the initial ordering and divisibility are necessary.
+    return Step.abs().isOne() ||
+           (Step.abs().isPowerOf2() &&
+            SE.getMinTrailingZeros(SE.getMinusSCEV(End, Start)) >=
+                Step.abs().logBase2());
+  }
+  if (!Unsigned && Update->getType()->isIntegerTy(Bits) &&
+      Update->hasNoSignedWrap())
+    return true;
+
+  // With a strict exit the last continuing IV is at most limit-1 (or at
+  // least limit+1 for a countdown). A post-tested exit executes the first
+  // update before it has tested the limit.
+  int64_t Margin = (Increasing ? Max : Min) - Step.getSExtValue();
+  auto Within = Increasing ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_SGE;
+  int64_t LastLimit = Margin;
+  if (SignedPred != Inclusive)
+    LastLimit += Increasing ? 1 : -1;
+  return OnEntry(Within, End, Number(LastLimit)) &&
+         (!PostIncrement || OnEntry(Within, Start, Number(Margin)) ||
+          Ordered(SignedPred == Inclusive ? Inclusive : Strict));
+}
+
+static bool hasIntCountedOrigin(MDNode *LoopID) {
+  MDNode *MD = findOptionMDForLoopID(LoopID, jeandle::Metadata::IntCounted);
+  auto *Origin = MD && MD->getNumOperands() == 2
+                     ? mdconst::dyn_extract<ConstantInt>(MD->getOperand(1))
+                     : nullptr;
+  return Origin && Origin->getBitWidth() == 32 && Origin->isOne();
+}
+
+static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
+                             bool AfterLowering, bool LoweredInt) {
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Entry = L.getLoopPredecessor();
+  if (!Latch || !Entry)
+    return false;
+  for (BasicBlock *BB : L.blocks()) {
+    if (!A.Work.spend())
+      return false;
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Br || !Br->isConditional() || !A.DT.dominates(BB, Latch) ||
+        L.contains(Br->getSuccessor(0)) == L.contains(Br->getSuccessor(1)))
+      continue;
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Cmp)
+      continue;
+    auto Pred = Cmp->getPredicate();
+    if (!L.contains(Br->getSuccessor(0)))
+      Pred = ICmpInst::getInversePredicate(Pred);
+    Value *Checked = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
+    if (L.isLoopInvariant(Checked)) {
+      std::swap(Checked, Limit);
+      Pred = ICmpInst::getSwappedPredicate(Pred);
+    }
+    // An unrolled final iteration can exit before the new unconditional
+    // latch. Its original loop metadata stays on the counted exit branch.
+    bool LoweredExit =
+        LoweredInt ||
+        (AfterLowering &&
+         hasIntCountedOrigin(Br->getMetadata(LLVMContext::MD_loop)));
+    if (isIntCountedExit(L, Latch, Entry, *Cmp, Pred, Checked, Limit, A.SE,
+                         A.DT, LoweredExit))
+      return true;
+  }
+  return false;
+}
+
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
   if (isMarkedStripMinedInner(L) && hasBoundedBatchTripCount(L, SE, DT, Work))
     return true;
+  if (!getLoopStripMiningIter()) {
+    auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
+    if (Inserted && checkLoop(L)) {
+      bool LoweredInt = LoweredLVI && hasIntCountedOrigin(L.getLoopID());
+      It->second =
+          isIntCountedLoop(L, *this, LoweredLVI != nullptr, LoweredInt) ||
+          (LoweredInt &&
+           getAlignedPrefixTrips(L, *LoweredLVI, *this, UINT32_MAX));
+    }
+    return It->second;
+  }
   if (!L.isInnermost())
-    return false;
+    return getBoundedNestWork(L) != 0;
   auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
   if (Inserted && checkLoop(L))
-    It->second = loopWithinPollBudget(L, SE);
+    It->second =
+        loopWithinPollBudget(L, SE) || (LoweredLVI && getBoundedNestWork(L));
   return It->second;
 }
 

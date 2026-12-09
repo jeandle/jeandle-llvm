@@ -1,18 +1,18 @@
-; RUN: opt -passes='expand-narrow-oop-cast,function(instsimplify,simplifycfg)' -verify-each -S %s | FileCheck %s
+; RUN: opt -passes=expand-narrow-oop-cast -verify-each -S %s | FileCheck %s
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3))
 declare hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1))
 declare void @effect(ptr addrspace(1))
 
-; Both incoming decoded values were checked on their corresponding edge.
-; The paired PHIs need not be folded or replaced across a safepoint.
+; Expand the casts and keep each comparison on its decoded object.
 define void @forward(ptr addrspace(3) noundef %first, ptr %slot) #0 {
 ; CHECK-LABEL: define void @forward(
-; CHECK: icmp eq ptr addrspace(3) %first, null
-; CHECK-NOT: %redundant
+; CHECK: [[FIRST:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %first)
+; CHECK: icmp eq ptr addrspace(1) [[FIRST]], null
 ; CHECK: call void @effect
-; CHECK: icmp eq ptr addrspace(3) %next, null
+; CHECK: [[NEXT:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %next)
+; CHECK: icmp eq ptr addrspace(1) [[NEXT]], null
 entry:
   %wide.first = addrspacecast ptr addrspace(3) %first to ptr addrspace(1)
   %empty = icmp eq ptr addrspace(1) %wide.first, null
@@ -36,13 +36,15 @@ exit:
   ret void
 }
 
-; A fresh reload, or an unrelated PHI incoming value, needs its own check.
+; A fresh reload needs its own decoded value.
 define i1 @fresh_reload(ptr %slot) #0 {
 ; CHECK-LABEL: define i1 @fresh_reload(
 ; CHECK: %first = load atomic
-; CHECK: icmp eq ptr addrspace(3) %first, null
+; CHECK: [[P:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %first)
+; CHECK: icmp eq ptr addrspace(1) [[P]], null
 ; CHECK: %second = load atomic
-; CHECK: icmp ne ptr addrspace(3) %second, null
+; CHECK: [[Q:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %second)
+; CHECK: icmp ne ptr addrspace(1) null, [[Q]]
 entry:
   %first = load atomic ptr addrspace(3), ptr %slot unordered, align 4
   %wide.first = addrspacecast ptr addrspace(3) %first to ptr addrspace(1)

@@ -30,7 +30,9 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -241,27 +243,85 @@ bool hasPollingCounter(Loop &L, DominatorTree &DT,
   return false;
 }
 
-// InstCombine may turn the entry test on a clamped trip count into one on
-// its source IV. Reevaluate the clamp using the IV range on this edge.
-bool hasMinimumClampedCount(Value *Count, Type *CompareTy, ConstantInt *Step,
+// Reevaluate the clamp on the edge that enters the main unrolled loop.
+// InstCombine may test an input of the clamp, or that input plus a constant,
+// instead of testing the final batch count.
+ConstantRange getCountRangeOnEdge(Value *V, BasicBlock *Pred,
+                                  BasicBlock *Header, LazyValueInfo &LVI,
+                                  ScalarEvolution &SE, unsigned Depth,
+                                  jeandle::SafepointWorkBudget &Work) {
+  if (!Work.spend())
+    return ConstantRange::getFull(V->getType()->getIntegerBitWidth());
+  // A signed distance can include a negative interval and a positive one.
+  // Preserve the edge's unsigned lower bound when their exact intersection
+  // cannot be represented by one range.
+  constexpr auto Prefer = ConstantRange::Unsigned;
+  ConstantRange R =
+      LVI.getConstantRangeOnEdge(V, Pred, Header)
+          .intersectWith(SE.getUnsignedRange(SE.getSCEV(V)), Prefer);
+  if (R.isEmptySet() || R.isSingleElement() || !Depth)
+    return R;
+  auto *Br = dyn_cast<BranchInst>(Pred->getTerminator());
+  auto *Test = Br && Br->isConditional()
+                   ? dyn_cast<ICmpInst>(Br->getCondition())
+                   : nullptr;
+  if (Test && Br->getSuccessor(0) != Br->getSuccessor(1) &&
+      Test->getOperand(0)->getType() == V->getType()) {
+    if (auto *C = dyn_cast<ConstantInt>(Test->getOperand(1))) {
+      auto P = Test->getPredicate();
+      if (Br->getSuccessor(1) == Header)
+        P = ICmpInst::getInversePredicate(P);
+      if (auto *Offset = dyn_cast<SCEVConstant>(SE.getMinusSCEV(
+              SE.getSCEV(Test->getOperand(0)), SE.getSCEV(V)))) {
+        ConstantRange Allowed =
+            ConstantRange::makeExactICmpRegion(P, C->getValue());
+        R = R.intersectWith(Allowed.sub(ConstantRange(Offset->getAPInt())),
+                            Prefer);
+      }
+    }
+  }
+
+  auto Range = [&](Value *Op) {
+    return getCountRangeOnEdge(Op, Pred, Header, LVI, SE, Depth - 1, Work);
+  };
+  if (auto *Cast = dyn_cast<CastInst>(V)) {
+    if (isa<TruncInst, ZExtInst, SExtInst>(Cast))
+      return R.intersectWith(
+          Range(Cast->getOperand(0)).castOp(Cast->getOpcode(), R.getBitWidth()),
+          Prefer);
+  } else if (auto *Bin = dyn_cast<BinaryOperator>(V)) {
+    if (Bin->getOpcode() == Instruction::Sub ||
+        Bin->getOpcode() == Instruction::Add)
+      return R.intersectWith(
+          Range(Bin->getOperand(0))
+              .binaryOp(Bin->getOpcode(), Range(Bin->getOperand(1))),
+          Prefer);
+  } else if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::umin:
+    case Intrinsic::umax:
+    case Intrinsic::smin:
+    case Intrinsic::smax:
+      return R.intersectWith(
+          ConstantRange::intrinsic(
+              II->getIntrinsicID(),
+              {Range(II->getArgOperand(0)), Range(II->getArgOperand(1))}),
+          Prefer);
+    default:
+      break;
+    }
+  }
+  return R;
+}
+
+bool hasMinimumClampedCount(Value *Count, Type *CompareTy, ConstantInt *Min,
                             BasicBlock *Pred, BasicBlock *Header,
-                            LazyValueInfo &LVI) {
-  Value *IV;
-  ConstantInt *End, *Cap;
-  if (!match(Count, m_Trunc(m_Intrinsic<Intrinsic::umin>(
-                        m_Sub(m_ConstantInt(End), m_SExt(m_Value(IV))),
-                        m_ConstantInt(Cap)))))
-    return false;
-  ConstantRange Start = LVI.getConstantRangeOnEdge(IV, Pred, Header);
-  if (Start.isEmptySet())
-    return false;
-  ConstantRange Distance =
-      ConstantRange(End->getValue()).sub(Start.signExtend(End->getBitWidth()));
-  ConstantRange Chunk = Distance.umin(ConstantRange(Cap->getValue()))
-                            .truncate(Count->getType()->getIntegerBitWidth())
-                            .zextOrTrunc(CompareTy->getIntegerBitWidth());
-  return Chunk.getUnsignedMin().uge(
-      Step->getValue().zextOrTrunc(Chunk.getBitWidth()));
+                            LazyValueInfo &LVI, ScalarEvolution &SE,
+                            jeandle::SafepointWorkBudget &Work) {
+  ConstantRange R = getCountRangeOnEdge(Count, Pred, Header, LVI, SE, 6, Work)
+                        .zextOrTrunc(CompareTy->getIntegerBitWidth());
+  return !R.isEmptySet() &&
+         R.getUnsignedMin().uge(Min->getValue().zextOrTrunc(R.getBitWidth()));
 }
 
 // A runtime-unrolled loop can start after a separate remainder loop. Recover
@@ -270,16 +330,18 @@ bool hasMinimumClampedCount(Value *Count, Type *CompareTy, ConstantInt *Step,
 // Base + Chunk after exactly floor(Chunk / Step) iterations.
 bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
                            DominatorTree &DT, LazyValueInfo &LVI,
-                           jeandle::SafepointWorkBudget &Work) {
+                           jeandle::SafepointWorkBudget &Work,
+                           uint64_t Budget) {
   BasicBlock *Latch = L.getLoopLatch();
   BasicBlock *Pred = L.getLoopPredecessor();
-  if (!Latch || !Pred || !L.isInnermost() || !jeandle::isStripMiningEnabled())
+  if (!Budget || !Latch || !Pred || !L.isInnermost())
     return false;
   auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
   if (!Br || !Br->isConditional())
     return false;
   auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
   if (!Cmp || !Cmp->isEquality() ||
+      !Cmp->getOperand(0)->getType()->isIntegerTy() ||
       Br->getSuccessor(0) == Br->getSuccessor(1) ||
       Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ) !=
           L.getHeader())
@@ -294,19 +356,27 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
         Start->getParent() != Pred)
       continue;
     Value *Next = IV.getIncomingValueForBlock(Latch);
-    auto ChecksNext = [&](Value *V) {
-      return V == Next || match(V, m_Trunc(m_Specific(Next)));
-    };
-    Value *Limit = ChecksNext(Cmp->getOperand(0))   ? Cmp->getOperand(1)
-                   : ChecksNext(Cmp->getOperand(1)) ? Cmp->getOperand(0)
-                                                    : nullptr;
-    if (!Limit || !L.isLoopInvariant(Limit))
-      continue;
     ConstantInt *Step = nullptr;
     if (!match(Next, m_Add(m_Specific(&IV), m_ConstantInt(Step))) ||
-        !Step->getValue().isPowerOf2() || Step->isOne() ||
+        !Step->getValue().isPowerOf2() || Step->isOne())
+      continue;
+    Value *Checked = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
+    if (!L.isLoopInvariant(Limit))
+      std::swap(Checked, Limit);
+    if (!L.isLoopInvariant(Limit) ||
         !Step->getValue().isIntN(Limit->getType()->getIntegerBitWidth()))
       continue;
+    if (auto *Trunc = dyn_cast<TruncInst>(Checked))
+      Checked = Trunc->getOperand(0);
+    // An inclusive source loop can compare its last unrolled lane rather
+    // than the next header IV. In that case Base + Count is the last IV and
+    // the number of source iterations is Count + 1.
+    bool LastLane = Checked != Next;
+    if (LastLane) {
+      auto LastStep = jeandle::getConstantAddStep(Checked, &IV);
+      if (!LastStep || *LastStep != Step->getValue() - 1)
+        continue;
+    }
 
     // Widening an unsigned non-wrapping sum distributes over its operands.
     auto *Ext = dyn_cast<ZExtInst>(Limit);
@@ -326,8 +396,9 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
       Value *A, *B;
       if (match(Count, m_Intrinsic<Intrinsic::umax>(m_Value(A), m_Value(B))))
         Chunk = SE.getUMaxExpr(InCompareType(A), InCompareType(B));
-      uint64_t Budget = jeandle::getLoopStripMiningIter();
-      bool WithinBudget = SE.getUnsignedRangeMax(Chunk).ule(Budget);
+      uint64_t MaxCount = Budget - LastLane;
+      APInt Upper = SE.getUnsignedRangeMax(Chunk);
+      bool WithinBudget = Upper.ule(MaxCount);
       // trunc nuw has a nonnegative source on every defined execution. An
       // upper signed bound on that source also bounds the unsigned result.
       if (!WithinBudget &&
@@ -335,15 +406,23 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
         if (auto *Trunc = dyn_cast<TruncInst>(A);
             Trunc && Trunc->hasNoUnsignedWrap())
           WithinBudget = SE.getSignedRangeMax(SE.getSCEV(Trunc->getOperand(0)))
-                             .ule(Budget);
+                             .ule(MaxCount);
       }
+      // Adding one for the inclusive endpoint must fit the comparison type.
+      if (LastLane && Upper.isMaxValue() && Upper.ule(MaxCount))
+        continue;
       if (!WithinBudget)
         continue;
       const SCEV *S = InCompareType(Step);
-      const SCEV *Rem = SE.getURemExpr(Chunk, S);
-      if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_UGE, Chunk, S) &&
-          !hasMinimumClampedCount(Count, Limit->getType(), Step, Pred,
-                                  L.getHeader(), LVI)) {
+      const SCEV *TripCount =
+          LastLane ? SE.getAddExpr(Chunk, SE.getOne(Chunk->getType())) : Chunk;
+      const SCEV *Rem = SE.getURemExpr(TripCount, S);
+      auto *MinCount =
+          ConstantInt::get(Step->getContext(), Step->getValue() - LastLane);
+      if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_UGE, Chunk,
+                                       InCompareType(MinCount)) &&
+          !hasMinimumClampedCount(Count, Limit->getType(), MinCount, Pred,
+                                  L.getHeader(), LVI, SE, Work)) {
         auto *EntryBr = dyn_cast<BranchInst>(Pred->getTerminator());
         auto *Test = EntryBr && EntryBr->isConditional()
                          ? dyn_cast<ICmpInst>(EntryBr->getCondition())
@@ -356,7 +435,7 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
         auto *Min = dyn_cast<ConstantInt>(Test->getOperand(1));
         Value *Tested = Test->getOperand(0);
         if (P != ICmpInst::ICMP_UGE || !Min ||
-            !APInt::isSameValue(Min->getValue(), Step->getValue()))
+            !APInt::isSameValue(Min->getValue(), MinCount->getValue()))
           continue;
         // A wider entry guard must constrain the same numeric count seen by
         // the narrower exit test. A trunc nuw can establish this even when
@@ -392,13 +471,31 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
                                ? dyn_cast<ICmpInst>(Br->getCondition())
                                : nullptr;
               if (!Test || !Test->isEquality() ||
-                  !match(Test->getOperand(1), m_Zero()) ||
-                  !DT.dominates(Test->getOperand(0), BB->getTerminator()) ||
-                  InCompareType(Test->getOperand(0)) != Rem)
+                  !isa<ConstantInt>(Test->getOperand(1)) ||
+                  !DT.dominates(Test->getOperand(0), BB->getTerminator()))
                 continue;
-              auto *C = dyn_cast_or_null<ConstantInt>(LVI.getConstantOnEdge(
-                  Test->getOperand(0), BB, Start->getParent()));
-              if (C && V == SE.getAddExpr(Base, InCompareType(C)))
+              Value *Tested = Test->getOperand(0);
+              if (!Tested->getType()->isIntegerTy() ||
+                  !SE.isSCEVable(Tested->getType()))
+                continue;
+              auto *C = dyn_cast_or_null<ConstantInt>(
+                  LVI.getConstantOnEdge(Tested, BB, Start->getParent()));
+              if (!C)
+                continue;
+              // Equality on low bits also proves the inclusive remainder:
+              // (Count & (Step-1)) == Step-1 implies (Count+1) % Step == 0.
+              unsigned LowBits = Step->getValue().logBase2();
+              Type *LowTy = IntegerType::get(IV.getContext(), LowBits);
+              auto *Diff = dyn_cast<SCEVConstant>(SE.getMinusSCEV(
+                  SE.getTruncateOrZeroExtend(TripCount, LowTy),
+                  SE.getTruncateOrZeroExtend(SE.getSCEV(Tested), LowTy)));
+              if (!Diff)
+                continue;
+              APInt EdgeRem =
+                  C->getValue().zextOrTrunc(LowBits) + Diff->getAPInt();
+              const SCEV *Adjustment = SE.getConstant(
+                  EdgeRem.zext(Limit->getType()->getIntegerBitWidth()));
+              if (V == SE.getAddExpr(Base, Adjustment))
                 return true;
             }
             return false;
@@ -407,6 +504,81 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
     }
   }
   return false;
+}
+
+// A post-tested remainder loop is short only when its target is nonzero.
+// On an inclusive batch LLVM often tests (count & mask) != mask on entry,
+// then counts to ((count + 1) & mask).
+bool hasBoundedRemainder(Loop &L, ScalarEvolution &SE, uint64_t Budget) {
+  BasicBlock *Pred = L.getLoopPredecessor();
+  BasicBlock *Latch = L.getLoopLatch();
+  ICmpInst *Cmp = L.getLatchCmpInst();
+  if (!Pred || !Cmp || !Cmp->isEquality())
+    return false;
+  auto *Br = cast<BranchInst>(Latch->getTerminator());
+  if (Br->getSuccessor(0) == Br->getSuccessor(1) ||
+      Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ) !=
+          L.getHeader())
+    return false;
+
+  Value *Next = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
+  if (!L.isLoopInvariant(Limit))
+    std::swap(Next, Limit);
+  Value *Counter;
+  const APInt *Mask;
+  if (!L.isLoopInvariant(Limit) ||
+      !match(Limit, m_c_And(m_Value(), m_APInt(Mask))) || !Mask->isMask() ||
+      Mask->ugt(Budget) || !match(Next, m_c_Add(m_Value(Counter), m_One())))
+    return false;
+  auto *Phi = dyn_cast<PHINode>(Counter);
+  if (!Phi || Phi->getParent() != L.getHeader() ||
+      Phi->getIncomingValueForBlock(Latch) != Next ||
+      !match(Phi->getIncomingValueForBlock(Pred), m_Zero()))
+    return false;
+
+  auto *Guard = dyn_cast<BranchInst>(Pred->getTerminator());
+  auto *Test = Guard && Guard->isConditional()
+                   ? dyn_cast<ICmpInst>(Guard->getCondition())
+                   : nullptr;
+  if (!Test || !Test->isEquality() ||
+      Guard->getSuccessor(0) == Guard->getSuccessor(1) ||
+      Guard->getSuccessor(Test->getPredicate() == ICmpInst::ICMP_EQ) !=
+          L.getHeader())
+    return false;
+  auto *C = dyn_cast<ConstantInt>(Test->getOperand(1));
+  Value *Tested = Test->getOperand(0);
+  if (!C || C->getType() != Limit->getType() ||
+      SE.getUnsignedRangeMax(SE.getSCEV(Tested)).ugt(*Mask))
+    return false;
+  // Both quantities are at most Mask. Knowing their difference modulo
+  // Mask+1 identifies the one tested value for which the target is zero.
+  Type *Low = IntegerType::get(Cmp->getContext(), Mask->popcount());
+  const SCEV *Diff =
+      SE.getMinusSCEV(SE.getTruncateOrZeroExtend(SE.getSCEV(Limit), Low),
+                      SE.getTruncateOrZeroExtend(SE.getSCEV(Tested), Low));
+  auto *D = dyn_cast<SCEVConstant>(Diff);
+  return D && C->getValue() == (-D->getAPInt()).zextOrTrunc(C->getBitWidth());
+}
+
+bool hasBoundedLoweredLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
+                           LazyValueInfo &LVI) {
+  if (!L.isInnermost())
+    return false;
+  uint64_t Budget = jeandle::getLoopStripMiningIter();
+  if (!Budget) {
+    if (getIntLoopAttribute(&L, jeandle::Metadata::LeafIntrinsicLoop) == 1 &&
+        jeandle::loopWithinPollBudget(L, A.SE))
+      return true;
+    int Limit = getIntLoopAttribute(&L, jeandle::Metadata::LongCountedInner);
+    if (Limit < 2 || Limit > INT32_MAX - 2)
+      return false;
+    Budget = Limit;
+    if (jeandle::backedgeCountProvablyLessThan(L, Budget, A.SE))
+      return true;
+  }
+  return hasBoundedRemainder(L, A.SE, Budget) ||
+         jeandle::hasBoundedBatchTripCount(L, A.SE, A.DT, A.Work) ||
+         isBoundedUnrolledLoop(L, A.LI, A.SE, A.DT, LVI, A.Work, Budget);
 }
 
 } // namespace
@@ -437,20 +609,17 @@ PreservedAnalyses SafepointCoverageVerifier::run(Function &F,
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
 
-  jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
+  auto *LVI = AfterLowering ? &AM.getResult<LazyValueAnalysis>(F) : nullptr;
+  jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work, LVI);
   bool Broken = false;
   for (Loop *L : LI.getLoopsInPreorder()) {
     SmallVector<BasicBlock *, 4> Latches;
     L->getLoopLatches(Latches);
-    bool Covered =
-        A.checkLoop(*L) && !Latches.empty() &&
-        (A.hasCoverage(*L) || A.isExempt(*L) ||
-         (AfterLowering &&
-          (coveredBefore(*L, Latches, Work) ||
-           hasPollingCounter(*L, DT, Work) ||
-           jeandle::hasBoundedBatchTripCount(*L, SE, DT, Work) ||
-           isBoundedUnrolledLoop(*L, LI, SE, DT,
-                                 AM.getResult<LazyValueAnalysis>(F), Work))));
+    bool Covered = A.checkLoop(*L) && !Latches.empty() &&
+                   (A.hasCoverage(*L) || A.isExempt(*L) ||
+                    (AfterLowering && (coveredBefore(*L, Latches, Work) ||
+                                       hasPollingCounter(*L, DT, Work) ||
+                                       hasBoundedLoweredLoop(*L, A, *LVI))));
 
     if (Work.exhausted())
       break;
