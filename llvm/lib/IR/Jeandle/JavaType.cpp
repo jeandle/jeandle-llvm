@@ -687,25 +687,37 @@ static JavaType getBaseJavaTypeLeaf(Value *V) {
     return {};
   }
 
-  // Load: check !java-klass metadata.
-  if (auto *LI = dyn_cast<LoadInst>(V)) {
-    if (MDNode *MD = LI->getMetadata(jeandle::Metadata::JavaKlass)) {
+  // Loads and atomic reference witnesses carry recovered !java-klass.
+  // Other instructions cannot acquire a type merely by carrying metadata.
+  bool IsAtomicWitness = false;
+  if (isJavaOopType(V->getType())) {
+    if (auto *RMW = dyn_cast<AtomicRMWInst>(V))
+      IsAtomicWitness = RMW->getOperation() == AtomicRMWInst::Xchg;
+    else if (auto *EV = dyn_cast<ExtractValueInst>(V))
+      IsAtomicWitness = EV->getNumIndices() == 1 && *EV->idx_begin() == 0 &&
+                        isa<AtomicCmpXchgInst>(EV->getAggregateOperand());
+  }
+  if (isa<LoadInst>(V) || IsAtomicWitness) {
+    auto *I = cast<Instruction>(V);
+    if (MDNode *MD = I->getMetadata(jeandle::Metadata::JavaKlass)) {
       if (MD->getNumOperands() >= 1) {
         if (auto *CMD = dyn_cast<ConstantAsMetadata>(MD->getOperand(0))) {
           if (auto *CI = dyn_cast<ConstantInt>(CMD->getValue())) {
             uintptr_t Klass = CI->getZExtValue();
             if (Klass != 0) {
               bool Exact =
-                  LI->getMetadata(jeandle::Metadata::JavaKlassExact) != nullptr;
+                  I->getMetadata(jeandle::Metadata::JavaKlassExact) != nullptr;
               return {Klass, Exact};
             }
           }
         }
       }
-      LLVM_DEBUG(dbgs() << "JavaType: malformed !java-klass metadata on " << *LI
+      LLVM_DEBUG(dbgs() << "JavaType: malformed !java-klass metadata on " << *I
                         << "\n");
     }
+  }
 
+  if (auto *LI = dyn_cast<LoadInst>(V)) {
     // Constant oop: the frontend emits a compile-time-known object reference
     // as an oop_handle_* global load WITHOUT !java-klass metadata. Recognize
     // the handle by name and query the oop's exact runtime klass via the VM.

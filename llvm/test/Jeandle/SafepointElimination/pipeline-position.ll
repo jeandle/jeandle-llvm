@@ -46,7 +46,7 @@
 ; CHECK-SAME: safepoint-poll-elimination<loop-deletion-prep>
 ; CHECK-SAME: java-operation-lower<phase=1>
 ; CHECK-SAME: expand-narrow-oop-cast
-; CHECK-SAME: rewrite-statepoints-for-gc
+; CHECK-SAME: function(lower-atomic-oops),rewrite-statepoints-for-gc
 ; CHECK-SAME: jeandle-narrow-oop-marker
 ; CHECK-SAME: java-operation-lower<phase=9>
 ; CHECK-SAME: java-operation-deletion
@@ -69,7 +69,7 @@
 ; VERIFY-SAME: java-operation-lower<phase=1>
 ; VERIFY-SAME: expand-narrow-oop-cast
 ; VERIFY-SAME: verify<jeandle-lowered-safepoint-coverage>
-; VERIFY-SAME: rewrite-statepoints-for-gc
+; VERIFY-SAME: function(lower-atomic-oops),rewrite-statepoints-for-gc
 ; VERIFY-SAME: jeandle-narrow-oop-marker
 ; VERIFY-SAME: java-operation-lower<phase=9>
 ; VERIFY-SAME: java-operation-deletion

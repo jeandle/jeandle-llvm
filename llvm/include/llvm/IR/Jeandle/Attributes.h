@@ -26,6 +26,11 @@ public:
 
   static constexpr const char *JavaAccessorMethod = "java-accessor-method";
 
+  /// Function contract: "none" promises no Java heap writes, including all
+  /// runtime callees. Heap reads and native/TLS/card/queue writes may occur.
+  /// This does not imply readonly, nosync, or absence of other side effects.
+  static constexpr const char *JavaHeapWrite = "jeandle-java-heap-write";
+
   /// Java type attributes attached to function parameters, function returns,
   /// and call/invoke returns.
   static constexpr const char *JavaKlass = "java-klass";

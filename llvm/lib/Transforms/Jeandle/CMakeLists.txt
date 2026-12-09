@@ -17,6 +17,7 @@ add_llvm_component_library(LLVMJeandleTransforms
   ExpandNarrowOopCast.cpp
   InsertGCBarriers.cpp
   InvariantTypeCheckOptimization.cpp
+  LowerAtomicOops.cpp
   JavaOperationDeletion.cpp
   JavaOperationLower.cpp
   JavaOpLengthFolding.cpp
