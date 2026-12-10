@@ -27,6 +27,7 @@
 #include "llvm/Transforms/Jeandle/JeandleInliner.h"
 #include "llvm/Transforms/Jeandle/JeandleNarrowOopMarker.h"
 #include "llvm/Transforms/Jeandle/LibmIdentityFolding.h"
+#include "llvm/Transforms/Jeandle/LockCoarsening.h"
 #include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
 #include "llvm/Transforms/Jeandle/NumericIntrinsicFolding.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
@@ -418,6 +419,10 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // unsigned length guard bounds execution to at most seven iterations.
   PM.addPass(createModuleToFunctionPassAdaptor(CharacterIntrinsicSpecialization(
       /*ExpandLargeArrays=*/false, /*ExpandDynamic=*/true)));
+  // Monitor JavaOps are still opaque here, after inlining, PEA, and Java-level
+  // cleanup have exposed adjacent regions, but before JavaOperationLower(1)
+  // expands each enter/exit into its fast/slow CFG.
+  PM.addPass(createModuleToFunctionPassAdaptor(LockCoarsening()));
   PM.addPass(JavaOperationLower(1));
   // TODO: Investigate aliasing, barrier memory effects and unroll costs that
   // inhibit field-load hoisting and profitable unrolling in cache setter loops.

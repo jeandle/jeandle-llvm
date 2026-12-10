@@ -165,6 +165,8 @@ add_llvm_component_library(LLVMAnalysis
   Jeandle/DeoptPoolPlanner.cpp
   Jeandle/JeandleAnalysisUtils.cpp
   Jeandle/JeandleRuntimeMemoryAA.cpp
+  Jeandle/LockAnalysis.cpp
+  Jeandle/MonitorAnalysis.cpp
   Jeandle/PartialEscape.cpp
   Jeandle/PartialEscapeAnalysis.cpp
   Jeandle/PartialEscapeUtils.cpp
