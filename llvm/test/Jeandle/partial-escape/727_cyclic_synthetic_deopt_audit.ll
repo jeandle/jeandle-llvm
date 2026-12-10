@@ -1,19 +1,18 @@
 ; RUN: opt -S -verify-each \
 ; RUN:   -passes="loop-simplify,require<partial-escape-analysis>,partial-escape-transform" \
-; RUN:   -jeandle-vm-callback-log=%S/Inputs/231_value_based_check_value_based.cblog \
 ; RUN:   %s | FileCheck %s
 
 ; Loop-header and latch Case C merges form a cyclic synthetic-source graph.
 ; The equality replacement is later dropped when %guard is rejected by the
-; value-based check, so the final deopt audit must walk through %pnext.  The
+; unmatched monitorexit, so the final deopt audit must walk through %next.object.  The
 ; walk must terminate on a visited ObjectID set, find both ordinary loop
 ; allocation leaves, and retry with those sites retained as real objects.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1
-    @jeandle.check_if_value_based(ptr addrspace(1))
+@held_monitor = external global ptr addrspace(1)
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @safepoint()
-declare void @observe(i1)
 declare i32 @__gxx_personality_v0(...)
 
 define void @cyclic_synthetic_deopt_audit(i32 %n)
@@ -60,9 +59,10 @@ exit:
   %same = icmp eq ptr addrspace(1) %guard, %next.object
   call void @safepoint()
       [ "deopt"(i32 99, i32 99, i64 10, i1 %same) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %guard)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %guard, ptr %lock)
   ret void
 
 unwind:
@@ -75,7 +75,7 @@ unwind:
 ; CHECK: %same = icmp eq ptr addrspace(1) %guard, %next.object
 ; CHECK: call void @safepoint()
 ; CHECK-SAME: i1 %same
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(
 ; CHECK-NOT: poison
 
 !java-method-compilation = !{}

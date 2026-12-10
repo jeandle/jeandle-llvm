@@ -10,13 +10,13 @@
 ; and the allocation that escapes only on %null.path.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1
-    @jeandle.check_if_value_based(ptr addrspace(1))
+@held_monitor = external global ptr addrspace(1)
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare hotspotcc void
     @jeandle.register_finalizer_if_needed(ptr addrspace(1))
 declare void @safepoint()
 declare void @escape(ptr addrspace(1))
-declare void @observe(i1)
 declare i32 @__gxx_personality_v0(...)
 
 define void @deopt_retry_before_cfg_proof()
@@ -51,9 +51,10 @@ nonnull.path:
 merge:
   call void @safepoint()
       [ "deopt"(i32 99, i32 99, i64 10, i1 %same) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %a)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
   ret void
 
 unwind:
@@ -89,9 +90,10 @@ body:
   %same = icmp eq ptr addrspace(1) %a, %b
   call void @safepoint()
       [ "deopt"(i32 99, i32 99, i64 10, i1 %same) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %a)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
   ret void
 
 unwind:
@@ -130,9 +132,10 @@ body:
   call hotspotcc void @jeandle.register_finalizer_if_needed(
       ptr addrspace(1) %receiver)
       [ "deopt"(i32 99, i32 99, i64 10, i1 %same) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %a)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
   ret void
 
 unwind:
@@ -142,7 +145,7 @@ unwind:
 
 ; CHECK-LABEL: define void @deleted_safepoint_has_no_obligation()
 ; The folded safepoint and its bundle disappear, so %b and %receiver remain
-; eliminable; only value-based %a survives.
+; eliminable; only the unmatched monitorexit receiver %a survives.
 ; CHECK-COUNT-1: invoke hotspotcc ptr addrspace(1) @jeandle.new_instance
 ; CHECK-NOT: jeandle.register_finalizer_if_needed
 ; CHECK-NOT: poison
@@ -173,9 +176,10 @@ merge:
   %same = icmp eq ptr addrspace(1) %a, %object
   call void @safepoint()
       [ "deopt"(i32 99, i32 99, i64 10, i1 %same) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %a)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
   ret void
 
 unwind:

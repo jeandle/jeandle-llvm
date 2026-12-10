@@ -73,6 +73,46 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
   return false;
 }
 
+Value *
+projectAllocationProperty(Value *Receiver, Type *PropertyTy,
+                          function_ref<Value *(CallBase *)> GetProperty) {
+  auto *Phi = dyn_cast<PHINode>(Receiver);
+  auto *Select = dyn_cast<SelectInst>(Receiver);
+  if (!Phi && !Select)
+    return nullptr;
+  if (Phi && (Phi->getParent()->isEHPad() || !Phi->getNumIncomingValues()))
+    return nullptr;
+
+  // Only SSA values flow over these edges. In particular, an allocation
+  // invoke need not be moved or speculated in order to read its operands.
+  SmallVector<Value *, 4> Properties;
+  unsigned N = Phi ? Phi->getNumIncomingValues() : 2;
+  for (unsigned I = 0; I != N; ++I) {
+    Value *Incoming =
+        Phi ? Phi->getIncomingValue(I) : Select->getOperand(I + 1);
+    auto *Allocation = dyn_cast<CallBase>(Incoming);
+    if (!Allocation || !jeandle::pea::isJeandleAllocation(Allocation))
+      return nullptr;
+    Value *Property = GetProperty(Allocation);
+    if (!Property || Property->getType() != PropertyTy)
+      return nullptr;
+    Properties.push_back(Property);
+  }
+
+  if (llvm::all_equal(Properties))
+    return Properties.front();
+  if (Select) {
+    IRBuilder<> B(Select);
+    return B.CreateSelect(Select->getCondition(), Properties[0], Properties[1],
+                          "allocation.property");
+  }
+  auto *Result = PHINode::Create(PropertyTy, N, "allocation.property",
+                                 Phi->getParent()->getFirstNonPHIIt());
+  for (unsigned I = 0; I != N; ++I)
+    Result->addIncoming(Properties[I], Phi->getIncomingBlock(I));
+  return Result;
+}
+
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
                       const DataLayout &DL, LazyValueInfo &LVI) {
   SimplifyQuery SQ(DL, &DT, nullptr, Query);

@@ -152,25 +152,12 @@ static llvm::cl::opt<bool> JeandlePEAEliminateLocks(
     llvm::cl::desc("PEA: eliminate balanced monitor enter/exit pairs on "
                    "virtual (non-escaping) receivers."));
 
-// Fold jeandle.copy pseudo calls whose destination resolves to a virtual
-// array (virtual-to-virtual entry transfer, or per-element typed loads from a
-// concrete source) instead of materializing both operands at the call. There
-// is no JDK-side switch; opt users and tests can disable the fold to isolate
-// regressions or attribute allocations.
+// Concrete destination stores use ArrayCopyLoadStoreMaxElem. Virtual fields
+// already have an array-length bound, while raw byte assembly has a separate
+// small budget for partial groups.
 static llvm::cl::opt<bool> JeandlePEAFoldCopy(
     "jeandle-pea-fold-copy", llvm::cl::init(true), llvm::cl::Hidden,
-    llvm::cl::desc("PEA: fold jeandle.copy pseudo calls with a virtual "
-                   "destination into field state instead of materializing."));
-
-// The copy fold has no element-count cap of its own: a folded destination is
-// a virtual array, so the transfer is already bounded by
-// -jeandle-pea-max-array-length (the analogue of Graal's
-// MaximumEscapeAnalysisArrayLength, which likewise imposes no separate
-// arraycopy-fold limit). The emitted per-element loads and materialization
-// replay stores form contiguous, ascending, same-type, naturally-aligned
-// unordered-atomic runs — the shape the auto-vectorizer widens once it
-// accepts unordered atomics — so per-element cost does not grow with the
-// array length the way a scalar-only emission would.
+    llvm::cl::desc("PEA: fold array copies on eligible virtual objects."));
 
 // Cascade other still-locked virtuals at materialization when the target uses
 // HotSpot's lightweight locking (LM_LIGHTWEIGHT requires strict lock nesting).
@@ -1090,11 +1077,11 @@ private:
   // FreshRetry path); distinct from the invalid-deopt sites in that the
   // current attempt is abandoned immediately once this is non-empty.
   SmallVector<CallBase *, 4> RetryVirtualizationAllocationSites;
-  // Hash folds can consume scalar aliases from other virtual objects. If
+  // Array hashes and comparisons can consume scalar aliases from other VOs. If
   // eligibility is revoked, rebuild the attempt rather than retain arithmetic
   // whose producing field PHI or replacement effect may be discarded. This
   // flag deliberately overapproximates folds rewound by a loop retry.
-  bool HasFoldedVectorizedHashCode = false;
+  bool HasFoldedScalarArrayComputation = false;
   // Reviving a concrete-source conversion must also discard scalar aliases
   // of its result: a second read of mutable source memory can differ.
   DenseSet<jeandle::ObjectID> ConcreteCharacterFoldDestinations;
@@ -2086,6 +2073,7 @@ private:
   // takes the generic escape path.
   bool processJavaOp(CallBase *CB);
   bool foldStringIntrinsic(CallBase *CB);
+  bool foldMemCmp(CallBase *CB);
   bool foldCharacterIntrinsic(CallBase *CB);
   bool stringArrayRange(jeandle::ObjectID ID, int64_t Start, int64_t Count,
                         bool UTF16, bool CharArray);
@@ -2097,11 +2085,11 @@ private:
                            std::optional<unsigned> MaxChar, bool PrefixResult);
   bool foldStringGetChar(CallBase *CB);
   bool foldVectorizedHashCode(CallBase *CB);
-  std::optional<jeandle::ObjectID> resolveStringArray(Value *V);
-  Value *readStringCell(jeandle::ObjectID ID, int64_t Offset, unsigned Bits,
-                        Instruction *InsertContext = nullptr,
-                        bool ValidateOnly = false);
-  Value *placeStringInstruction(Instruction *I, Instruction *InsertContext);
+  std::optional<jeandle::ObjectID> resolveVirtualArray(Value *V);
+  Value *readPrimitiveCell(jeandle::ObjectID ID, int64_t Offset, unsigned Bits,
+                           Instruction *InsertContext = nullptr,
+                           bool ValidateOnly = false);
+  Value *placeScalarInstruction(Instruction *I, Instruction *InsertContext);
   // Known non-escaping LLVM intrinsics (assume, lifetime/invariant
   // markers, debug, annotations, branch hints, ...) are no-ops for PEA;
   // launder/strip.invariant.group forward the argument's virtual alias.
@@ -2120,7 +2108,8 @@ private:
   bool foldLoadKlass(CallBase *CB);
   bool foldGetClass(CallBase *CB);
   bool foldCheckInstanceOf(CallBase *CB);
-  // Fold a jeandle.copy pseudo call whose destination is an eligible virtual
+  // Fold a validated short primitive arraycopy to a concrete destination,
+  // or a jeandle.copy pseudo call whose destination is an eligible virtual
   // array (Jeandle counterpart of Graal BasicArrayCopyNode::virtualize):
   // virtual-to-virtual copies transfer field-state entries (same-VO overlap
   // with destPos > srcPos transfers in reverse); a concrete source folds to
@@ -2128,6 +2117,8 @@ private:
   // checked read-only first; any failure returns false so the caller takes
   // the generic escape path (both operands materialize at the call).
   bool processCopyCall(CallBase *CB);
+  bool foldCopyToConcrete(CallBase *CB);
+  bool foldUnsafeCopyMemory(CallBase *CB);
   // Concrete-source leg of the clone-instance fold — the Jeandle counterpart
   // of Graal ObjectClone's concrete-instance path: enumerate the clone
   // klass's non-static fields via the GetCloneInstanceInfo callback (the
@@ -2213,6 +2204,8 @@ private:
   // value-based-class check, and finalizer registration. Each
   // returns true iff the op was folded or elided for a virtual receiver.
   bool foldArrayStoreCheck(CallBase *CB);
+  bool replaceWithKlassPredicate(CallBase *CB, StringRef Name, uintptr_t Klass,
+                                 unsigned DynamicOperand, jeandle::ObjectID ID);
   bool foldCheckIfValueBased(CallBase *CB);
   bool foldRegisterFinalizerIfNeeded(CallBase *CB);
   // Resolve the exact receiver's subtype relation to the queried klass:
@@ -2222,7 +2215,8 @@ private:
                                           uintptr_t SuperKlass);
   // Record a ReplaceCall effect substituting CB with Replacement (constant
   // or alias); ID owns the mutation for eligibility filtering.
-  void emitReplaceCall(CallBase *CB, Value *Replacement, jeandle::ObjectID ID);
+  jeandle::ReplaceCallEffect &emitReplaceCall(CallBase *CB, Value *Replacement,
+                                              jeandle::ObjectID ID);
   // PEA deopt support. Parse the complete safepoint bundle, combine durable
   // legacy descriptors with current virtual-object state, and publish one
   // immutable whole-pool rewrite. The pure planner owns reachability, pruning,
@@ -5003,13 +4997,8 @@ bool Analyzer::hasObservableIdentityUse(
           Operand = AC->getOperand(0);
         else if (auto *FI = dyn_cast<FreezeInst>(UI))
           Operand = FI->getOperand(0);
-        else if (auto *II = dyn_cast<IntrinsicInst>(UI)) {
-          Intrinsic::ID IID = II->getIntrinsicID();
-          if (IID == Intrinsic::launder_invariant_group ||
-              IID == Intrinsic::strip_invariant_group ||
-              IID == Intrinsic::ptr_annotation)
-            Operand = II->getArgOperand(0);
-        }
+        else if (auto *CB = dyn_cast<CallBase>(UI))
+          Operand = jeandle::pea::getIdentityCallOperand(CB);
         if (Operand == CaseCPhi || GroupCarriers.count(Operand)) {
           AliasID = ID;
         } else if (Operand) {
@@ -5057,12 +5046,8 @@ bool Analyzer::hasObservableIdentityUse(
       // not a promise to keep a virtual object live across PtrToIntInst.
       bool Traceable = isa<GEPOperator>(UI) || isa<BitCastOperator>(UI) ||
                        isa<AddrSpaceCastOperator>(UI) || isa<FreezeInst>(UI);
-      if (auto *II = dyn_cast<IntrinsicInst>(UI)) {
-        Intrinsic::ID IID = II->getIntrinsicID();
-        Traceable = IID == Intrinsic::launder_invariant_group ||
-                    IID == Intrinsic::strip_invariant_group ||
-                    IID == Intrinsic::ptr_annotation;
-      }
+      if (auto *CB = dyn_cast<CallBase>(UI))
+        Traceable = jeandle::pea::getIdentityCallOperand(CB);
       std::optional<int64_t> Offset = jeandle::pea::resolveFieldOffset(UI, DL);
       if (!Traceable || !Offset) {
         if (CrossedMerge.count(Current))
@@ -7292,8 +7277,9 @@ void Analyzer::processLoad(LoadInst *LI) {
 // JavaOp folding on virtual receivers.
 // ---------------------------------------------------------------------------
 
-void Analyzer::emitReplaceCall(CallBase *CB, Value *Replacement,
-                               jeandle::ObjectID ID) {
+jeandle::ReplaceCallEffect &Analyzer::emitReplaceCall(CallBase *CB,
+                                                      Value *Replacement,
+                                                      jeandle::ObjectID ID) {
   // PEA only folds Jeandle JavaOp intrinsics (CallInst/InvokeInst); every
   // caller is gated on an isJeandle* name predicate, which a CallBrInst
   // (inline-asm-with-goto, no called function) can never satisfy. Fail fast
@@ -7308,6 +7294,7 @@ void Analyzer::emitReplaceCall(CallBase *CB, Value *Replacement,
   E->Replacement = Replacement;
   E->SeqNo = Result.nextSeqNo();
   E->setMutationOwner(ID);
+  auto &Effect = *E;
   Result.addBlockEffect(std::move(E));
   // Scalar-alias non-void call values so downstream resolveVirtualRef queries
   // (e.g. another JavaOp later in the same block whose operand is the call
@@ -7315,6 +7302,7 @@ void Analyzer::emitReplaceCall(CallBase *CB, Value *Replacement,
   // null Replacement to request deletion only.
   if (Replacement)
     Aliases.addScalarAlias(CB, Replacement);
+  return Effect;
 }
 
 std::optional<bool> Analyzer::evalSubtypeRelation(uintptr_t SubKlass,
@@ -7441,23 +7429,8 @@ bool Analyzer::foldCheckInstanceOf(CallBase *CB) {
         jeandle::pea::VirtualIdentityMode::WholeObject);
     if (!Identity.isDefined() || Aliases.getVirtualAlias(Super))
       return false;
-    Function *Subtype =
-        F.getParent()->getFunction("jeandle.check_klass_subtype");
-    if (jeandle::getJavaTypeCheckKind(Subtype) !=
-            jeandle::JavaTypeCheckKind::KlassSubtype ||
-        Subtype->getCallingConv() != CB->getCallingConv() ||
-        !Subtype->doesNotThrow() ||
-        !Subtype->hasFnAttribute("gc-leaf-function"))
-      return false;
-
-    auto E = std::make_unique<jeandle::ReplaceCallEffect>();
-    E->Block = CB->getParent();
-    E->Target = CB;
-    E->KlassSubtype = VObj.Klass;
-    E->SeqNo = Result.nextSeqNo();
-    E->setMutationOwner(*BaseID);
-    Result.addBlockEffect(std::move(E));
-    return true;
+    return replaceWithKlassPredicate(CB, "jeandle.check_klass_subtype",
+                                     VObj.Klass, 0, *BaseID);
   }
   auto Folded = evalSubtypeRelation(VObj.Klass, SuperK);
   if (!Folded)
@@ -7655,154 +7628,134 @@ bool Analyzer::foldMonitorExit(CallBase *CB) {
   return true;
 }
 
-bool Analyzer::foldArrayStoreCheck(CallBase *CB) {
-  // jeandle.array_store_check(value, array). The op is read-only on the heap,
-  // so a virtual base is NOT an escape when the check is ELIDED (provably
-  // compatible / primitive element): the call is deleted, so no operand
-  // reference survives.
-  //
-  // CONTRACT: when the check SURVIVES (cannot be proven elidable) it needs
-  // real operands, so BOTH the array and any virtual value must materialize.
-  // Such paths return FALSE so the generic escape path
-  // (materializeAllVirtualOperands) handles every virtual operand. The only
-  // return-true paths are the elisions below, where the call is deleted and
-  // holds no surviving operand reference.
-  if (CB->arg_size() < 2)
-    return false; // malformed — let the generic path materialize any virtual.
-  auto ArrayID = jeandle::pea::resolveVirtualRef(CB->getArgOperand(1),
-                                                 CurrentState, Aliases, DL);
-  if (!ArrayID)
-    return false; // array not virtual — a virtual VALUE operand still escapes.
-  if (!Eligible.lookup(*ArrayID))
+bool Analyzer::replaceWithKlassPredicate(CallBase *CB, StringRef Name,
+                                         uintptr_t Klass,
+                                         unsigned DynamicOperand,
+                                         jeandle::ObjectID ID) {
+  if (!isa<CallInst>(CB) || CB->isMustTailCall() || CB->hasOperandBundles())
     return false;
-  jeandle::VirtualObject &ArrayObj = *Result.VirtualObjects[*ArrayID];
-
-  const jeandle::VMCallbacks *VMCB = jeandle::getVMCallbacks();
-  if (!VMCB || !VMCB->ArrayElementKlass)
-    return false; // cannot prove elidable — survive + materialize.
-  if (ArrayObj.Klass == 0)
+  Function *Helper = F.getParent()->getFunction(Name);
+  Type *KlassTy =
+      PointerType::get(F.getContext(), jeandle::AddrSpace::CHeapAddrSpace);
+  FunctionType *Expected = FunctionType::get(
+      CB->getType(), {KlassTy, CB->getArgOperand(DynamicOperand)->getType()},
+      false);
+  if (!Helper || Helper->getFunctionType() != Expected ||
+      Helper->getCallingConv() != CB->getCallingConv() ||
+      !Helper->doesNotThrow() || !Helper->hasFnAttribute("gc-leaf-function"))
     return false;
 
-  uintptr_t ElementKlass = VMCB->ArrayElementKlass(ArrayObj.Klass);
-  if (ElementKlass == 0) {
-    // Primitive (type-array) element: array_store_check is a no-op on
-    // primitive arrays (no covariant store check for primitives). Elide to
-    // true. A primitive array's value is a primitive, never a virtual object,
-    // and the elision deletes the call, so no operand reference survives.
-    Constant *True = ConstantInt::getTrue(CB->getType());
-    emitReplaceCall(CB, True, *ArrayID);
-    return true;
-  }
-
-  // Object[] element: compare the value's klass against the element klass.
-  Value *Val = CB->getArgOperand(0);
-  // A null value can be stored into any Object[] — elide the check. Eliding
-  // deletes the call, so the null operand survives nowhere.
-  if (isa<ConstantPointerNull>(Val)) {
-    Constant *True = ConstantInt::getTrue(CB->getType());
-    emitReplaceCall(CB, True, *ArrayID);
-    return true;
-  }
-  uintptr_t ValueKlass = 0;
-  if (auto ValueID =
-          jeandle::pea::resolveVirtualRef(Val, CurrentState, Aliases, DL)) {
-    if (!Eligible.lookup(*ValueID))
+  // The allocation already records its own Klass. A component discovered
+  // through VM metadata must be recorded before embedding it in an nmethod.
+  if (Klass != Result.VirtualObjects[ID]->Klass) {
+    const auto *VM = jeandle::getVMCallbacks();
+    Klass = VM && VM->GetKlassConstant ? VM->GetKlassConstant(Klass) : 0;
+    if (!Klass)
       return false;
-    // Virtual values carry an exact, concrete klass.
-    ValueKlass = Result.VirtualObjects[*ValueID]->Klass;
-  } else {
-    // Fall back to attribute / metadata sharpening for non-virtual values.
-    // Context-insensitive query: no dominator tree and no context, so the
-    // edge-semantics engine does not run and the oracle is unused.
-    jeandle::JavaType JT = jeandle::getJavaType(Val, nullptr, nullptr, nullptr);
-    ValueKlass = JT.Klass;
   }
 
-  if (ValueKlass == 0) {
-    // Every Java reference is assignable to java.lang.Object. This is the one
-    // reference-array case that does not require klass information for the
-    // stored value.
-    if (VMCB->IsObjectKlass && VMCB->IsObjectKlass(ElementKlass)) {
-      Constant *True = ConstantInt::getTrue(CB->getType());
-      emitReplaceCall(CB, True, *ArrayID);
-      return true;
-    }
-    return false; // unknown value klass — cannot prove elidable.
+  auto E = std::make_unique<jeandle::ReplaceCallEffect>();
+  E->Block = CB->getParent();
+  E->Target = CB;
+  E->KlassPredicate = Helper;
+  E->ConstantKlass = Klass;
+  E->DynamicOperand = DynamicOperand;
+  E->SeqNo = Result.nextSeqNo();
+  E->setMutationOwner(ID);
+  Result.addBlockEffect(std::move(E));
+  return true;
+}
+
+bool Analyzer::foldArrayStoreCheck(CallBase *CB) {
+  using namespace jeandle::pea;
+  if (CB->arg_size() != 2 || !CB->getType()->isIntegerTy(1) ||
+      CB->getFunctionType() != CB->getCalledFunction()->getFunctionType() ||
+      CB->getCallingConv() != CB->getCalledFunction()->getCallingConv() ||
+      CB->isMustTailCall() || CB->hasOperandBundles())
+    return false;
+  Value *Val = CB->getArgOperand(0);
+  Value *Array = CB->getArgOperand(1);
+  if (!jeandle::isWideOopType(Val->getType()) ||
+      !jeandle::isWideOopType(Array->getType()))
+    return false;
+  auto ArrayID = resolveVirtualRef(Array, CurrentState, Aliases, DL);
+  auto ValueID = resolveVirtualRef(Val, CurrentState, Aliases, DL);
+  auto IsWhole = [&](Value *V, jeandle::ObjectID ID) {
+    auto Identity = resolveVirtualIdentity(V, CurrentState, Aliases, DL,
+                                           VirtualIdentityMode::WholeObject);
+    return Identity.isDefined() && Identity.getObjectID() == ID &&
+           Eligible.lookup(ID);
+  };
+  if ((ValueID && !IsWhole(Val, *ValueID)) ||
+      (ArrayID && !IsWhole(Array, *ArrayID)))
+    return false;
+
+  if (!ArrayID) {
+    // The store itself will publish the value on success. The preceding
+    // predicate needs only its exact class, even on the failure path.
+    return ValueID && replaceWithKlassPredicate(
+                          CB, "jeandle.check_array_component",
+                          Result.VirtualObjects[*ValueID]->Klass, 1, *ValueID);
   }
-
-  auto Folded = evalSubtypeRelation(ValueKlass, ElementKlass);
-  if (!Folded)
-    return false; // indeterminate subtype — cannot prove elidable.
-
-  if (*Folded) {
-    // Provably compatible — elide. The value does not escape through the
-    // (deleted) check.
-    Constant *True = ConstantInt::getTrue(CB->getType());
-    emitReplaceCall(CB, True, *ArrayID);
+  const auto &ArrayObj = *Result.VirtualObjects[*ArrayID];
+  const auto *VM = jeandle::getVMCallbacks();
+  if (!ArrayObj.isArray() || !VM || !VM->ArrayElementKlass)
+    return false;
+  uintptr_t Element = VM->ArrayElementKlass(ArrayObj.Klass);
+  auto Fold = [&](bool Result) {
+    emitReplaceCall(CB, ConstantInt::get(CB->getType(), Result), *ArrayID);
     return true;
+  };
+  if (isa<ConstantPointerNull>(Val))
+    return Fold(true);
+  if (!Element)
+    return hasPrimitiveArrayGroups(ArrayObj) && Fold(true);
+
+  jeandle::JavaType JT;
+  if (ValueID) {
+    JT.Klass = Result.VirtualObjects[*ValueID]->Klass;
+    JT.Exact = true;
+  } else {
+    JT = jeandle::getJavaType(Val, &DT, CB, IsNullEdge);
   }
-  // Provably incompatible: at runtime this throws ArrayStoreException. The
-  // surviving check must inspect the real value and array klass — materialize
-  // both (return false -> generic escape path).
-  return false;
+  if (JT.Interfaces.contains(Element))
+    return Fold(true);
+  if (JT.isKnown()) {
+    auto Compatible = evalSubtypeRelation(JT.Klass, Element);
+    if (Compatible && *Compatible)
+      return Fold(true);
+    // Type facts constrain non-null values. Null succeeds even when the
+    // static class and the component class are disjoint.
+    if (Compatible && JT.Exact &&
+        (ValueID || isKnownNonZero(Val, SimplifyQuery(DL, &DT, nullptr, CB))))
+      return Fold(false);
+  } else if (VM->IsObjectKlass && VM->IsObjectKlass(Element)) {
+    return Fold(true);
+  }
+  // A replacement must never retain another still-virtual operand.
+  return !ValueID &&
+         replaceWithKlassPredicate(CB, "jeandle.check_nullable_value", Element,
+                                   0, *ArrayID);
 }
 
 bool Analyzer::foldCheckIfValueBased(CallBase *CB) {
-  // jeandle.check_if_value_based(oop) -> i1.  Java emits this around
-  // monitorenter on receivers whose static type could be a value-based class
-  // (e.g. java.lang.Long), so that the runtime raises a
-  // DiagnoseSyncOnValueBasedClasses warning when the dynamic klass is in fact
-  // value-based.
-  //
-  // Fold logic: if the exact runtime class is known, the check collapses to
-  // a compile-time constant. For a VIRTUAL receiver:
-  //
-  //   * VObj.Klass unknown (0)              -> bail (keep the call, virtual
-  //                                            will materialize via the
-  //                                            generic escape path).
-  //   * IsValueBased(VObj.Klass) == true    -> force materialize. The runtime
-  //                                            warning MUST observe a real
-  //                                            oop; eliding it would change
-  //                                            user-visible semantics.
-  //   * IsValueBased(VObj.Klass) == false   -> elide the call (constant false).
-  //                                            The virtual receiver is
-  //                                            provably NOT value-based.
-  if (CB->arg_size() < 1)
+  using namespace jeandle::pea;
+  if (CB->arg_size() != 1 || !CB->getType()->isIntegerTy(1))
     return false;
-  auto BaseID = jeandle::pea::resolveVirtualRef(CB->getArgOperand(0),
-                                                CurrentState, Aliases, DL);
-  if (!BaseID)
+  auto Identity =
+      resolveVirtualIdentity(CB->getArgOperand(0), CurrentState, Aliases, DL,
+                             VirtualIdentityMode::WholeObject);
+  if (!Identity.isDefined() || !Eligible.lookup(Identity.getObjectID()))
     return false;
-  if (!Eligible.lookup(*BaseID))
+  auto ID = Identity.getObjectID();
+  uintptr_t Klass = Result.VirtualObjects[ID]->Klass;
+  const auto *VM = jeandle::getVMCallbacks();
+  if (!Klass || !VM || !VM->IsValueBased)
     return false;
-  jeandle::VirtualObject &VObj = *Result.VirtualObjects[*BaseID];
-  if (VObj.Klass == 0) {
-    // Klass unknown — cannot prove either direction. Fall through to the
-    // generic-escape path so the virtual gets materialized and the original
-    // runtime check survives on a real oop.
-    return false;
-  }
-  const jeandle::VMCallbacks *VMCB = jeandle::getVMCallbacks();
-  if (!VMCB || !VMCB->IsValueBased) {
-    // No callback registered (offline tests without a callback log). Bail
-    // conservatively so the virtual materializes.
-    return false;
-  }
-  if (VMCB->IsValueBased(VObj.Klass)) {
-    // The dynamic klass IS value-based: HotSpot's runtime warning hook for
-    // DiagnoseSyncOnValueBasedClasses must observe a real oop. Drop this
-    // virtual's eligibility — commit() will discard every recorded effect
-    // for it and the original allocation + check call stay in IR, where
-    // the call ends up operating on the materialized pointer. Matches the
-    // foldArrayStoreCheck "unknown value klass" conservative path.
-    markIneligible(*BaseID);
-    return true;
-  }
-  // Provably non-value-based: fold the check to false. The query against
-  // an exact (virtualized) klass that does not carry the ValueBased marker
-  // canonicalizes to false.
-  Constant *False = ConstantInt::getFalse(CB->getType());
-  emitReplaceCall(CB, False, *BaseID);
+  // Only the diagnostic slow call needs the real lock object. Keep its
+  // original call, bytecode position and frame state.
+  emitReplaceCall(CB, ConstantInt::get(CB->getType(), VM->IsValueBased(Klass)),
+                  ID);
   return true;
 }
 
@@ -7889,11 +7842,7 @@ bool Analyzer::processIntrinsic(IntrinsicInst *II) {
   //   launder/strip.invariant.group: opaque identity barrier.
   //   ptr.annotation: returns the annotated pointer verbatim (NOT void — the
   //   var.annotation variant is the void one, handled above).
-  switch (II->getIntrinsicID()) {
-  case Intrinsic::launder_invariant_group:
-  case Intrinsic::strip_invariant_group:
-  case Intrinsic::ptr_annotation: {
-    Value *Arg = II->getArgOperand(0);
+  if (Value *Arg = jeandle::pea::getIdentityCallOperand(II)) {
     if (auto BaseID =
             jeandle::pea::resolveVirtualRef(Arg, CurrentState, Aliases, DL)) {
       auto WholeIdentity = jeandle::pea::resolveVirtualIdentity(
@@ -7902,12 +7851,8 @@ bool Analyzer::processIntrinsic(IntrinsicInst *II) {
       Aliases.addVirtualAlias(II, *BaseID,
                               /*IsWholeObject=*/WholeIdentity.isDefined());
     }
-    // Whether or not the arg resolved, the call has no PEA escape effect.
-    return true;
   }
-  default:
-    return true;
-  }
+  return true;
 }
 
 bool Analyzer::foldICmpEquality(ICmpInst *ICmp) {
@@ -8025,11 +7970,11 @@ bool Analyzer::foldICmpEquality(ICmpInst *ICmp) {
   return true;
 }
 
-std::optional<jeandle::ObjectID> Analyzer::resolveStringArray(Value *V) {
+std::optional<jeandle::ObjectID> Analyzer::resolveVirtualArray(Value *V) {
   using namespace jeandle;
   using namespace jeandle::pea;
   // The general identity resolver permits poison merge arms as wildcards.
-  // A string content proof requires every explicit carrier arm to denote
+  // An array content proof requires every explicit carrier arm to denote
   // defined input; in particular freeze must not supply that proof.
   SmallVector<Value *, 8> Worklist(1, V);
   SmallPtrSet<Value *, 16> Seen;
@@ -8063,7 +8008,7 @@ std::optional<jeandle::ObjectID> Analyzer::resolveStringArray(Value *V) {
   return ID;
 }
 
-Value *Analyzer::placeStringInstruction(Instruction *I,
+Value *Analyzer::placeScalarInstruction(Instruction *I,
                                         Instruction *InsertContext) {
   I->setDebugLoc(InsertContext->getDebugLoc());
   Result.OwnedInsts.emplace_back(I);
@@ -8076,9 +8021,9 @@ Value *Analyzer::placeStringInstruction(Instruction *I,
   return I;
 }
 
-Value *Analyzer::readStringCell(jeandle::ObjectID ID, int64_t Offset,
-                                unsigned Bits, Instruction *InsertContext,
-                                bool ValidateOnly) {
+Value *Analyzer::readPrimitiveCell(jeandle::ObjectID ID, int64_t Offset,
+                                   unsigned Bits, Instruction *InsertContext,
+                                   bool ValidateOnly) {
   using namespace jeandle;
   const VirtualObject &VO = *Result.VirtualObjects[ID];
   Type *Ty = Type::getIntNTy(F.getContext(), Bits);
@@ -8109,7 +8054,7 @@ Value *Analyzer::readStringCell(jeandle::ObjectID ID, int64_t Offset,
                          ? (Offset - Field.Offset) * 8
                          : (Field.Offset + Field.ByteSize - Offset) * 8 - Bits;
     // Constant-only consumers must not leave speculative instructions when
-    // a later cell prevents folding the String operation.
+    // a later cell prevents folding the operation.
     if (auto *C = dyn_cast<Constant>(V)) {
       Constant *Part =
           ConstantFoldCastOperand(Instruction::BitCast, C, GroupTy, DL);
@@ -8134,16 +8079,20 @@ Value *Analyzer::readStringCell(jeandle::ObjectID ID, int64_t Offset,
     if (ValidateOnly)
       return V;
     observeFieldDefinition(ID, Field.Offset, FieldDefinitions);
+    // A vector store defines each lane independently. Freeze before packing
+    // so poison in a different lane cannot poison the requested bytes.
+    if (V->getType()->isVectorTy() && !isGuaranteedNotToBeUndefOrPoison(V))
+      V = placeScalarInstruction(new FreezeInst(V, "cell.lanes"), InsertContext);
     if (V->getType() != GroupTy)
-      V = placeStringInstruction(new BitCastInst(V, GroupTy, "string.bits"),
+      V = placeScalarInstruction(new BitCastInst(V, GroupTy, "string.bits"),
                                  InsertContext);
     if (Shift)
-      V = placeStringInstruction(
+      V = placeScalarInstruction(
           BinaryOperator::CreateLShr(V, ConstantInt::get(GroupTy, Shift),
                                      "string.cell.shift"),
           InsertContext);
     if (GroupBits != Bits)
-      V = placeStringInstruction(new TruncInst(V, Ty, "string.cell"),
+      V = placeScalarInstruction(new TruncInst(V, Ty, "string.cell"),
                                  InsertContext);
     return V;
   }
@@ -8154,7 +8103,7 @@ bool Analyzer::foldStringGetChar(CallBase *CB) {
   using namespace jeandle;
   if (!isStringGetChar(*CB))
     return false;
-  auto ID = resolveStringArray(CB->getArgOperand(0));
+  auto ID = resolveVirtualArray(CB->getArgOperand(0));
   if (!ID)
     return false;
   Value *Index = CB->getArgOperand(1);
@@ -8172,10 +8121,10 @@ bool Analyzer::foldStringGetChar(CallBase *CB) {
   auto Offset = pea::checkedArrayElementOffset(VO.ArrayBaseOffset, *N, 2);
   if (!Offset || !pea::isUsableFieldOffset(*Offset))
     return false;
-  Value *Word = readStringCell(*ID, *Offset, 16, CB);
+  Value *Word = readPrimitiveCell(*ID, *Offset, 16, CB);
   if (!Word) {
-    Value *First = readStringCell(*ID, *Offset, 8, CB);
-    Value *Second = readStringCell(*ID, *Offset + 1, 8, CB);
+    Value *First = readPrimitiveCell(*ID, *Offset, 8, CB);
+    Value *Second = readPrimitiveCell(*ID, *Offset + 1, 8, CB);
     if (!First || !Second)
       return false;
     // Only virtual byte cells participate. Keep both reaching definitions
@@ -8226,10 +8175,10 @@ Value *Analyzer::readStringElement(jeandle::ObjectID ID, int64_t Index,
   using namespace jeandle;
   const VirtualObject &VO = *Result.VirtualObjects[ID];
   int64_t Offset = VO.ArrayBaseOffset + Index * (UTF16 ? 2 : 1);
-  Value *Lo = readStringCell(ID, Offset, CharArray ? 16 : 8);
+  Value *Lo = readPrimitiveCell(ID, Offset, CharArray ? 16 : 8);
   if (!Lo || !UTF16 || CharArray)
     return Lo;
-  Value *Hi = readStringCell(ID, Offset + 1, 8);
+  Value *Hi = readPrimitiveCell(ID, Offset + 1, 8);
   auto *L = dyn_cast_or_null<ConstantInt>(Lo);
   auto *H = dyn_cast_or_null<ConstantInt>(Hi);
   if (!L || !H)
@@ -8238,6 +8187,130 @@ Value *Analyzer::readStringElement(jeandle::ObjectID ID, int64_t Index,
                    ? L->getZExtValue() | (H->getZExtValue() << 8)
                    : (L->getZExtValue() << 8) | H->getZExtValue();
   return ConstantInt::get(Type::getInt16Ty(F.getContext()), V);
+}
+
+// jeandle.memcmp compares two payload addresses and returns exactly 0 or 1.
+// The frontend has already performed the Java null and length checks.
+bool Analyzer::foldMemCmp(CallBase *CB) {
+  using namespace jeandle;
+  using namespace jeandle::pea;
+  const Function *Callee = CB->getCalledFunction();
+  FunctionType *FT = CB->getFunctionType();
+  Type *HeapPtr =
+      PointerType::get(F.getContext(), AddrSpace::JavaHeapAddrSpace);
+  if (!Callee || FT != Callee->getFunctionType() || FT->isVarArg() ||
+      FT->getNumParams() != 3 || !FT->getReturnType()->isIntegerTy(32) ||
+      FT->getParamType(0) != HeapPtr || FT->getParamType(1) != HeapPtr ||
+      !FT->getParamType(2)->isIntegerTy(64) ||
+      CB->getCallingConv() != CallingConv::Hotspot_JIT ||
+      Callee->getCallingConv() != CallingConv::Hotspot_JIT ||
+      CB->hasOperandBundles() || isa<CallBrInst>(CB) || CB->isMustTailCall())
+    return false;
+
+  Value *Length = CB->getArgOperand(2);
+  while (Value *Alias = Aliases.getScalarAlias(Length))
+    Length = Alias;
+  auto *N = dyn_cast<ConstantInt>(Length);
+  // Two overlapping loads of at most eight bytes must cover the window.
+  constexpr unsigned MaxCompareBytes = 16;
+  if (!N || N->getValue().ugt(MaxCompareBytes))
+    return false;
+  unsigned Count = N->getZExtValue();
+  std::optional<ObjectID> IDs[2];
+  int64_t Offsets[2] = {};
+  for (unsigned Side = 0; Side < 2; ++Side) {
+    Value *Ptr = CB->getArgOperand(Side);
+    if (!Count) {
+      // Even a symbolic GEP is usable: neither pointer is dereferenced.
+      IDs[Side] = resolveVirtualRef(Ptr, CurrentState, Aliases, DL);
+      if (IDs[Side] && !Eligible.lookup(*IDs[Side]))
+        return false;
+      continue;
+    }
+    APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+    Value *Base = Ptr;
+    while (auto *GEP = dyn_cast<GEPOperator>(Base)) {
+      if (!GEP->accumulateConstantOffset(DL, Offset))
+        return false;
+      Base = GEP->getPointerOperand();
+    }
+    IDs[Side] = resolveVirtualArray(Base);
+    if (!IDs[Side]) {
+      // Only a genuinely concrete operand may feed a load. Unknown PHIs or
+      // derived pointers could still hide an allocation with eliminated stores.
+      if (!isa<Argument, LoadInst, CallBase>(Base) ||
+          Aliases.getScalarAlias(Base) ||
+          resolveVirtualRef(Base, CurrentState, Aliases, DL))
+        return false;
+      continue;
+    }
+    const VirtualObject &VO = *Result.VirtualObjects[*IDs[Side]];
+    JBasicType Kind = elementTypeForArrayKlass(VO.Klass);
+    auto Start = Offset.trySExtValue();
+    auto End = checkedArrayElementOffset(VO.ArrayBaseOffset, VO.ArrayLength,
+                                         VO.ArrayIndexScale);
+    if ((Kind != JBasicType::Byte && Kind != JBasicType::Char) ||
+        !VO.ArrayElementType || !Start || !End || *Start < VO.ArrayBaseOffset ||
+        *Start > *End - Count)
+      return false;
+    Offsets[Side] = *Start;
+    for (unsigned I = 0; I < Count; ++I)
+      if (!readPrimitiveCell(*IDs[Side], *Start + I, 8, nullptr,
+                             /*ValidateOnly=*/true))
+        return false;
+  }
+  if (!IDs[0] && !IDs[1])
+    return false;
+  unsigned VirtualSide = IDs[0] ? 0 : 1;
+  ObjectID Owner = *IDs[VirtualSide];
+  if (IDs[0] && IDs[1] && *IDs[0] != *IDs[1])
+    MemoryFoldVirtualSources.emplace_back(*IDs[1], Owner);
+
+  IRBuilder<ConstantFolder, IRBuilderCallbackInserter> B(
+      F.getContext(), ConstantFolder(),
+      IRBuilderCallbackInserter(
+          [&](Instruction *I) { placeScalarInstruction(I, CB); }));
+  Value *Same = B.getTrue();
+  auto Read = [&](unsigned Side, unsigned I) {
+    return readPrimitiveCell(*IDs[Side], Offsets[Side] + I, 8, CB);
+  };
+  if (IDs[0] && IDs[1]) {
+    for (unsigned I = 0; I < Count; ++I) {
+      Value *L = Read(0, I), *R = Read(1, I);
+      if (L != R)
+        Same = B.CreateLogicalAnd(Same, B.CreateICmpEQ(L, R));
+    }
+  } else if (Count) {
+    // Mirror the kernel's unaligned first and (possibly overlapping) last
+    // loads. When the first word differs, the tail may be unreadable. Reuse
+    // the first address on that path so no additional range is dereferenced.
+    Value *Real = CB->getArgOperand(1 - VirtualSide);
+    unsigned Width = llvm::bit_floor(std::min(Count, 8u));
+    Type *WordTy = B.getIntNTy(Width * 8);
+    auto CompareWord = [&](unsigned Start, Value *Addr) {
+      Value *Word = ConstantInt::get(WordTy, 0);
+      for (unsigned J = 0; J < Width; ++J) {
+        unsigned Lane = DL.isLittleEndian() ? J : Width - J - 1;
+        Value *Byte = B.CreateZExt(Read(VirtualSide, Start + J), WordTy);
+        Word = B.CreateOr(Word, B.CreateShl(Byte, Lane * 8));
+      }
+      return B.CreateICmpEQ(Word, B.CreateAlignedLoad(WordTy, Addr, Align(1)));
+    };
+    Same = CompareWord(0, Real);
+    if (Count > Width) {
+      unsigned Tail = Count - Width;
+      Value *TailAddr = B.CreateGEP(B.getInt8Ty(), Real, B.getInt64(Tail));
+      Value *Addr = B.CreateSelect(Same, TailAddr, Real);
+      // The original kernel does not observe a poison tail after a mismatch.
+      Same = B.CreateLogicalAnd(Same, CompareWord(Tail, Addr));
+    }
+  }
+  for (auto ID : IDs)
+    if (ID && Count)
+      observeFieldDefinitions(*ID, FieldDefinitions);
+  emitReplaceCall(CB, B.CreateZExt(B.CreateNot(Same), B.getInt32Ty()), Owner);
+  HasFoldedScalarArrayComputation = true;
+  return true;
 }
 
 bool Analyzer::foldStringIntrinsic(CallBase *CB) {
@@ -8253,10 +8326,10 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
       V = Alias;
     return stringConstantInt(V);
   };
-  auto Left = resolveStringArray(A(0));
+  auto Left = resolveVirtualArray(A(0));
   bool Eq = Op->Kind == StringIntrinsicKind::Equals;
   bool Char = Op->Kind == StringIntrinsicKind::IndexOfChar;
-  auto Right = Char ? Left : resolveStringArray(A(Eq ? 1 : 2));
+  auto Right = Char ? Left : resolveVirtualArray(A(Eq ? 1 : 2));
   // A surviving op must materialize every participating virtual, including
   // operands hidden by pointer carriers. The caller owns that fallback.
   if (!Left || !Right)
@@ -8306,15 +8379,19 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
       return Finish(Eq ? 1 : LC - RC, *Left);
     if (Count > StringScalarLimit)
       return false;
+    bool Unknown = false;
     for (int64_t I = 0; I < Count; ++I) {
       auto D = Difference(readStringElement(*Left, I, LU),
                           readStringElement(*Right, I, RU));
-      if (!D)
-        return false;
-      if (*D)
+      if (!D) {
+        if (!Eq)
+          return false;
+        Unknown = true;
+      } else if (*D) {
         return Finish(Eq ? 0 : *D, *Left);
+      }
     }
-    return Finish(Eq ? 1 : LC - RC, *Left);
+    return !Unknown && Finish(Eq ? 1 : LC - RC, *Left);
   }
   if (Char) {
     if (!N(1) || !N(2) || !N(3) || *N(3) < *N(2) ||
@@ -8419,13 +8496,13 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
     }
     bool BytePair = false;
     std::optional<unsigned> ConstantChar;
-    Value *Cell = readStringCell(*Left, Offset, SrcBits, nullptr,
-                                 /*ValidateOnly=*/true);
+    Value *Cell = readPrimitiveCell(*Left, Offset, SrcBits, nullptr,
+                                    /*ValidateOnly=*/true);
     if (!Cell) {
       if (!SrcUTF16 || SrcChar)
         return false;
-      Value *First = readStringCell(*Left, Offset, 8, nullptr, true);
-      Value *Second = readStringCell(*Left, Offset + 1, 8, nullptr, true);
+      Value *First = readPrimitiveCell(*Left, Offset, 8, nullptr, true);
+      Value *Second = readPrimitiveCell(*Left, Offset + 1, 8, nullptr, true);
       if (!First || !Second)
         return false;
       auto *L = dyn_cast<ConstantInt>(DL.isLittleEndian() ? First : Second);
@@ -8526,7 +8603,7 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
   IRBuilder<ConstantFolder, IRBuilderCallbackInserter> B(
       F.getContext(), ConstantFolder(),
       IRBuilderCallbackInserter(
-          [&](Instruction *I) { placeStringInstruction(I, CB); }));
+          [&](Instruction *I) { placeScalarInstruction(I, CB); }));
   SmallVector<Value *, 32> Values;
   SmallVector<Value *, 32> OldValues;
   for (const GroupWrite &G : Groups) {
@@ -8555,12 +8632,12 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
       C = getOrCreateCopyElementSemanticLoad(
           CB, CB->getArgOperand(0), B.getIntNTy(SrcBits), Read.Offset, 0);
     } else if (!Read.BytePair) {
-      C = readStringCell(*Left, Read.Offset, SrcBits, CB);
+      C = readPrimitiveCell(*Left, Read.Offset, SrcBits, CB);
     } else {
       // Match byte stores used to initialize UTF16 arrays so ordinary GVN
       // can forward their values even when the source itself is concrete.
       auto Byte = [&](int64_t Offset) {
-        return Left ? readStringCell(*Left, Offset, 8, CB)
+        return Left ? readPrimitiveCell(*Left, Offset, 8, CB)
                     : getOrCreateCopyElementSemanticLoad(
                           CB, CB->getArgOperand(0), B.getInt8Ty(), Offset, 0);
       };
@@ -8674,9 +8751,9 @@ bool Analyzer::foldCharacterIntrinsic(CallBase *CB) {
   auto Op = decodeCharacterIntrinsic(*CB);
   if (!Op || CB->hasOperandBundles())
     return false;
-  auto Left = resolveStringArray(CB->getArgOperand(0));
+  auto Left = resolveVirtualArray(CB->getArgOperand(0));
   if (!Op->Scan) {
-    auto Right = resolveStringArray(CB->getArgOperand(2));
+    auto Right = resolveVirtualArray(CB->getArgOperand(2));
     if (!Right)
       return false;
     if (!Left && (!pea::hasNonEscapingLocalArray(
@@ -8728,7 +8805,7 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   auto BasicType = decodeVectorizedHashCode(*CB);
   if (!BasicType || CB->hasOperandBundles())
     return false;
-  auto ID = resolveStringArray(CB->getArgOperand(0));
+  auto ID = resolveVirtualArray(CB->getArgOperand(0));
   if (!ID)
     return false;
   auto N = [&](unsigned I) -> std::optional<int64_t> {
@@ -8746,7 +8823,7 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   // needs no layout match, in-range proof, or constant from index.
   if (Length && *Length <= 0) {
     emitReplaceCall(CB, Initial, *ID);
-    HasFoldedVectorizedHashCode = true;
+    HasFoldedScalarArrayComputation = true;
     return true;
   }
   auto From = N(1);
@@ -8831,7 +8908,7 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   SmallVector<CellRead, 16> Reads;
   const int64_t ElementScale = Ly == Layout::Utf16Pairs ? 2 : Scale;
   auto CanRead = [&](int64_t Offset, unsigned Bits) {
-    return readStringCell(*ID, Offset, Bits, nullptr, /*ValidateOnly=*/true);
+    return readPrimitiveCell(*ID, Offset, Bits, nullptr, /*ValidateOnly=*/true);
   };
   for (int64_t I = 0; I < *Length; ++I) {
     auto Offset =
@@ -8854,7 +8931,7 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   // All reads have succeeded. From here the fold cannot fail, so placing
   // packed extraction and arithmetic effects is safe.
   Type *I32 = Type::getInt32Ty(F.getContext());
-  auto Place = [&](Instruction *I) { return placeStringInstruction(I, CB); };
+  auto Place = [&](Instruction *I) { return placeScalarInstruction(I, CB); };
   auto Binary = [&](Instruction::BinaryOps Opcode, Value *L, Value *R,
                     const Twine &Name) -> Value * {
     if (auto *LC = dyn_cast<Constant>(L))
@@ -8874,13 +8951,13 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   for (const CellRead &Read : Reads) {
     if (!Read.BytePair) {
       unsigned Bits = Ly == Layout::Utf16Pairs ? 16 : CellBits;
-      Value *V = readStringCell(*ID, Read.Offset, Bits, CB);
+      Value *V = readPrimitiveCell(*ID, Read.Offset, Bits, CB);
       assert(V && "prevalidated hash cell must be readable");
       Cells.push_back(V);
       continue;
     }
-    Value *First = readStringCell(*ID, Read.Offset, 8, CB);
-    Value *Second = readStringCell(*ID, Read.Offset + 1, 8, CB);
+    Value *First = readPrimitiveCell(*ID, Read.Offset, 8, CB);
+    Value *Second = readPrimitiveCell(*ID, Read.Offset + 1, 8, CB);
     assert(First && Second && "prevalidated UTF16 pair must be readable");
     Value *Low = Widen(DL.isLittleEndian() ? First : Second);
     Value *High = Widen(DL.isLittleEndian() ? Second : First);
@@ -9099,7 +9176,7 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   }
   observeFieldDefinitions(*ID, FieldDefinitions);
   emitReplaceCall(CB, H, *ID);
-  HasFoldedVectorizedHashCode = true;
+  HasFoldedScalarArrayComputation = true;
   return true;
 }
 
@@ -9108,6 +9185,9 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
 // known-safe non-escaping shape needing no transform; false routes the call
 // to the generic escape path.
 bool Analyzer::processJavaOp(CallBase *CB) {
+  if (const Function *Callee = CB->getCalledFunction();
+      Callee && Callee->getName() == "jeandle.memcmp")
+    return foldMemCmp(CB);
   if (jeandle::isStringGetChar(*CB))
     return foldStringGetChar(CB);
   if (jeandle::decodeStringIntrinsic(*CB))
@@ -9117,6 +9197,8 @@ bool Analyzer::processJavaOp(CallBase *CB) {
   if (jeandle::decodeVectorizedHashCode(*CB))
     return foldVectorizedHashCode(CB);
   using namespace jeandle::pea;
+  if (isJeandleCallNamed(CB, "jeandle.unsafe_copy_memory"))
+    return foldUnsafeCopyMemory(CB);
   if (jeandle::isReplayPublicationBarrier(CB)) {
     auto Owners = jeandle::getReplayPublicationOwners(*CB);
     // Materialize unsupported virtual inputs first. This may recursively
@@ -9165,6 +9247,16 @@ bool Analyzer::processJavaOp(CallBase *CB) {
     CurrentState.getObjectStateForModification(Identity.getObjectID())
         .addPendingBarriers(jeandle::getMemoryBarrierObligation(Kind));
     emitReplaceCall(CB, nullptr, Identity.getObjectID());
+    return true;
+  }
+  if (Value *Arg = getIdentityCallOperand(CB)) {
+    auto Identity = resolveVirtualIdentity(Arg, CurrentState, Aliases, DL,
+                                           VirtualIdentityMode::WholeObject);
+    if (!Identity.isDefined())
+      return false;
+    // Narrowing facts belong to this SSA result. Keep the marker until
+    // commit knows whether any materialized use survives.
+    Aliases.addVirtualAlias(CB, Identity.getObjectID(), /*IsWholeObject=*/true);
     return true;
   }
   if (isJeandleArrayLength(CB))
@@ -9263,6 +9355,215 @@ bool Analyzer::planVirtualPrimitiveCopy(
   return true;
 }
 
+// The validated arraycopy contract includes null and bounds guards on both
+// arrays. Match the exact primitive array klass for the storage layout.
+bool Analyzer::foldCopyToConcrete(CallBase *CB) {
+  using namespace jeandle::pea;
+  Value *Dest = CB->getArgOperand(2);
+  // A parameter, actual heap load, or call result can name concrete memory.
+  // A mixed select/phi or a derived pointer does not establish disjointness.
+  Value *Origin = Dest;
+  if (auto *Decode = dyn_cast<AddrSpaceCastInst>(Dest);
+      Decode && jeandle::isWideOopType(Dest->getType()) &&
+      jeandle::isNarrowOopType(Decode->getOperand(0)->getType()))
+    Origin = Decode->getOperand(0);
+  if (!isa<Argument, LoadInst, CallBase>(Origin) || !CB->getType()->isVoidTy() ||
+      jeandle::copyNeedsInitializationBarrier(*CB) ||
+      resolveVirtualRef(Dest, CurrentState, Aliases, DL))
+    return false;
+  auto SrcID = resolveVirtualArray(CB->getArgOperand(0));
+  if (!SrcID)
+    return false;
+  const auto &Src = *Result.VirtualObjects[*SrcID];
+  if (!hasPrimitiveArrayGroups(Src) || !Src.ArrayIndexScale)
+    return false;
+  auto *DestAllocation = dyn_cast<CallBase>(Dest);
+  uintptr_t DestKlass =
+      isJeandleNewArrayCall(DestAllocation)
+          ? extractAllocationKlass(DestAllocation)
+          : jeandle::getJavaType(Dest, &DT, CB, IsNullEdge).Klass;
+  if (DestKlass != Src.Klass)
+    return false;
+  auto SrcPos = getCopyConstantI64(CB->getArgOperand(1));
+  auto DestPos = getCopyConstantI64(CB->getArgOperand(3));
+  auto Len = getCopyConstantI64(CB->getArgOperand(4));
+  if (!SrcPos || *SrcPos < 0 || !DestPos || *DestPos < 0 || !Len || *Len < 0 ||
+      *Len > VMConsts.arrayCopyLoadStoreMaxElem())
+    return false;
+  auto SrcEnd = checkedOffsetAdd(*SrcPos, *Len);
+  auto DestEnd = checkedOffsetAdd(*DestPos, *Len);
+  if (!SrcEnd || *SrcEnd > Src.ArrayLength || !DestEnd || *DestEnd > INT32_MAX)
+    return false;
+  if (auto N = getCopyConstantI64(CB->getArgOperand(8)); N && *DestEnd > *N)
+    return false;
+
+  int64_t SrcLo = Src.ArrayBaseOffset + *SrcPos * Src.ArrayIndexScale;
+  unsigned Bits = Src.ArrayIndexScale * 8;
+  for (int64_t I = 0; I < *Len; ++I)
+    if (!readPrimitiveCell(*SrcID, SrcLo + I * Src.ArrayIndexScale, Bits,
+                           nullptr,
+                           /*ValidateOnly=*/true))
+      return false;
+
+  SmallVector<WeakTrackingVH, 0> Elements;
+  for (int64_t I = 0; I < *Len; ++I)
+    Elements.emplace_back(
+        readPrimitiveCell(*SrcID, SrcLo + I * Src.ArrayIndexScale, Bits, CB));
+  auto &E = emitReplaceCall(CB, nullptr, *SrcID);
+  E.CopyDestOffset = Src.ArrayBaseOffset + *DestPos * Src.ArrayIndexScale;
+  E.CopyElements = std::move(Elements);
+  HasFoldedScalarArrayComputation = true;
+  ++AttemptStats.CopyFolds;
+  return true;
+}
+
+bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
+  using namespace jeandle;
+  using namespace jeandle::pea;
+  if (!JeandlePEAFoldCopy || !isa<CallInst>(CB) || CB->isMustTailCall() ||
+      CB->hasOperandBundles() ||
+      CB->getCallingConv() != CallingConv::Hotspot_JIT ||
+      CB->getCalledFunction()->getCallingConv() != CB->getCallingConv())
+    return false;
+  Type *Oop = PointerType::get(F.getContext(), AddrSpace::JavaHeapAddrSpace);
+  Type *Long = Type::getInt64Ty(F.getContext());
+  Type *Bool = Type::getInt1Ty(F.getContext());
+  FunctionType *Expected = FunctionType::get(
+      Type::getVoidTy(F.getContext()),
+      {Oop, Long, Oop, Long, DL.getIntPtrType(F.getContext()), Bool, Bool},
+      false);
+  if (CB->getFunctionType() != Expected ||
+      CB->getCalledFunction()->getFunctionType() != Expected)
+    return false;
+  // The phase-1 template uses these predicates to dispatch to native stubs.
+  // Both actual bases and both flags must describe private heap memory.
+  for (unsigned I : {5u, 6u}) {
+    Value *Flag = CB->getArgOperand(I);
+    while (Value *Alias = Aliases.getScalarAlias(Flag))
+      Flag = Alias;
+    auto *C = dyn_cast<ConstantInt>(Flag);
+    if (!C || !C->getType()->isIntegerTy(1) || !C->isZero())
+      return false;
+  }
+  auto SrcID = resolveVirtualArray(CB->getArgOperand(0));
+  auto DestID = resolveVirtualArray(CB->getArgOperand(2));
+  if (!SrcID || !DestID || LockCounts.lookup(*SrcID) ||
+      LockCounts.lookup(*DestID))
+    return false;
+  const auto &Src = *Result.VirtualObjects[*SrcID];
+  const auto &Dest = *Result.VirtualObjects[*DestID];
+  if (!hasPrimitiveArrayGroups(Src) || !hasPrimitiveArrayGroups(Dest) ||
+      !Src.ArrayIndexScale || !Dest.ArrayIndexScale)
+    return false;
+  auto SrcLo = getCopyConstantI64(CB->getArgOperand(1));
+  auto DestLo = getCopyConstantI64(CB->getArgOperand(3));
+  auto Len = getCopyConstantI64(CB->getArgOperand(4));
+  // Partial groups may require extracting and reassembling individual bytes.
+  constexpr int64_t MaxBytes = 32;
+  if (!SrcLo || !DestLo || !Len || *Len < 0 || *Len > MaxBytes)
+    return false;
+  auto InPayload = [&](const VirtualObject &VO, int64_t Offset) {
+    auto End = checkedArrayElementOffset(VO.ArrayBaseOffset, VO.ArrayLength,
+                                         VO.ArrayIndexScale);
+    return End && Offset >= VO.ArrayBaseOffset && Offset <= *End - *Len;
+  };
+  if (!InPayload(Src, *SrcLo) || !InPayload(Dest, *DestLo))
+    return false;
+
+  // Write complete destination groups, retaining any bytes outside the copy.
+  // A single source span can supply the whole group directly. Split groups
+  // use byte reads, which also handles different primitive element widths.
+  struct Group {
+    int64_t Offset;
+    Type *Storage;
+    bool Whole;
+  };
+  SmallVector<Group, 8> Groups;
+  auto Fields = activeFields(Dest, FieldStates[*DestID], DL);
+  // A gap can be represented by the default native element containing it
+  // only when no other active span covers part of that element.
+  int64_t PreviousEnd = Dest.ArrayBaseOffset;
+  for (const auto &FD : Fields) {
+    if (FD.Offset < PreviousEnd ||
+        (FD.Offset - Dest.ArrayBaseOffset) % Dest.ArrayIndexScale ||
+        FD.ByteSize % Dest.ArrayIndexScale)
+      return false;
+    PreviousEnd = FD.Offset + FD.ByteSize;
+  }
+  int64_t DestHi = *DestLo + *Len;
+  for (int64_t Off = *DestLo; Off < DestHi;) {
+    Type *Storage = Dest.ArrayElementType;
+    int64_t Start = Off - (Off - Dest.ArrayBaseOffset) % Dest.ArrayIndexScale;
+    for (const auto &FD : Fields)
+      if (FD.Offset <= Off && Off < FD.Offset + FD.ByteSize) {
+        Start = FD.Offset;
+        Storage = FD.LLVMType;
+        break;
+      }
+    unsigned Bytes = DL.getTypeStoreSize(Storage).getFixedValue();
+    int64_t End = Start + Bytes;
+    bool Whole = *DestLo <= Start && End <= DestHi &&
+                 readPrimitiveCell(*SrcID, *SrcLo + (Start - *DestLo),
+                                   Bytes * 8, nullptr, /*ValidateOnly=*/true);
+    if (!Whole)
+      for (int64_t P = Start; P < End; ++P) {
+        bool Copied = *DestLo <= P && P < DestHi;
+        if (!readPrimitiveCell(Copied ? *SrcID : *DestID,
+                               Copied ? *SrcLo + (P - *DestLo) : P, 8, nullptr,
+                               /*ValidateOnly=*/true))
+          return false;
+      }
+    Groups.push_back({Start, Storage, Whole});
+    Off = End;
+  }
+
+  // All reads observe the pre-copy state, including overlapping self-copies.
+  IRBuilder<ConstantFolder, IRBuilderCallbackInserter> B(
+      F.getContext(), ConstantFolder(),
+      IRBuilderCallbackInserter(
+          [&](Instruction *I) { placeScalarInstruction(I, CB); }));
+  SmallVector<Value *, 8> Values;
+  for (const Group &G : Groups) {
+    unsigned Bytes = DL.getTypeStoreSize(G.Storage).getFixedValue();
+    Type *Bits = B.getIntNTy(Bytes * 8);
+    Value *V;
+    if (G.Whole) {
+      V = readPrimitiveCell(*SrcID, *SrcLo + (G.Offset - *DestLo), Bytes * 8,
+                            CB);
+    } else {
+      V = ConstantInt::get(Bits, 0);
+      for (unsigned I = 0; I < Bytes; ++I) {
+        int64_t P = G.Offset + I;
+        bool Copied = *DestLo <= P && P < DestHi;
+        Value *Byte =
+            readPrimitiveCell(Copied ? *SrcID : *DestID,
+                              Copied ? *SrcLo + (P - *DestLo) : P, 8, CB);
+        // A possibly poison byte from one input must not poison defined
+        // bytes from another when they are packed into one SSA value.
+        if (!isa<ConstantInt>(Byte))
+          Byte = B.CreateFreeze(Byte);
+        unsigned Shift = (DL.isLittleEndian() ? I : Bytes - 1 - I) * 8;
+        V = B.CreateOr(V, B.CreateShl(B.CreateZExtOrTrunc(Byte, Bits), Shift));
+      }
+    }
+    Values.push_back(B.CreateBitCast(V, G.Storage));
+  }
+  for (auto [G, V] : llvm::zip(Groups, Values)) {
+    if (auto *C = dyn_cast<Constant>(V); C && C->isNullValue())
+      FieldStates[*DestID].erase(G.Offset);
+    else
+      FieldStates[*DestID][G.Offset] = FieldValue::scalar(V);
+    clearCopyFoldReachingDefs(
+        *DestID, G.Offset,
+        G.Offset + DL.getTypeStoreSize(G.Storage).getFixedValue());
+  }
+  MemoryFoldVirtualSources.emplace_back(*SrcID, *DestID);
+  HasFoldedScalarArrayComputation = true;
+  emitReplaceCall(CB, nullptr, *DestID);
+  ++AttemptStats.CopyFolds;
+  return true;
+}
+
 // Fold a jeandle.copy pseudo call into virtual field state — the Jeandle
 // counterpart of Graal BasicArrayCopyNode::virtualize(). The destination must
 // be an eligible virtual array (or, for a byte-payload clone-instance, an
@@ -9298,7 +9599,8 @@ bool Analyzer::processCopyCall(CallBase *CB) {
       resolveVirtualIdentity(CB->getArgOperand(2), CurrentState, Aliases, DL,
                              VirtualIdentityMode::WholeObject);
   if (!DestIdentity.isDefined())
-    return false;
+    return Kind == JeandleCopyPseudoKind::ArrayCopy &&
+           isCopyPseudoValidated(CB) && foldCopyToConcrete(CB);
   jeandle::ObjectID DestID = DestIdentity.getObjectID();
   if (!Eligible.lookup(DestID))
     return false;
@@ -11799,6 +12101,10 @@ void Analyzer::commit() {
                 !IsAvailableValue(FE.Value.getMaterialized(), OwnedPhis))
               return false;
           }
+        } else if (const auto *CE = dyn_cast<jeandle::ReplaceCallEffect>(E)) {
+          for (Value *Element : CE->CopyElements)
+            if (!IsAvailableValue(Element, OwnedPhis))
+              return false;
         } else if (const auto *PE = dyn_cast<jeandle::CreatePHIEffect>(E)) {
           // Both a field-value PHI and a synthetic replay-identity PHI need
           // every incoming to be producible at apply time.
@@ -12124,7 +12430,7 @@ void Analyzer::commit() {
     // Rebuild their complete alias graph when a concrete read must survive;
     // dropping only the receiver's effects would leave a second source read.
     for (jeandle::ObjectID ID : IneligibleIDs)
-      if (HasFoldedVectorizedHashCode || AtomicFoldOwners.contains(ID) ||
+      if (HasFoldedScalarArrayComputation || AtomicFoldOwners.contains(ID) ||
           ConcreteCharacterFoldDestinations.contains(ID))
         collectRetryVirtualizationSites(ID);
     if (hasPendingRetry())
@@ -12236,6 +12542,18 @@ void Analyzer::commit() {
       Result.CaseBAliasedPhisToErase.emplace_back(Phi);
     }
   }
+  // The marker's type attributes have no remaining consumer once its object
+  // is eliminated. Keep them on the original SSA definition on real paths.
+  for (auto [V, ID] : Aliases.virtualAliasesView()) {
+    auto *CB = dyn_cast<CallBase>(V);
+    if (!jeandle::pea::isJeandleCallNamed(CB, "jeandle.assume_java_type"))
+      continue;
+    auto It = Result.EscapeClassification.find(ID);
+    if (It != Result.EscapeClassification.end() &&
+        It->second == jeandle::PEAResult::EscapeKind::NeverEscapes)
+      emitReplaceCall(CB, CB->getArgOperand(0), ID);
+  }
+
   // Count of allocations actually eliminated by PEA. Only NeverEscapes VOs
   // have their OrigAlloc erased by the transform (PartiallyEscapes keeps
   // OrigAlloc alive as the materialized value, and AlwaysEscapes were never
@@ -12327,9 +12645,8 @@ void Analyzer::validateFinalDeoptObligations() {
       const auto *CallRE = cast<jeandle::ReplaceCallEffect>(E);
       if (CallRE->OopHandleId >= 0)
         return {FinalValue::DependencyFreeOopHandle, nullptr};
-      if (CallRE->KlassSubtype != 0) {
-        // A Klass-only query depends on the target, not the virtual receiver.
-        Current = cast<CallBase>(Target)->getArgOperand(0);
+      if (CallRE->KlassPredicate) {
+        Current = cast<CallBase>(Target)->getArgOperand(CallRE->DynamicOperand);
         continue;
       }
       if (!CallRE->Replacement)
@@ -12443,14 +12760,9 @@ void Analyzer::validateFinalDeoptObligations() {
       if (auto *CB = dyn_cast<CallBase>(Current))
         if (isJeandleAllocation(CB))
           continue;
-      if (auto *II = dyn_cast<IntrinsicInst>(Current)) {
-        Intrinsic::ID IID = II->getIntrinsicID();
-        if (IID == Intrinsic::launder_invariant_group ||
-            IID == Intrinsic::strip_invariant_group ||
-            IID == Intrinsic::ptr_annotation) {
-          Worklist.push_back(II->getArgOperand(0));
-          continue;
-        }
+      if (Value *Arg = getIdentityCallOperand(dyn_cast<CallBase>(Current))) {
+        Worklist.push_back(Arg);
+        continue;
       }
       if (isa<CallBase>(Current))
         continue;

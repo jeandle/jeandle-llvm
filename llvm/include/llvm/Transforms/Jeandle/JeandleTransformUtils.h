@@ -41,6 +41,11 @@ class BatchAAResults;
 bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
                                BatchAAResults &AA);
 
+/// Project an allocation operand through a PHI or select of fresh objects.
+/// Values supplied by GetProperty must be available at their allocation.
+Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
+                                 function_ref<Value *(CallBase *)> GetProperty);
+
 /// Prove non-nullness at a use without inferring it from JavaType, whose
 /// facts are conditional on the queried oop being non-null.
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,

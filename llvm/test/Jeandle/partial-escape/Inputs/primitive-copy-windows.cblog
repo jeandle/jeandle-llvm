@@ -1,0 +1,5 @@
+RequiresStrictLockOrder = 1
+ElementBasicTypeOfArrayKlass 12345 = 1
+ElementBasicTypeOfArrayKlass 12346 = 4
+IsInterface 12346 = false
+GetSecondarySupers 12346 = []

@@ -9,8 +9,8 @@
 //===----------------------------------------------------------------------===//
 //
 // Folds jeandle.arraylength(X) to the new_array length argument when X
-// provably refers only to jeandle.new_array allocations that all share the
-// same length value.
+// provably refers to new_array allocations sharing a length, or merges
+// fresh arrays whose individual length operands can be merged in SSA.
 //
 // Why this is semantics-preserving: on the normal-return path the array
 // header's length field holds exactly the `%length` argument passed to
@@ -59,6 +59,7 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 
 #define DEBUG_TYPE "jeandle-java-op-length-folding"
@@ -273,11 +274,15 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
       SmallPtrSet<Value *, 8> Allocations;
       ResolveResult R = resolveArrayLength(CB->getArgOperand(0), DL,
                                            /*Depth=*/0, Active, Allocations);
-      if (R.Kind != ResolveKind::Resolved)
-        continue;
-
       Value *Len = R.Length;
-      if (Len->getType() != CB->getType())
+      if (R.Kind != ResolveKind::Resolved) {
+        Len = projectAllocationProperty(
+            CB->getArgOperand(0), CB->getType(), [&](CallBase *Alloc) {
+              Allocations.insert(Alloc);
+              return jeandle::pea::getJeandleNewArrayLength(Alloc);
+            });
+      }
+      if (!Len || Len->getType() != CB->getType())
         continue; // non-standard declaration; both are i32 in practice.
 
       // Dominance is REQUIRED, not merely defensive: a length defined inside

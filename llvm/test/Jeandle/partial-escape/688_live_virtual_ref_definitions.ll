@@ -5,14 +5,18 @@
 
 ; A virtual-reference dependency is a property of the current field
 ; definition, not of every store that ever reached the analyzer.  Each
-; function below makes the outer object ineligible with HotSpot's
-; value-based-class check after overwriting the child reference.  The outer
+; function below makes the outer object ineligible with an unmatched
+; monitorexit after overwriting the child reference.  The outer
 ; allocation and the live null store must remain, but the overwritten
 ; reference store and its unreachable child allocation must still disappear.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
-declare void @use_bool(i1)
+; Exiting a different receiver at a balanced bytecode lock depth makes
+; that allocation ineligible after earlier effects have been recorded.
+@locked_object = external addrspace(1) global i8
+@lock_record = external global i64
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @may_throw()
 declare void @sink_owner(ptr addrspace(1))
 declare void @observe_owner(ptr addrspace(1))
@@ -33,9 +37,8 @@ body:
   %slot = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %child, ptr addrspace(1) %slot unordered, align 8
   store atomic ptr addrspace(1) null, ptr addrspace(1) %slot unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -47,7 +50,7 @@ unwind:
 ; CHECK: inttoptr (i64 68802 to ptr)
 ; CHECK-NOT: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 
 define void @diamond_overwrite(i1 %choose) gc "hotspotgc"
     personality ptr @__gxx_personality_v0 {
@@ -70,9 +73,8 @@ right:
   br label %merge
 merge:
   store atomic ptr addrspace(1) null, ptr addrspace(1) %slot unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -84,7 +86,7 @@ unwind:
 ; CHECK: inttoptr (i64 68812 to ptr)
 ; CHECK-NOT: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 
 define void @loop_overwrite(i32 %count) gc "hotspotgc"
     personality ptr @__gxx_personality_v0 {
@@ -109,9 +111,8 @@ body:
   %next = add nuw i32 %i, 1
   br label %header
 exit:
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -123,7 +124,7 @@ unwind:
 ; CHECK: inttoptr (i64 68822 to ptr)
 ; CHECK-NOT: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 
 define void @nested_overwrite() gc "hotspotgc"
     personality ptr @__gxx_personality_v0 {
@@ -145,9 +146,8 @@ body:
   %outer.slot = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %middle, ptr addrspace(1) %outer.slot unordered, align 8
   store atomic ptr addrspace(1) null, ptr addrspace(1) %outer.slot unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -161,7 +161,7 @@ unwind:
 ; CHECK-NOT: store atomic ptr addrspace(1) %leaf
 ; CHECK-NOT: store atomic ptr addrspace(1) %middle
 ; CHECK: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 
 define void @deopt_observes_pre_overwrite_definition() gc "hotspotgc"
     personality ptr @__gxx_personality_v0 {
@@ -179,9 +179,8 @@ body:
   call void @safepoint()
       [ "deopt"(i32 41, i32 41, i64 12, ptr addrspace(1) %outer) ]
   store atomic ptr addrspace(1) null, ptr addrspace(1) %slot unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -212,9 +211,8 @@ body:
   %slot = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %child, ptr addrspace(1) %slot unordered, align 8
   store atomic ptr addrspace(1) null, ptr addrspace(1) %slot unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   invoke void @may_throw() to label %normal unwind label %handler
 normal:
   ret void
@@ -256,9 +254,8 @@ right:
   br label %merge
 merge:
   store atomic ptr addrspace(1) null, ptr addrspace(1) %slot unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 early.exit:
   ret void
@@ -272,7 +269,7 @@ unwind:
 ; CHECK: inttoptr (i64 68862 to ptr)
 ; CHECK-NOT: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: early.exit:
 ; CHECK-NEXT: ret void
 
@@ -301,9 +298,8 @@ right:
   store atomic ptr addrspace(1) null, ptr addrspace(1) %slot unordered, align 8
   br label %merge
 merge:
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -315,7 +311,7 @@ unwind:
 ; CHECK-COUNT-1: inttoptr (i64 68872 to ptr)
 ; CHECK-COUNT-1: store atomic ptr addrspace(1) %child
 ; CHECK-COUNT-1: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 
 ; The pointer PHI synthesizes a Case-C owner.  Its child definition is
 ; overwritten before the synthetic owner escapes, so the child allocation and
@@ -457,9 +453,8 @@ entry:
       ptr inttoptr (i64 68895 to ptr), i32 24, i1 false)
       to label %body unwind label %unwind
 body:
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   %slot = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic i32 42, ptr addrspace(1) %slot unordered, align 4
   call void @sink_owner(ptr addrspace(1) %outer)
@@ -471,7 +466,7 @@ unwind:
 
 ; CHECK-LABEL: define void @store_after_ineligible_root(
 ; CHECK-COUNT-1: inttoptr (i64 68895 to ptr)
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: store atomic i32 42
 ; CHECK-NEXT: call void @sink_owner(ptr addrspace(1) %outer)
 
@@ -490,9 +485,8 @@ store.path:
   store atomic i32 77, ptr addrspace(1) %slot unordered, align 4
   br label %merge
 bail.path:
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   br label %merge
 merge:
   call void @sink_owner(ptr addrspace(1) %outer)
@@ -507,7 +501,7 @@ unwind:
 ; CHECK: store.path:
 ; CHECK-NEXT: store atomic i32 77
 ; CHECK: bail.path:
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: merge:
 ; CHECK-NEXT: call void @sink_owner(ptr addrspace(1) %outer)
 
@@ -528,9 +522,8 @@ body:
   store atomic i32 42, ptr addrspace(1) %child.value unordered, align 4
   %outer.child = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %child, ptr addrspace(1) %outer.child unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   call void @sink_owner(ptr addrspace(1) %outer)
   ret void
 unwind:
@@ -543,7 +536,7 @@ unwind:
 ; CHECK-COUNT-1: inttoptr (i64 68898 to ptr)
 ; CHECK: store atomic i32 42
 ; CHECK: store atomic ptr addrspace(1) %child
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: call void @sink_owner(ptr addrspace(1) %outer)
 
 ; The child's reaching definition is sampled when the owner is observed, not
@@ -563,9 +556,8 @@ body:
   store atomic ptr addrspace(1) %child, ptr addrspace(1) %outer.child unordered, align 8
   %child.value = getelementptr inbounds i8, ptr addrspace(1) %child, i64 16
   store atomic i32 43, ptr addrspace(1) %child.value unordered, align 4
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   call void @sink_owner(ptr addrspace(1) %outer)
   ret void
 unwind:
@@ -578,7 +570,7 @@ unwind:
 ; CHECK-COUNT-1: inttoptr (i64 68900 to ptr)
 ; CHECK: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic i32 43
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: call void @sink_owner(ptr addrspace(1) %outer)
 
 ; A merge observation exposes every reaching child-field definition.
@@ -604,9 +596,8 @@ right:
   store atomic i32 52, ptr addrspace(1) %child.value unordered, align 4
   br label %merge
 merge:
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   call void @sink_owner(ptr addrspace(1) %outer)
   ret void
 unwind:
@@ -620,7 +611,7 @@ unwind:
 ; CHECK: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic i32 51
 ; CHECK: store atomic i32 52
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: call void @sink_owner(ptr addrspace(1) %outer)
 
 ; The point-specific observation closure handles both arbitrary depth and
@@ -648,9 +639,8 @@ body:
   store atomic ptr addrspace(1) %leaf, ptr addrspace(1) %middle.leaf unordered, align 8
   %outer.middle = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %middle, ptr addrspace(1) %outer.middle unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   call void @sink_owner(ptr addrspace(1) %outer)
   ret void
 unwind:
@@ -685,9 +675,8 @@ body:
   store atomic i32 71, ptr addrspace(1) %child.value unordered, align 4
   %outer.child = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %child, ptr addrspace(1) %outer.child unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   invoke void @observe_owner(ptr addrspace(1) %outer)
       to label %normal unwind label %handler
 normal:
@@ -705,7 +694,7 @@ alloc.unwind:
 ; CHECK-COUNT-1: inttoptr (i64 68907 to ptr)
 ; CHECK: store atomic i32 71
 ; CHECK: store atomic ptr addrspace(1) %child
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: invoke void @observe_owner(ptr addrspace(1) %outer)
 ; CHECK-NEXT: to label %normal unwind label %handler
 ; CHECK: handler:
@@ -730,9 +719,8 @@ body:
   %outer.child = getelementptr inbounds i8, ptr addrspace(1) %outer, i64 16
   store atomic ptr addrspace(1) %child, ptr addrspace(1) %outer.child unordered, align 8
   store atomic ptr addrspace(1) null, ptr addrspace(1) %outer.child unordered, align 8
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %outer)
-  call void @use_bool(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %outer, ptr @lock_record)
   call void @sink_owner(ptr addrspace(1) %outer)
   ret void
 unwind:
@@ -746,7 +734,7 @@ unwind:
 ; CHECK-NOT: store atomic i32 81
 ; CHECK-NOT: store atomic ptr addrspace(1) %child
 ; CHECK: store atomic ptr addrspace(1) null
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: call void @sink_owner(ptr addrspace(1) %outer)
 
 !java-method-compilation = !{}

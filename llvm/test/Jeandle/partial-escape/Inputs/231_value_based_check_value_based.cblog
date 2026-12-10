@@ -1,8 +1,4 @@
-# B4: virtual whose exact klass (7777) IS a value-based class.
-# foldCheckIfValueBased queries IsValueBased(7777) = true and forces
-# materialization: the original allocation and check call must survive
-# so the runtime DiagnoseSyncOnValueBasedClasses warning fires on a real
-# oop.
+# The predicate is true for the exact allocation class.
 RequiresStrictLockOrder = 1
 # processAllocation(7777) calls IsBoxed (B10). Klass 7777 is not an autobox
 # wrapper, so the callback returns JBasicType::Count (9).

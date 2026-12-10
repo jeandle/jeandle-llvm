@@ -18,6 +18,7 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/InstructionSimplify.h"
+#include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -719,12 +720,66 @@ bool rewriteGetClassMirrorComparison(ICmpInst *Cmp,
   return true;
 }
 
+// Fresh objects are non-null on their normal continuation. The Klass operand
+// already names VM metadata recorded for that allocation. Keep independent
+// identity uses of the merged oop (including deopt state) untouched.
+bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror) {
+  Value *Object = CI->getArgOperand(0);
+  if (!isa<PHINode, SelectInst>(Object))
+    return false;
+  Type *KlassTy = PointerType::get(CI->getContext(), 0);
+  Function *Callee = CI->getCalledFunction();
+  if (!isWideOopType(Object->getType()) || CI->hasOperandBundles() ||
+      CI->isMustTailCall() || Callee->isVarArg() ||
+      CI->getFunctionType() != Callee->getFunctionType() ||
+      CI->getCallingConv() != CallingConv::Hotspot_JIT ||
+      Callee->getCallingConv() != CI->getCallingConv())
+    return false;
+
+  Function *Mirror = nullptr;
+  if (GetMirror) {
+    Mirror = CI->getModule()->getFunction("jeandle.klass_mirror");
+    if (!Mirror || Mirror->getCallingConv() != CI->getCallingConv() ||
+        Mirror->getFunctionType() !=
+            FunctionType::get(CI->getType(), {KlassTy}, false) ||
+        !Mirror->doesNotThrow() || !Mirror->hasFnAttribute("gc-leaf-function"))
+      return false;
+  } else if (CI->getType() != KlassTy) {
+    return false;
+  }
+
+  Value *Replacement = projectAllocationProperty(
+      Object, KlassTy, [](CallBase *Alloc) -> Value * {
+        return jeandle::pea::extractAllocationKlass(Alloc)
+                   ? Alloc->getArgOperand(0)
+                   : nullptr;
+      });
+  if (!Replacement)
+    return false;
+  if (Mirror) {
+    // Read the managed mirror via the Klass OopHandle at the original query.
+    IRBuilder<> B(CI);
+    auto *Call = B.CreateCall(Mirror, {Replacement}, "class.mirror");
+    Call->setCallingConv(Mirror->getCallingConv());
+    Call->addRetAttrs(
+        AttrBuilder(CI->getContext(), CI->getAttributes().getRetAttrs()));
+    Replacement = Call;
+  }
+  CI->replaceAllUsesWith(Replacement);
+  CI->eraseFromParent();
+  return true;
+}
+
 bool foldGetClassCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                       const DenseMap<Value *, int> &ConstOops,
                       DominatorTree &DT, const DataLayout &DL,
                       jeandle::IsNullEdgeOracle IsNullEdge,
                       LazyValueInfo &LVI) {
-  if (!isGetClassCall(CI) || !isJavaOopType(CI->getType()) || !CB.GetJavaMirror)
+  if (!isGetClassCall(CI))
+    return false;
+  if (foldAllocationKlassMerge(CI, /*GetMirror=*/true))
+    return true;
+  if (!CB.GetJavaMirror)
     return false;
 
   Value *Receiver = CI->getArgOperand(0);
@@ -768,6 +823,8 @@ bool foldLoadKlassCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                        DenseSet<uintptr_t> &KnownKlasses, LazyValueInfo &LVI) {
   if (!isLoadKlassCall(CI))
     return false;
+  if (foldAllocationKlassMerge(CI, /*GetMirror=*/false))
+    return true;
 
   Value *Receiver = CI->getArgOperand(0);
   uintptr_t Klass = 0;

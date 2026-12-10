@@ -11,8 +11,8 @@
 
 ; The escape arm is earlier in RPO.  Escaping the depth-1 locked %b first
 ; builds one strict-lock materialization plan containing %a@0 and %b@1.  The
-; other arm then leaves only %b locked at a real function exit, making %b
-; ineligible during final eligibility.  The complete co-materialization plan
+; other arm tries to unlock %b without a matching enter for %b, making it
+; ineligible.  The complete co-materialization plan
 ; must roll back: keeping %a's replay after %b's original enter revives would
 ; invert the runtime lock stack.
 
@@ -21,9 +21,9 @@ declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(
     ptr addrspace(1), ptr) nounwind
 declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(
     ptr addrspace(1), ptr) nounwind
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
+@locked_object = external addrspace(1) global i8
+@lock_record = external global i64
 declare void @sink(ptr addrspace(1))
-declare void @sink_i1(i1)
 declare i32 @__gxx_personality_v0(...)
 
 define void @late_ineligible_lock_cascade(i1 %late)
@@ -53,11 +53,10 @@ escape:
       ptr addrspace(1) %a, ptr %la)
   ret void
 late.exit:
-  ; This value-based-class check marks only %b ineligible after the escape arm
+  ; The unmatched receiver marks only %b ineligible after the escape arm
   ; already built the two-object replay plan.
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %b)
-  call void @sink_i1(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %b, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -76,8 +75,8 @@ unwind:
 ; CHECK-NEXT: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %b, ptr %lb.escape)
 ; CHECK-NEXT: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %la)
 ; CHECK: late.exit:
-; CHECK-NEXT: %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %b)
-; CHECK-NEXT: call void @sink_i1(i1 %is.vb)
+; CHECK-NEXT: call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+; CHECK-NEXT: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %b, ptr @lock_record)
 ; CHECK-NEXT: ret void
 ; CHECK-NOT: pea.matslot
 ; TRACE-NOT: PEA: LockReplay function=@late_ineligible_lock_cascade

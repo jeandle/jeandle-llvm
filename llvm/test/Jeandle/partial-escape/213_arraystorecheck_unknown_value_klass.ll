@@ -1,14 +1,14 @@
 ; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/213_arraystorecheck_unknown_value_klass.cblog %s | FileCheck %s
 
-; Virtual Object[] (array klass 8888, element klass 4444) where the
-; stored value comes from an opaque function argument with no
-; java-klass attribute — getJavaType returns unknown, ValueKlass=0.
-; The element klass is not java.lang.Object, so foldArrayStoreCheck bails
-; conservatively: mark the array ineligible so the alloc and the surviving
-; array_store_check both stay in IR.
+; RUN: sed 's/GetKlassConstant 4444 = 4444/GetKlassConstant 4444 = 0/' %S/Inputs/213_arraystorecheck_unknown_value_klass.cblog > %t.cblog
+; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%t.cblog %s | FileCheck %s --check-prefix=UNRECORDED
+
+; An unknown, possibly null value needs only the virtual array's component klass.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1), ptr addrspace(1))
+
+declare hotspotcc i1 @jeandle.check_nullable_value(ptr, ptr addrspace(1)) nounwind "gc-leaf-function"
 
 declare i32 @__gxx_personality_v0(...)
 
@@ -27,7 +27,12 @@ u:
 }
 
 ; CHECK-LABEL: define i1 @test_storecheck_unknown
-; CHECK: jeandle.new_array
-; CHECK: jeandle.array_store_check
+; CHECK-NOT: jeandle.new_array
+; CHECK-NOT: @jeandle.array_store_check(
+; CHECK: call hotspotcc i1 @jeandle.check_nullable_value(ptr inttoptr (i64 4444 to ptr), ptr addrspace(1) %v)
+
+; UNRECORDED-LABEL: define i1 @test_storecheck_unknown
+; UNRECORDED: @jeandle.new_array(
+; UNRECORDED: @jeandle.array_store_check(
 
 !java-method-compilation = !{}

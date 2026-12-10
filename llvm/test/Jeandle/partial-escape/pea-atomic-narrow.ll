@@ -14,7 +14,8 @@ target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @sink(ptr addrspace(1))
 declare void @safepoint()
 
@@ -203,20 +204,21 @@ define void @narrow_replay(ptr addrspace(3) %update) gc "hotspotgc" {
 ; CHECK: @jeandle.new_instance
 ; CHECK: store ptr addrspace(3) %initial
 ; CHECK: cmpxchg
-; CHECK: @jeandle.check_if_value_based
+; CHECK: @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: ret ptr addrspace(3) %old
 ; DEFERRED-LABEL: @narrow_late_bailout(
 ; DEFERRED-NOT: addrspacecast
 ; DEFERRED: cmpxchg
 ; DEFERRED-NOT: addrspacecast
 ; DEFERRED: ret ptr addrspace(3) %old
-define ptr addrspace(3) @narrow_late_bailout(ptr addrspace(3) %initial, ptr addrspace(3) %update) gc "hotspotgc" {
+define ptr addrspace(3) @narrow_late_bailout(ptr addrspace(3) %initial, ptr addrspace(3) %update, ptr addrspace(1) %held, ptr %lock) gc "hotspotgc" {
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23457 to ptr), i32 24, i1 false)
   %p = getelementptr i8, ptr addrspace(1) %o, i64 12
   store ptr addrspace(3) %initial, ptr addrspace(1) %p, align 4
   %pair = cmpxchg ptr addrspace(1) %p, ptr addrspace(3) %initial, ptr addrspace(3) %update seq_cst seq_cst, align 4
   %old = extractvalue {ptr addrspace(3), i1} %pair, 0
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %o)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %o, ptr %lock)
   ret ptr addrspace(3) %old
 }
 
