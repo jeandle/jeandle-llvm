@@ -267,7 +267,8 @@ bool LockStructureVerifier::verifyAdjacentShape(const AdjacentRegion &Region,
 bool LockStructureVerifier::verifyBeforeRewrite(
     const MonitorRegion &Region, const LockStackAnalysis *Stack,
     std::string *Reason,
-    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate) const {
+    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate,
+    SmallVectorImpl<RemovedMonitorRecord> *RecordsToRemove) const {
   const MonitorOp &Retained = Region.RetainedEnter;
 
   // Basic structure: one retained enter and at least one removed operation.
@@ -328,7 +329,7 @@ bool LockStructureVerifier::verifyBeforeRewrite(
   if (!hasOnlyExpectedLockSlotUses(Region, RetainedLock))
     return fail(Reason, "discarded slot has a use outside the region");
   if (!hasOnlyRewritableDeoptLockUses(Region, DiscardedLocks, Retained.Object,
-                                      RecordsToEliminate))
+                                      RecordsToEliminate, RecordsToRemove))
     return fail(Reason, "deopt monitor record cannot be rewritten safely");
   // Early exits: each side path must leave the frame through a return/deopt,
   // restore the outer monitor stack, and insert the retained unlock safely.

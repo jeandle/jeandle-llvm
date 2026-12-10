@@ -10,7 +10,7 @@
 
 declare void @llvm.lifetime.start.p0(ptr captures(none))
 declare void @llvm.lifetime.end.p0(ptr captures(none))
-declare void @llvm.sideeffect()
+declare ptr @llvm.strip.invariant.group.p0(ptr)
 declare hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1), ptr) nounwind
 declare hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1), ptr) nounwind
 
@@ -19,7 +19,7 @@ declare hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1), ptr
 ; CHECK-NOT: %lock1 = alloca
 ; CHECK: call hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) %obj, ptr %lock0)
 ; CHECK-NOT: call hotspotcc void @jeandle.monitorenter_with_thin_lock
-; CHECK: call void @llvm.sideeffect()
+; CHECK: call ptr @llvm.strip.invariant.group.p0(ptr %lock0)
 ; CHECK: call hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) %obj, ptr %lock0)
 define void @nested_intrinsic_use(ptr addrspace(1) %obj) {
 entry:
@@ -29,7 +29,7 @@ entry:
   call hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) %obj, ptr %lock0)
   call void @llvm.lifetime.start.p0(ptr %lock1)
   call hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) %obj, ptr %lock1)
-  call void @llvm.sideeffect()
+  call ptr @llvm.strip.invariant.group.p0(ptr %lock1)
   call hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) %obj, ptr %lock1)
   call void @llvm.lifetime.end.p0(ptr %lock1)
   call hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) %obj, ptr %lock0)

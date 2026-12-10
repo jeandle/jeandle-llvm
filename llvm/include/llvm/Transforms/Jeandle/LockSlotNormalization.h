@@ -25,6 +25,10 @@ namespace llvm {
 class CallInst;
 class Value;
 
+namespace jeandle {
+struct DeoptSemanticCell;
+}
+
 namespace jeandle::lock {
 struct MonitorRegion;
 
@@ -33,18 +37,24 @@ struct MonitorRegion;
 struct LockSlotNormalization {
   Value *RetainedLock = nullptr;
   SmallVector<Value *, 4> DiscardedLocks;
-  /// Deopt monitor records that keep their own BasicLock slot.  Their
-  /// encoding is rewritten to index=2 instead of being RAUW'd.
+  /// Deopt monitor records that share the retained object but must keep their
+  /// own BasicLock slot as eliminated records.
   SmallVector<EliminatedMonitorRecord, 4> RecordsToEliminate;
+  /// Duplicate monitor records to delete from deopt bundles.  A BasicLock slot
+  /// describes one acquisition, so several records for that slot must collapse
+  /// to the single representative selected by the verifier.
+  SmallVector<RemovedMonitorRecord, 4> RecordsToRemove;
   /// Clone of the retained exit, inserted before each early exit point.
   CallInst *ExitTemplate = nullptr;
 };
 
 LockSlotNormalization planLockSlotNormalization(
     const MonitorRegion &Region,
-    ArrayRef<EliminatedMonitorRecord> RecordsToEliminate = {});
+    ArrayRef<EliminatedMonitorRecord> RecordsToEliminate = {},
+    ArrayRef<RemovedMonitorRecord> RecordsToRemove = {});
 
-/// Rewrite every use of the discarded slots to the retained slot, erase the
+/// Rewrite every use of the discarded slots to the retained slot, except the
+/// monitored deopt records that become eliminated recursive records.  Erase the
 /// stale lifetime markers and redundant monitor operations, and delete empty
 /// discarded allocas.  The caller must have verified Region and Plan.  This
 /// function is a mechanical rewrite and performs no additional validity checks.

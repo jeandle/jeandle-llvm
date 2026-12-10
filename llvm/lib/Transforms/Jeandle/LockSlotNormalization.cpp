@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/LockSlotNormalization.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Analysis/Jeandle/LockAnalysis.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
@@ -20,11 +21,13 @@ using namespace llvm::jeandle::lock;
 
 LockSlotNormalization llvm::jeandle::lock::planLockSlotNormalization(
     const MonitorRegion &Region,
-    ArrayRef<EliminatedMonitorRecord> RecordsToEliminate) {
+    ArrayRef<EliminatedMonitorRecord> RecordsToEliminate,
+    ArrayRef<RemovedMonitorRecord> RecordsToRemove) {
   LockSlotNormalization Plan;
   Plan.RetainedLock = Region.RetainedEnter.Lock->stripPointerCastsAndAliases();
   Plan.RecordsToEliminate.assign(RecordsToEliminate.begin(),
                                  RecordsToEliminate.end());
+  Plan.RecordsToRemove.assign(RecordsToRemove.begin(), RecordsToRemove.end());
   auto AddDiscarded = [&](Value *Lock) {
     if (!Lock)
       return;
@@ -46,7 +49,7 @@ LockSlotNormalization llvm::jeandle::lock::planLockSlotNormalization(
 /// discarded lock slot.
 static bool isEliminatedLockUse(const Use &U,
                                 ArrayRef<EliminatedMonitorRecord> Records) {
-  auto *CB = dyn_cast<CallInst>(U.getUser());
+  auto *CB = dyn_cast<CallBase>(U.getUser());
   if (!CB)
     return false;
   return llvm::any_of(Records, [&](const EliminatedMonitorRecord &Record) {
@@ -63,12 +66,15 @@ static bool isEliminatedLockUse(const Use &U,
 /// eliminated monitor enter.  The encoding cell is replaced in place so no
 /// instruction held by the verified region becomes stale.
 static void
-eliminateDeoptMonitorRecords(CallInst *CB,
-                             ArrayRef<unsigned> EncodingOperandIndices) {
+eliminateDeoptMonitorRecords(CallBase *CB,
+                             ArrayRef<EliminatedMonitorRecord> Records) {
   auto Deopt = CB->getOperandBundle(LLVMContext::OB_deopt);
   assert(Deopt && "eliminated record must belong to a deopt bundle");
 
-  for (unsigned EncodingOperandIndex : EncodingOperandIndices) {
+  for (const EliminatedMonitorRecord &Record : Records) {
+    if (Record.Call != CB || Record.AlreadyEliminated)
+      continue;
+    unsigned EncodingOperandIndex = Record.EncodingOperandIndex;
     const Use &EncodingUse = Deopt->Inputs[EncodingOperandIndex];
     auto *Encoding = dyn_cast<ConstantInt>(EncodingUse.get());
     assert(Encoding && Encoding->getBitWidth() == 64 &&
@@ -89,6 +95,52 @@ eliminateDeoptMonitorRecords(CallInst *CB,
   }
 }
 
+/// Delete the exact encoding/owner/lock triplets named by RecordsToRemove.
+/// Rebuilding the call preserves every other operand bundle and shifts the
+/// remaining operand indices consistently.
+static void removeDeoptMonitorRecords(ArrayRef<RemovedMonitorRecord> Records) {
+  SmallVector<CallBase *, 4> Calls;
+  for (const RemovedMonitorRecord &Record : Records)
+    if (!llvm::is_contained(Calls, Record.Call))
+      Calls.push_back(Record.Call);
+
+  for (CallBase *CB : Calls) {
+    auto Deopt = CB->getOperandBundle(LLVMContext::OB_deopt);
+    assert(Deopt && "removed monitor record must belong to a deopt bundle");
+
+    SmallDenseSet<unsigned, 8> RemovedIndices;
+    for (const RemovedMonitorRecord &Record : Records) {
+      if (Record.Call != CB)
+        continue;
+      RemovedIndices.insert(Record.EncodingOperandIndex);
+      RemovedIndices.insert(Record.OwnerOperandIndex);
+      RemovedIndices.insert(Record.LockOperandIndex);
+    }
+
+    SmallVector<Value *, 16> Inputs;
+    for (unsigned I = 0; I != Deopt->Inputs.size(); ++I)
+      if (!RemovedIndices.contains(I))
+        Inputs.push_back(Deopt->Inputs[I].get());
+
+    SmallVector<OperandBundleDef, 4> Bundles;
+    CB->getOperandBundlesAsDefs(Bundles);
+    auto DeoptBundle =
+        llvm::find_if(Bundles, [](const OperandBundleDef &Bundle) {
+          return Bundle.getTag() == "deopt";
+        });
+    assert(DeoptBundle != Bundles.end() &&
+           "deopt bundle disappeared during normalization");
+    if (DeoptBundle != Bundles.end())
+      *DeoptBundle = OperandBundleDef("deopt", Inputs);
+
+    CallBase *NewCB = CallBase::Create(CB, Bundles, CB->getIterator());
+    NewCB->takeName(CB);
+    NewCB->copyMetadata(*CB);
+    CB->replaceAllUsesWith(NewCB);
+    CB->eraseFromParent();
+  }
+}
+
 void llvm::jeandle::lock::applyLockSlotNormalization(
     MonitorRegion &Region, const LockSlotNormalization &Plan) {
   for (Instruction *I : Region.LifetimeMarkersToErase)
@@ -104,30 +156,35 @@ void llvm::jeandle::lock::applyLockSlotNormalization(
     });
   }
 
-  SmallVector<CallInst *, 4> Calls;
+  SmallVector<CallBase *, 4> Calls;
   for (const EliminatedMonitorRecord &Record : Plan.RecordsToEliminate)
     if (!llvm::is_contained(Calls, Record.Call))
       Calls.push_back(Record.Call);
-  for (CallInst *CB : Calls) {
-    SmallVector<unsigned, 4> EncodingOperandIndices;
+  for (CallBase *CB : Calls) {
+    SmallVector<EliminatedMonitorRecord, 4> Records;
     for (const EliminatedMonitorRecord &Record : Plan.RecordsToEliminate)
       if (Record.Call == CB)
-        EncodingOperandIndices.push_back(Record.EncodingOperandIndex);
-    eliminateDeoptMonitorRecords(CB, EncodingOperandIndices);
+        Records.push_back(Record);
+    eliminateDeoptMonitorRecords(CB, Records);
   }
 
   // A path may leave the coarsened region before the retained exit, typically
   // through a deopt or exceptional return.  Clone the retained unlock onto
   // every such edge before erasing the original region operations.
-  assert(!Region.EarlyExitPoints.empty() || !Plan.ExitTemplate ||
-         "retained exit must exist when no early exit is introduced");
+  assert((Region.EarlyExitPoints.empty() || Plan.ExitTemplate) &&
+         "early exit requires an unlock template");
   for (const MonitorRegion::EarlyExit &Early : Region.EarlyExitPoints) {
     Instruction *Point = Early.Point;
     if (!Point || !Point->getParent())
       continue;
-    CallInst *Exit = cast<CallInst>(Plan.ExitTemplate->clone());
-    Exit->insertBefore(Point->getIterator());
+    CallInst::Create(Plan.ExitTemplate, ArrayRef<OperandBundleDef>(),
+                     Point->getIterator());
   }
+
+  // This recreation must follow all index-based encoding edits and early-exit
+  // cloning, because it changes every later operand index and invalidates the
+  // original call pointers held by the plan.
+  removeDeoptMonitorRecords(Plan.RecordsToRemove);
 
   for (const MonitorOp &Op : Region.RemovedMonitorOps)
     if (Op.Call && Op.Call->getParent())

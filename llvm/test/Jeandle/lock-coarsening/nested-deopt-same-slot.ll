@@ -32,7 +32,7 @@ entry:
   call hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) %obj, ptr %lock0)
   call void @llvm.lifetime.start.p0(ptr %lock1)
   call hotspotcc void @jeandle.monitorenter_with_thin_lock(ptr addrspace(1) %obj, ptr %lock1)
-  call hotspotcc void @safepoint_like(ptr %lock0) [ "deopt"(i32 99, i32 99, i64 196620, ptr addrspace(1) %obj, ptr %lock0, i64 196620, ptr addrspace(1) %obj, ptr %lock1) ]
+  call hotspotcc void @safepoint_like(ptr %lock1) [ "deopt"(i32 99, i32 99, i64 196620, ptr addrspace(1) %obj, ptr %lock0, i64 196620, ptr addrspace(1) %obj, ptr %lock1) ]
   call hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) %obj, ptr %lock1)
   call void @llvm.lifetime.end.p0(ptr %lock1)
   call hotspotcc void @jeandle.monitorexit_with_thin_lock(ptr addrspace(1) %obj, ptr %lock0)

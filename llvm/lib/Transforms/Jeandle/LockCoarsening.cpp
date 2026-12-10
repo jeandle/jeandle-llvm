@@ -269,7 +269,7 @@ static bool isReadOnlyHelper(Function &Callee,
   return true;
 }
 
-static bool isReadOnlyHelperCall(CallInst &Call) {
+static bool isReadOnlyHelperCall(CallBase &Call) {
   if (Call.doesNotAccessMemory() || Call.onlyReadsMemory())
     return true;
   auto *Callee =
@@ -1026,7 +1026,7 @@ findCoveredCandidate(CallInst &EnterCall, LockStackAnalysis &Stack,
             // current_thread_obj).  Crossing it does not change the monitor
             // state or expose the discarded BasicLock.
             if (Locks.size() > 1 && CB->doesNotThrow() &&
-                CB->doesNotAccessMemory()) {
+                isReadOnlyHelperCall(*CB)) {
               if (!llvm::is_contained(Candidate.RegionCalls, CB))
                 Candidate.RegionCalls.push_back(CB);
               continue;
@@ -1195,17 +1195,19 @@ static bool coarsenOne(Function &F, LockStackAnalysis &Stack,
           continue;
 
         SmallVector<EliminatedMonitorRecord, 4> RecordsToEliminate;
+        SmallVector<RemovedMonitorRecord, 4> RecordsToRemove;
         std::string Reason;
         if (!Verifier.verifyBeforeRewrite(*Candidate, &Stack, &Reason,
-                                          &RecordsToEliminate)) {
+                                          &RecordsToEliminate,
+                                          &RecordsToRemove)) {
           ++NumVerifierRejectedCandidates;
           LLVM_DEBUG(dbgs() << "Jeandle " << Rule.Name
                             << " lock coarsening rejected: " << Reason << "\n");
           continue;
         }
 
-        LockSlotNormalization Plan =
-            planLockSlotNormalization(*Candidate, RecordsToEliminate);
+        LockSlotNormalization Plan = planLockSlotNormalization(
+            *Candidate, RecordsToEliminate, RecordsToRemove);
         applyLockSlotNormalization(*Candidate, Plan);
         ++NumCoarsenedBoundaries;
         LLVM_DEBUG(dbgs() << "Jeandle " << Rule.Name
@@ -1238,5 +1240,13 @@ PreservedAnalyses LockCoarsening::run(Function &F,
       break;
     Changed = true;
   }
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  if (!Changed)
+    return PreservedAnalyses::all();
+
+  // Lock coarsening only rewrites instructions in place; the CFG and
+  // dominance relationships are unchanged.  Keep CFG-derived analyses
+  // valid so later passes do not recompute the dominator tree.
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
 }

@@ -219,8 +219,21 @@ bool hasOnlyExpectedLockSlotUses(const MonitorRegion &Region,
 /// record keeps its own BasicLock slot instead of being folded onto the
 /// retained slot; the VM replays one eliminated monitor enter for it.
 struct EliminatedMonitorRecord {
-  CallInst *Call = nullptr;
+  CallBase *Call = nullptr;
   unsigned EncodingOperandIndex = 0;
+  unsigned LockOperandIndex = 0;
+  /// True when the record already has index=2.  It only needs protection from
+  /// discarded-slot RAUW; its encoding must not be rewritten again.
+  bool AlreadyEliminated = false;
+};
+
+/// One duplicate monitor record to delete from a deopt bundle.  Repeating a
+/// BasicLock slot in one bundle describes the same acquisition observed
+/// through several inline scopes, so only one record may survive.
+struct RemovedMonitorRecord {
+  CallBase *Call = nullptr;
+  unsigned EncodingOperandIndex = 0;
+  unsigned OwnerOperandIndex = 0;
   unsigned LockOperandIndex = 0;
 };
 
@@ -229,19 +242,19 @@ struct EliminatedMonitorRecord {
 ///
 /// All such records must name the retained object.  Index=1 PEA records are
 /// rejected; index=2 records from an earlier coarsening step are accepted.
-/// If every record shares one BasicLock, they describe one acquisition seen
-/// from several inline scopes and normalization folds them onto RetainedLock.
-/// If the records use distinct BasicLock slots, one becomes the retained
-/// monitor and the rest become index=2 records that keep their own slots and
-/// are replayed by relock_objects.  Ambiguous mixed shared/distinct bundles are
-/// rejected, as are malformed bundles, foreign owners, and all-eliminated
-/// bundles with no real record to anchor the rewrite.  RecordsToEliminate,
-/// when provided, receives the exact cells of the records that become
-/// eliminated.
+/// Records are grouped by BasicLock slot.  Within a group one real record
+/// survives and the remaining records are removed from the bundle.  A group
+/// on a discarded slot is represented by one index=2 record so
+/// relock_objects replays its monitor enter.  Mixed bundles containing both
+/// repeated and singleton slots are handled by the same rule.  Malformed
+/// bundles, foreign owners, and groups without a real anchor are rejected.
+/// When provided, RecordsToEliminate and RecordsToRemove receive the exact
+/// records to rewrite or delete.
 bool hasOnlyRewritableDeoptLockUses(
     const MonitorRegion &Region, ArrayRef<Value *> DiscardedLocks,
     Value *RetainedObject,
-    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate = nullptr);
+    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate = nullptr,
+    SmallVectorImpl<RemovedMonitorRecord> *RecordsToRemove = nullptr);
 
 //===----------------------------------------------------------------------===//
 // Global monitor stack analysis

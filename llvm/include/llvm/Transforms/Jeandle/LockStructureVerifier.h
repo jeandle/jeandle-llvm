@@ -45,12 +45,13 @@ public:
   /// rewrite (or the retained enter itself), preventing a leaked inner lock.
   /// When RecordsToEliminate is provided, it receives the deopt monitor
   /// records that must keep their own BasicLock slot as eliminated recursive
-  /// records during slot normalization.
-  bool verifyBeforeRewrite(const MonitorRegion &Region,
-                           const LockStackAnalysis *Stack = nullptr,
-                           std::string *Reason = nullptr,
-                           SmallVectorImpl<EliminatedMonitorRecord>
-                               *RecordsToEliminate = nullptr) const;
+  /// records during slot normalization.  RecordsToRemove receives duplicate
+  /// monitor records that must be deleted from a bundle.
+  bool verifyBeforeRewrite(
+      const MonitorRegion &Region, const LockStackAnalysis *Stack = nullptr,
+      std::string *Reason = nullptr,
+      SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate = nullptr,
+      SmallVectorImpl<RemovedMonitorRecord> *RecordsToRemove = nullptr) const;
 };
 
 } // namespace jeandle::lock

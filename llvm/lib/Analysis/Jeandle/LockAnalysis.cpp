@@ -61,7 +61,11 @@ std::optional<MonitorOp> llvm::jeandle::lock::getMonitorOp(Instruction &I) {
   if (!Mode)
     return std::nullopt;
 
-  assert(CI->doesNotThrow() && "monitor JavaOp must be nounwind");
+  // The frontend contract is that a monitor JavaOp never throws, so no
+  // exception edge can leave the protected region between the acquisition and
+  // its release.
+  if (!CI->doesNotThrow())
+    return std::nullopt;
 
   return MonitorOp{CI, CI->getArgOperand(0), CI->getArgOperand(1), *Mode,
                    IsEnter};
@@ -239,7 +243,8 @@ bool llvm::jeandle::lock::hasOnlyExpectedLockSlotUses(
 bool llvm::jeandle::lock::hasOnlyRewritableDeoptLockUses(
     const MonitorRegion &Region, ArrayRef<Value *> DiscardedLocks,
     Value *RetainedObject,
-    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate) {
+    SmallVectorImpl<EliminatedMonitorRecord> *RecordsToEliminate,
+    SmallVectorImpl<RemovedMonitorRecord> *RecordsToRemove) {
   Value *RetainedLock =
       Region.RetainedEnter.Lock->stripPointerCastsAndAliases();
 
@@ -302,72 +307,96 @@ bool llvm::jeandle::lock::hasOnlyRewritableDeoptLockUses(
     if (Records.empty())
       continue;
 
-    // Repeated records for the same BasicLock describe one acquisition
-    // observed from several inline scopes.  Normalization may safely RAUW
-    // them onto RetainedLock: the VM then sees exactly one real monitor, which
-    // preserves the historical single-slot representation and avoids an
-    // unnecessary monitor entry on the hot path.
-    SmallVector<Value *, 4> Slots;
-    for (const jeandle::pea::ParsedDeoptMonitor *Monitor : Records)
-      Slots.push_back(Deopt.Inputs[Monitor->LockCell.OperandIndex]
-                          .get()
-                          ->stripPointerCastsAndAliases());
-    bool AllSameSlot =
-        llvm::all_of(Slots, [&](Value *Slot) { return Slot == Slots.front(); });
-    if (AllSameSlot)
-      continue;
-
-    // TODO: Support mixed shared/distinct bundles by grouping records by
-    // BasicLock slot.  A group with more than one record is one acquisition
-    // observed from several inline scopes (keep one real record and fold the
-    // duplicates); a singleton group is an independent acquisition and
-    // becomes an index=2 eliminated record.  Keep rejecting until a real
-    // workload needs this shape.
-    //
-    // Once two records disagree on the slot, every slot in the bundle must be
-    // distinct.  A bundle that duplicates some slots but not others is
-    // ambiguous: we cannot tell which equal slots denote the same lexical
-    // acquisition.
-    if (llvm::any_of(Slots,
-                     [&](Value *Slot) { return llvm::count(Slots, Slot) > 1; }))
-      return false;
-
-    // Prefer the record that already owns the retained slot.  A bundle from
-    // the second region often names only that region's lock, in which case
-    // RAUW onto RetainedLock is exactly right because the bundle has a single
-    // monitor record.  If several records name distinct discarded slots, the
-    // first one becomes the real retained record and the others are encoded as
-    // index=2.
-    unsigned RealIndex = Records.size();
+    // A BasicLock slot identifies one acquisition.  Repeated records for a
+    // slot describe that acquisition through several inline scopes, so only
+    // one real record may survive.  Grouping also supports mixed bundles with
+    // both repeated slots and unrelated singleton slots.
+    SmallVector<std::pair<Value *, SmallVector<unsigned, 4>>, 4> Groups;
     for (unsigned I = 0; I != Records.size(); ++I) {
-      if (Records[I]->Eliminated)
-        continue;
-      Value *Lock = Deopt.Inputs[Records[I]->LockCell.OperandIndex].get();
-      if (Lock->stripPointerCastsAndAliases() == RetainedLock) {
-        RealIndex = I;
+      Value *Slot = Deopt.Inputs[Records[I]->LockCell.OperandIndex]
+                        .get()
+                        ->stripPointerCastsAndAliases();
+      auto It = llvm::find_if(
+          Groups, [Slot](const auto &Group) { return Group.first == Slot; });
+      if (It == Groups.end())
+        Groups.push_back({Slot, {I}});
+      else
+        It->second.push_back(I);
+    }
+
+    auto RealRecord = [&](const auto &Group) {
+      for (unsigned I : Group.second)
+        if (!Records[I]->Eliminated)
+          return I;
+      return static_cast<unsigned>(Records.size());
+    };
+
+    // A deopt bundle describes one monitor path.  The retained slot's real
+    // record is the anchor; if the bundle has no retained-slot record, the
+    // first group with a real record anchors the path.  Every other group
+    // keeps its own BasicLock and becomes an index=2 replay record.
+    unsigned AnchorGroup = Groups.size();
+    for (unsigned G = 0; G != Groups.size(); ++G)
+      if (Groups[G].first == RetainedLock &&
+          RealRecord(Groups[G]) != Records.size()) {
+        AnchorGroup = G;
         break;
       }
-    }
-    if (RealIndex == Records.size())
-      for (unsigned I = 0; I != Records.size(); ++I)
-        if (!Records[I]->Eliminated) {
-          RealIndex = I;
+    if (AnchorGroup == Groups.size())
+      for (unsigned G = 0; G != Groups.size(); ++G)
+        if (RealRecord(Groups[G]) != Records.size()) {
+          AnchorGroup = G;
           break;
         }
-    // An all-eliminated bundle has no real monitor to anchor the slot
-    // rewrite.  Such a bundle is outside the current coarsening contract.
-    if (RealIndex == Records.size())
+    if (AnchorGroup == Groups.size())
       return false;
 
-    // Every remaining record has its own BasicLock slot.  Encode it as an
-    // eliminated record so relock_objects replays its monitor enter.
-    for (unsigned I = 0; I != Records.size(); ++I) {
-      if (I == RealIndex || Records[I]->Eliminated)
+    // If the anchor is a discarded slot, its surviving real record will be
+    // RAUW'ed onto the retained slot.  A pre-existing retained-slot group
+    // would then contribute a second monitor record for the same BasicLock.
+    // Reject this uncommon input instead of guessing which record the VM
+    // should replay.
+    if (Groups[AnchorGroup].first != RetainedLock)
+      for (const auto &Group : Groups)
+        if (Group.first == RetainedLock)
+          return false;
+
+    for (unsigned G = 0; G != Groups.size(); ++G) {
+      auto &Group = Groups[G];
+      unsigned RealIndex = RealRecord(Group);
+      // A non-anchor group produced by an earlier coarsening step may consist
+      // entirely of index=2 records.  Keep its first record as the protected
+      // replay record; it needs no encoding rewrite.
+      if (RealIndex == Records.size()) {
+        if (G == AnchorGroup)
+          return false;
+        RealIndex = Group.second.front();
+      }
+
+      // Keep one record per slot.  A surviving duplicate would make the VM
+      // restore the same BasicLock twice with one displaced header.  This rule
+      // applies to every group, including the anchor.
+      for (unsigned I : Group.second) {
+        if (I == RealIndex)
+          continue;
+        if (!RecordsToRemove)
+          return false;
+        RecordsToRemove->push_back({CB, Records[I]->EncodingCell.OperandIndex,
+                                    Records[I]->OwnerCell.OperandIndex,
+                                    Records[I]->LockCell.OperandIndex});
+      }
+
+      if (G == AnchorGroup)
         continue;
-      if (RecordsToEliminate)
-        RecordsToEliminate->push_back({cast<CallInst>(CB),
-                                       Records[I]->EncodingCell.OperandIndex,
-                                       Records[I]->LockCell.OperandIndex});
+
+      // Non-anchor groups represent independent acquisitions.  Preserve one
+      // record on its own slot and mark it index=2 for relock_objects.
+      bool AlreadyEliminated = Records[RealIndex]->Eliminated;
+      if (!RecordsToEliminate)
+        return false;
+      RecordsToEliminate->push_back(
+          {CB, Records[RealIndex]->EncodingCell.OperandIndex,
+           Records[RealIndex]->LockCell.OperandIndex, AlreadyEliminated});
     }
   }
   return true;
