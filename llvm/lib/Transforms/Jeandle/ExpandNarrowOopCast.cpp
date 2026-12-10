@@ -9,129 +9,213 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/ExpandNarrowOopCast.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/IR/Function.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/InlineCost.h"
 #include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/InstIterator.h"
-#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
-#include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Support/Debug.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 using namespace llvm;
 
-#define DEBUG_TYPE "expand-narrow-oop-cast"
-
 namespace {
 
-static unsigned getPointerAddressSpace(Type *Ty) {
-  auto *PT = dyn_cast<PointerType>(Ty);
-  return PT ? PT->getAddressSpace() : ~0U;
-}
-
-static bool moduleUsesCompressedOops(Module &M) {
-  if (!M.getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
-    return false;
-
-  for (Function &F : M) {
-    if (F.hasFnAttribute(jeandle::Attribute::JavaMethod) &&
-        F.hasFnAttribute(jeandle::Attribute::UseCompressedOops))
-      return true;
-  }
-  return false;
-}
-
-} // end anonymous namespace
-
-PreservedAnalyses ExpandNarrowOopCast::run(Module &M, ModuleAnalysisManager &) {
-
-  if (!moduleUsesCompressedOops(M))
-    return PreservedAnalyses::all();
-
-  // Collect every addrspacecast between AS1 (Java heap) and AS3 (narrow oop)
-  // in a single pass over the module: both AddrSpaceCastInst instructions and
-  // constant addrspacecast expressions nested in instruction operands.
-  SmallVector<AddrSpaceCastInst *, 16> Casts;
-  SmallVector<Use *, 16> ConstCastOps;
-  for (Function &F : M) {
-    for (Instruction &I : instructions(F)) {
-      // Instruction-level addrspacecast (e.g. encoding a runtime oop).
-      if (auto *Cast = dyn_cast<AddrSpaceCastInst>(&I))
-        Casts.push_back(Cast);
-
-      // Constant addrspacecast nested in operands (e.g. encoding a null oop).
-      for (Use &Op : I.operands()) {
-        auto *CE = dyn_cast<ConstantExpr>(Op.get());
-        if (!CE || CE->getOpcode() != Instruction::AddrSpaceCast)
-          continue;
-        unsigned SrcAS = getPointerAddressSpace(CE->getOperand(0)->getType());
-        unsigned DstAS = getPointerAddressSpace(CE->getType());
-        const bool IsNarrowPair =
-            (SrcAS == jeandle::AddrSpace::JavaHeapAddrSpace &&
-             DstAS == jeandle::AddrSpace::NarrowOopAddrSpace) ||
-            (SrcAS == jeandle::AddrSpace::NarrowOopAddrSpace &&
-             DstAS == jeandle::AddrSpace::JavaHeapAddrSpace);
-        if (!IsNarrowPair)
-          continue;
-        ConstCastOps.push_back(&Op);
-      }
-    }
-  }
-
-  if (Casts.empty() && ConstCastOps.empty())
-    return PreservedAnalyses::all();
-
+class OopCastLowering {
+  Module &M;
+  bool VerifyOnly;
+  bool RequireDefinition;
+  DenseMap<Constant *, Constant *> Rebuilt;
   Function *Encode = nullptr;
   Function *Decode = nullptr;
-  if (!Casts.empty()) {
-    Encode = M.getFunction("jeandle.encode_heap_oop");
-    assert(Encode != nullptr && "jeandle.encode_heap_oop must exist");
-    Decode = M.getFunction("jeandle.decode_heap_oop");
-    assert(Decode != nullptr && "jeandle.decode_heap_oop must exist");
-  }
-
   bool Changed = false;
 
-  // ConstantExpr(null) with a addrspacecast opcode
-  for (Use *Op : ConstCastOps) {
-    auto *CE = cast<ConstantExpr>(Op->get());
-    if (!isa<ConstantPointerNull>(CE->getOperand(0)))
-      continue;
-    Constant *NullInDst =
-        ConstantPointerNull::get(cast<PointerType>(CE->getType()));
-    Op->set(NullInDst);
-    Changed = true;
+  Expected<Function *> helper(Type *Src, Type *Dst) {
+    bool Encoding =
+        Src->getPointerAddressSpace() == jeandle::AddrSpace::JavaHeapAddrSpace;
+    Function *&F = Encoding ? Encode : Decode;
+    if (F)
+      return F;
+    StringRef Name =
+        Encoding ? "jeandle.encode_heap_oop" : "jeandle.decode_heap_oop";
+    F = M.getFunction(Name);
+    if (!F)
+      return createStringError("missing @" + Name);
+    if (F->getFunctionType() != FunctionType::get(Dst, {Src}, false) ||
+        F->getCallingConv() != CallingConv::Hotspot_JIT ||
+        !jeandle::hasNullableOopParameter(*F) ||
+        F->hasRetAttribute(Attribute::NonNull) ||
+        F->getAttributes().getRetDereferenceableBytes() ||
+        !F->hasFnAttribute("gc-leaf-function") || !F->doesNotThrow())
+      return createStringError("invalid signature or leaf contract for @" +
+                               Name);
+    if (RequireDefinition &&
+        (F->isDeclaration() || F->isPresplitCoroutine() ||
+         F->getFnAttribute(jeandle::Attribute::LowerPhase).getValueAsString() !=
+             "9" ||
+         !isInlineViable(*F).isSuccess()))
+      return createStringError("expected inlineable phase-9 definition for @" +
+                               Name);
+    return F;
   }
 
-  // AddrSpaceCast instruction
-  for (AddrSpaceCastInst *Cast : Casts) {
-    unsigned SrcAS = getPointerAddressSpace(Cast->getOperand(0)->getType());
-    unsigned DstAS = getPointerAddressSpace(Cast->getType());
+  Expected<Constant *> rebuild(Constant *C) {
+    if (isa<GlobalValue, BlockAddress>(C) || !C->getNumOperands())
+      return C;
+    auto It = Rebuilt.find(C);
+    if (It != Rebuilt.end())
+      return It->second;
 
-    Function *Callee = nullptr;
-    if (SrcAS == jeandle::AddrSpace::JavaHeapAddrSpace &&
-        DstAS == jeandle::AddrSpace::NarrowOopAddrSpace) {
-      Callee = Encode;
-    } else if (SrcAS == jeandle::AddrSpace::NarrowOopAddrSpace &&
-               DstAS == jeandle::AddrSpace::JavaHeapAddrSpace) {
-      Callee = Decode;
-    } else {
-      continue;
+    SmallVector<Constant *, 4> Ops;
+    bool Different = false;
+    for (Value *V : C->operands()) {
+      auto R = rebuild(cast<Constant>(V));
+      if (!R)
+        return R.takeError();
+      Ops.push_back(*R);
+      Different |= V != *R;
     }
+    Constant *Result = C;
+    auto *CE = dyn_cast<ConstantExpr>(C);
+    if (CE && CE->getOpcode() == Instruction::AddrSpaceCast &&
+        jeandle::isOopCast(Ops[0]->getType(), CE->getType())) {
+      if (VerifyOnly || !isa<ConstantPointerNull>(Ops[0]))
+        return createStringError("cannot lower constant oop addrspacecast");
+      Result = ConstantPointerNull::get(cast<PointerType>(C->getType()));
+    } else if (Different) {
+      if (CE)
+        Result = CE->getWithOperands(Ops);
+      else if (auto *S = dyn_cast<ConstantStruct>(C))
+        Result = ConstantStruct::get(S->getType(), Ops);
+      else if (auto *A = dyn_cast<ConstantArray>(C))
+        Result = ConstantArray::get(A->getType(), Ops);
+      else if (isa<ConstantVector>(C))
+        Result = ConstantVector::get(Ops);
+      else
+        return createStringError(
+            "unsupported constant containing oop addrspacecast");
+    }
+    Rebuilt[C] = Result;
+    return Result;
+  }
 
-    IRBuilder<> Builder(Cast);
-    CallInst *Call = Builder.CreateCall(Callee, {Cast->getOperand(0)});
-    Call->setCallingConv(CallingConv::Hotspot_JIT);
-    Cast->replaceAllUsesWith(Call);
+  Error visitOperands(User &U) {
+    for (Use &Op : U.operands()) {
+      auto *C = dyn_cast_or_null<Constant>(Op.get());
+      if (!C)
+        continue;
+      auto R = rebuild(C);
+      if (!R)
+        return R.takeError();
+      if (*R != C) {
+        Op.set(*R);
+        Changed = true;
+      }
+    }
+    return Error::success();
+  }
+
+  Error visitInstruction(Instruction &I) {
+    if (Error E = visitOperands(I))
+      return E;
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      if (!VerifyOnly)
+        return Error::success();
+      // getCalledFunction() returns null for an ABI-mismatched direct call.
+      auto *F = dyn_cast<Function>(
+          CB->getCalledOperand()->stripPointerCastsAndAliases());
+      if (!F || (F->getName() != "jeandle.encode_heap_oop" &&
+                 F->getName() != "jeandle.decode_heap_oop"))
+        return Error::success();
+      Value *Input = jeandle::getOopConversionInput(*CB);
+      if (!Input)
+        return createStringError("invalid oop conversion call to @" +
+                                 F->getName());
+      auto H = helper(Input->getType(), CB->getType());
+      if (!H)
+        return H.takeError();
+      // The callee body can be viable while its GC or personality is
+      // incompatible with this caller. Use the same check as InlineFunction.
+      InlineFunctionInfo IFI;
+      InlineResult CanInline = CanInlineCallSite(*CB, IFI);
+      if (!CanInline.isSuccess())
+        return createStringError("cannot inline @" + F->getName() + ": " +
+                                 CanInline.getFailureReason());
+      return Error::success();
+    }
+    auto *Cast = dyn_cast<AddrSpaceCastInst>(&I);
+    if (!Cast || !jeandle::isOopCast(Cast->getSrcTy(), Cast->getDestTy()))
+      return Error::success();
+    if (VerifyOnly)
+      return createStringError(
+          "residual scalar oop addrspacecast before statepoints");
+    Value *Input = Cast->getOperand(0);
+    Value *Result;
+    if (isa<ConstantPointerNull>(Input)) {
+      Result = ConstantPointerNull::get(cast<PointerType>(Cast->getType()));
+    } else {
+      auto H = helper(Input->getType(), Cast->getType());
+      if (!H)
+        return H.takeError();
+      IRBuilder<> B(Cast);
+      auto *Call = B.CreateCall(*H, {Input});
+      Call->setCallingConv((*H)->getCallingConv());
+      Result = Call;
+    }
+    Cast->replaceAllUsesWith(Result);
     Cast->eraseFromParent();
     Changed = true;
+    return Error::success();
   }
 
-  if (!Changed)
-    return PreservedAnalyses::all();
+public:
+  OopCastLowering(Module &M, bool VerifyOnly, bool RequireDefinition)
+      : M(M), VerifyOnly(VerifyOnly), RequireDefinition(RequireDefinition) {}
 
-  PreservedAnalyses PA;
-  PA.preserveSet<CFGAnalyses>();
-  return PA;
+  Expected<PreservedAnalyses> run() {
+    if (!jeandle::moduleUsesCompressedOops(M))
+      return PreservedAnalyses::all();
+    // Each GlobalValue is its own root. Recursion into immutable constants
+    // stops at global references, including cycles in global initializers.
+    for (GlobalValue &G : M.global_values()) {
+      if (Error E = visitOperands(G))
+        return createStringError("@" + G.getName() + ": " +
+                                 toString(std::move(E)));
+      if (auto *F = dyn_cast<Function>(&G))
+        for (BasicBlock &BB : *F)
+          for (Instruction &I : make_early_inc_range(BB))
+            if (Error E = visitInstruction(I))
+              return createStringError("@" + F->getName() + ": " +
+                                       toString(std::move(E)));
+    }
+    if (!Changed)
+      return PreservedAnalyses::all();
+    PreservedAnalyses PA;
+    PA.preserve<FunctionAnalysisManagerModuleProxy>();
+    PA.preserveSet<CFGAnalyses>();
+    return PA;
+  }
+};
+
+PreservedAnalyses runOopCasts(Module &M, bool VerifyOnly,
+                              std::string *Diagnostic) {
+  auto Result = OopCastLowering(M, VerifyOnly, VerifyOnly || Diagnostic).run();
+  if (Result)
+    return *Result;
+  std::string Message = toString(Result.takeError());
+  if (Diagnostic)
+    *Diagnostic = std::move(Message);
+  else
+    M.getContext().emitError(Message);
+  return PreservedAnalyses::none();
+}
+} // namespace
+
+PreservedAnalyses ExpandNarrowOopCast::run(Module &M, ModuleAnalysisManager &) {
+  return runOopCasts(M, /*VerifyOnly=*/false, Diagnostic);
+}
+
+PreservedAnalyses VerifyJeandleOopCasts::run(Module &M, ModuleAnalysisManager &) {
+  return runOopCasts(M, /*VerifyOnly=*/true, Diagnostic);
 }

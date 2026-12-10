@@ -30,6 +30,7 @@
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ValueHandle.h"
@@ -456,13 +457,41 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     return PreservedAnalyses::all();
 
   // Prove the entire slice before changing any uses or CFG edges.
-  auto &NullDT = FAM.getResult<DominatorTreeAnalysis>(F);
-  auto &NullAC = FAM.getResult<AssumptionAnalysis>(F);
-  auto &NullLI = FAM.getResult<LoopAnalysis>(F);
   SmallVector<std::pair<ICmpInst *, bool>, 8> Known;
   SmallVector<std::pair<ICmpInst *, Value *>, 16> Candidates;
+  constexpr unsigned MaxQueries = 128;
+  struct UseCandidates {
+    SmallVector<Use *, 16> First, Additional;
+  };
+  UseCandidates ConversionUses, OtherUses;
+  SmallPtrSet<Value *, 32> Queued;
+  auto Queue = [&](Value *V, UseCandidates &Uses) {
+    if (Uses.First.size() == MaxQueries || V->use_empty() ||
+        !Queued.insert(V).second)
+      return;
+    bool First = true;
+    for (Use &U : V->uses()) {
+      if (!isa<Instruction>(U.getUser()))
+        continue;
+      (First ? Uses.First : Uses.Additional).push_back(&U);
+      First = false;
+      if (Uses.Additional.size() == MaxQueries)
+        break;
+    }
+  };
   for (BasicBlock &BB : F)
     for (Instruction &I : BB) {
+      if (jeandle::isJavaOopType(I.getType())) {
+        auto *Cast = dyn_cast<AddrSpaceCastInst>(&I);
+        auto *CB = dyn_cast<CallBase>(&I);
+        if ((Cast && jeandle::isOopCast(Cast->getSrcTy(), Cast->getDestTy())) ||
+            (CB && jeandle::getOopConversionInput(*CB)))
+          Queue(&I, ConversionUses);
+        else if (isa<PHINode, SelectInst, FreezeInst>(I) ||
+                 (isa<GetElementPtrInst>(I) &&
+                  cast<GetElementPtrInst>(I).hasAllZeroIndices()))
+          Queue(&I, OtherUses);
+      }
       auto *Cmp = dyn_cast<ICmpInst>(&I);
       if (!Cmp || !Cmp->isEquality() || Cmp->use_empty())
         continue;
@@ -474,7 +503,18 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
       if (Pointer)
         Candidates.emplace_back(Cmp, Pointer);
     }
-  constexpr unsigned MaxQueries = 128;
+  // A leaf can be proved null only if the IR tests that very SSA value.
+  // Collect its uses after the definitions so casts keep their own priority.
+  for (auto [Cmp, Pointer] : Candidates)
+    if (jeandle::isJavaOopType(Pointer->getType()) && !isa<Constant>(Pointer))
+      Queue(Pointer, OtherUses);
+  if (Candidates.empty() && ConversionUses.First.empty() &&
+      OtherUses.First.empty())
+    return PreservedAnalyses::all();
+
+  auto &NullDT = FAM.getResult<DominatorTreeAnalysis>(F);
+  auto &NullAC = FAM.getResult<AssumptionAnalysis>(F);
+  jeandle::OopCheckFacts Facts(NullDT, NullAC);
   if (Candidates.size() > MaxQueries) {
     SmallPtrSet<Value *, 32> Conditions;
     collectJavaCheckConditions(F, Conditions);
@@ -484,10 +524,41 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     Candidates.truncate(MaxQueries);
   }
   for (auto [Cmp, Pointer] : Candidates) {
-    if (jeandle::knownDefinedNonNull(Pointer, Cmp, NullDT, NullAC, NullLI))
+    if (Facts.isKnownNull(Pointer, Cmp)) {
+      Known.emplace_back(Cmp, Cmp->getPredicate() == ICmpInst::ICMP_EQ);
+      continue;
+    }
+    if (Facts.knownDefinedNonNull(Pointer, Cmp, FAM.getResult<LoopAnalysis>(F)))
       Known.emplace_back(Cmp, Cmp->getPredicate() == ICmpInst::ICMP_NE);
   }
-  if (!Known.empty()) {
+  SmallVector<std::pair<Use *, Value *>, 16> Replacements;
+  // Give each candidate value a proof before spending more of the budget on
+  // one value's repeated call and frame-state uses.
+  SmallVector<Use *, 16> Uses = std::move(ConversionUses.First);
+  auto Append = [&](ArrayRef<Use *> Batch) {
+    append_range(Uses, Batch.take_front(MaxQueries - Uses.size()));
+  };
+  Append(OtherUses.First);
+  Append(ConversionUses.Additional);
+  Append(OtherUses.Additional);
+  for (Use *U : Uses) {
+    Value *V = U->get();
+    if (Facts.isKnownNull(*U)) {
+      Replacements.emplace_back(U, Constant::getNullValue(V->getType()));
+      continue;
+    }
+    Value *Input = jeandle::matchOopConversion(V);
+    Value *Original = Input ? jeandle::matchOopConversion(Input) : nullptr;
+    if (Original && Original->getType() == V->getType() &&
+        Facts.usesCompressedOops() &&
+        isGuaranteedNotToBeUndefOrPoison(Original, &NullAC,
+                                         cast<Instruction>(V), &NullDT))
+      Replacements.emplace_back(U, Original);
+  }
+  bool ChangedFacts = !Known.empty() || !Replacements.empty();
+  if (ChangedFacts) {
+    for (auto [Operand, Replacement] : Replacements)
+      Operand->set(Replacement);
     for (auto [Cmp, Result] : Known)
       Cmp->replaceAllUsesWith(ConstantInt::get(Cmp->getType(), Result));
     FAM.invalidate(F, PreservedAnalyses::none());
@@ -497,8 +568,6 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     BasicBlock *Check, *Pred, *Pass;
   };
   SmallVector<Edge, 16> Edges;
-  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
-  auto &AC = FAM.getResult<AssumptionAnalysis>(F);
   for (BasicBlock &BB : F) {
     auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
     auto *Cmp = BI && BI->isConditional()
@@ -561,6 +630,8 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     if (!Duplicable)
       continue;
 
+    auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    auto &AC = FAM.getResult<AssumptionAnalysis>(F);
     for (unsigned Idx = 0; Idx < PN->getNumIncomingValues(); ++Idx) {
       BasicBlock *Pred = PN->getIncomingBlock(Idx);
       // Only bypass checks on existing natural-loop backedges. This cannot
@@ -579,10 +650,11 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
       break;
   }
   if (Edges.empty())
-    return Known.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
+    return ChangedFacts ? PreservedAnalyses::none() : PreservedAnalyses::all();
 
   // All proofs precede mutation. Cloning/remapping preserves the expressions
   // on each edge; no memory facts are inferred across calls or fresh loads.
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
   DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
   for (auto [BB, Pred, Pass] : Edges) {
     // Another threaded check may have split either of these original edges.

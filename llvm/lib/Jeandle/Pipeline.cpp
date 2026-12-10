@@ -109,7 +109,7 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  PM = buildJeandlePipeline(PB, Level, Mode);
+  PM = buildJeandlePipeline(PB, Level, Mode, &Diagnostic);
 }
 
 // TODO: The pass selection/ordering is not optimal. We need to improve it.
@@ -162,9 +162,55 @@ static void addStripMiningPasses(ModulePassManager &PM,
   addCoverageVerifier(PM);
 }
 
+namespace {
+// LLVM module passes cannot return an Error. Keep the two fallible boundaries
+// with their continuations so both hosts stop before GC rewriting on failure.
+class CheckedOopPipeline : public PassInfoMixin<CheckedOopPipeline> {
+  ModulePassManager BeforeStatepoints;
+  ModulePassManager StatepointsAndLowering;
+  std::string *Diagnostic;
+
+public:
+  CheckedOopPipeline(ModulePassManager Before, ModulePassManager After,
+                     std::string *Diagnostic)
+      : BeforeStatepoints(std::move(Before)),
+        StatepointsAndLowering(std::move(After)), Diagnostic(Diagnostic) {}
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
+    for (bool VerifyOnly : {false, true}) {
+      std::string Message;
+      ModulePassManager Boundary;
+      if (VerifyOnly)
+        Boundary.addPass(VerifyJeandleOopCasts(&Message));
+      else
+        Boundary.addPass(ExpandNarrowOopCast(&Message));
+      Boundary.run(M, AM);
+      if (!Message.empty()) {
+        if (Diagnostic)
+          *Diagnostic = std::move(Message);
+        else
+          M.getContext().emitError(Message);
+        return PreservedAnalyses::none();
+      }
+      (VerifyOnly ? StatepointsAndLowering : BeforeStatepoints).run(M, AM);
+    }
+    return PreservedAnalyses::none();
+  }
+
+  void printPipeline(raw_ostream &OS, function_ref<StringRef(StringRef)> Map) {
+    OS << "expand-narrow-oop-cast,";
+    BeforeStatepoints.printPipeline(OS, Map);
+    OS << ",verify-jeandle-oop-casts,";
+    StatepointsAndLowering.printPipeline(OS, Map);
+  }
+  static bool isRequired() { return true; }
+};
+} // namespace
+
 ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
                                                  OptimizationLevel Level,
-                                                 PipelineMode Mode) {
+                                                 PipelineMode Mode,
+                                                 std::string *Diagnostic) {
   ModulePassManager PM;
   const bool CanInline = Mode == PipelineMode::MethodCompilation &&
                          JeandleInlinePolicy != InlinePolicy::Off;
@@ -482,21 +528,29 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // GPR-resident gate keeps this from fighting the O3 canonicalization of
   // FP-computed operands back to llvm.copysign (see CopySignStoreLowering).
   PM.addPass(createModuleToFunctionPassAdaptor(CopySignStoreLoweringPass()));
-  PM.addPass(ExpandNarrowOopCast());
+  PM.addPass(OopComparisons());
+  ModulePassManager BeforeStatepoints;
   // GVN PRE can split identical IV truncations between a poll's slow path
   // and its bypass edge. Hoist them before statepoint rewriting makes the
   // deopt uses opaque, then fold the resulting single-value PHIs below.
-  PM.addPass(createModuleToFunctionPassAdaptor(GVNHoistPass()));
-  PM.addPass(createModuleToFunctionPassAdaptor(NullCheckElimination()));
-  PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
-  PM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
-  PM.addPass(createModuleToFunctionPassAdaptor(CheckReadiness()));
+  BeforeStatepoints.addPass(createModuleToFunctionPassAdaptor(GVNHoistPass()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(NullCheckElimination()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(CheckReadiness()));
   if (shouldVerifyLoweredSafepoints())
-    PM.addPass(createModuleToFunctionPassAdaptor(
+    BeforeStatepoints.addPass(createModuleToFunctionPassAdaptor(
         SafepointCoverageVerifier(/*AfterLowering=*/true)));
-  PM.addPass(createModuleToFunctionPassAdaptor(LowerAtomicOops()));
-  PM.addPass(RewriteStatepointsForGC());
-  PM.addPass(createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(LowerAtomicOops()));
+  ModulePassManager StatepointsAndLowering;
+  StatepointsAndLowering.addPass(RewriteStatepointsForGC());
+  StatepointsAndLowering.addPass(
+      createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
   // Phase 9 is reserved for JavaOps that must be lowered after O3/RS4GC.
   //
   // JavaOperationLower(9) lowers GC barriers only after O3/RS4GC. Lowered G1
@@ -511,13 +565,21 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // safepoints and break that invariant. Delaying only the lowering preserves
   // optimization opportunities while keeping raw derived addresses local to the
   // final barrier code.
-  PM.addPass(JavaOperationLower(9));
-  PM.addPass(JavaOperationDeletion());
-  PM.addPass(createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
-  PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  StatepointsAndLowering.addPass(JavaOperationLower(9, Diagnostic));
+  StatepointsAndLowering.addPass(JavaOperationDeletion());
+  StatepointsAndLowering.addPass(
+      createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
+  StatepointsAndLowering.addPass(
+      createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  PM.addPass(CheckedOopPipeline(std::move(BeforeStatepoints),
+                                std::move(StatepointsAndLowering), Diagnostic));
   return PM;
 }
 
-void Pipeline::run(Module &M) { PM.run(M, MAM); }
+std::string Pipeline::run(Module &M) {
+  Diagnostic.clear();
+  PM.run(M, MAM);
+  return std::move(Diagnostic);
+}
 
 } // end namespace llvm::jeandle

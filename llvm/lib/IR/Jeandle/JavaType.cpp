@@ -24,6 +24,7 @@
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CommandLine.h"
@@ -43,6 +44,100 @@ STATISTIC(NumJavaTypeBudgetExhausted,
 // =============================================================================
 // Helpers
 // =============================================================================
+
+bool llvm::jeandle::isJavaOopBase(Value *V) {
+  SmallVector<Value *, 8> Pending{V};
+  SmallPtrSet<Value *, 16> Visited;
+  SmallVector<Value *, 8> Sources;
+  DenseMap<Value *, SmallVector<Value *, 2>> Users;
+  while (!Pending.empty()) {
+    Value *Input = Pending.pop_back_val();
+    if (!Visited.insert(Input).second)
+      continue;
+    if (Visited.size() > 32 || !isJavaOopType(Input->getType()))
+      return false;
+    auto Follow = [&](Value *Source) {
+      Pending.push_back(Source);
+      Users[Source].push_back(Input);
+    };
+    if (auto *Cast = dyn_cast<AddrSpaceCastOperator>(Input)) {
+      if (!isOopCast(Cast->getOperand(0)->getType(), Cast->getType()))
+        return false;
+      Follow(Cast->getOperand(0));
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(Input)) {
+      if (!GEP->hasAllZeroIndices())
+        return false;
+      Follow(GEP->getPointerOperand());
+      continue;
+    }
+    if (auto *FI = dyn_cast<FreezeInst>(Input)) {
+      if (!isProvenDefined(FI->getOperand(0)))
+        return false;
+      Follow(FI->getOperand(0));
+      continue;
+    }
+    if (auto *Phi = dyn_cast<PHINode>(Input)) {
+      if (Phi->getNumIncomingValues() > 32)
+        return false;
+      for (Value *Incoming : Phi->incoming_values())
+        Follow(Incoming);
+      continue;
+    }
+    if (auto *Select = dyn_cast<SelectInst>(Input)) {
+      Follow(Select->getTrueValue());
+      Follow(Select->getFalseValue());
+      continue;
+    }
+    if (auto *Load = dyn_cast<LoadInst>(Input)) {
+      if (Load->getPointerAddressSpace() != AddrSpace::JavaHeapAddrSpace &&
+          !getOopHandleId(Load->getPointerOperand()))
+        return false;
+    } else if (auto *Arg = dyn_cast<Argument>(Input)) {
+      if (!isJeandleJavaMethod(*Arg->getParent()) ||
+          Arg->hasPointeeInMemoryValueAttr())
+        return false;
+    } else if (auto *CB = dyn_cast<CallBase>(Input)) {
+      const Function *F = CB->getCalledFunction();
+      if (!F || CB->getFunctionType() != F->getFunctionType() ||
+          CB->getCallingConv() != F->getCallingConv())
+        return false;
+      if (Value *Source = getOopConversionInput(*CB)) {
+        Follow(Source);
+        continue;
+      }
+      if (!isJeandleJavaMethod(*F)) {
+        if (F->getCallingConv() != CallingConv::Hotspot_JIT || F->isVarArg() ||
+            !isWideOopType(F->getReturnType()))
+          return false;
+        LLVMContext &Ctx = F->getContext();
+        Type *Klass = PointerType::get(Ctx, 0);
+        Type *I32 = Type::getInt32Ty(Ctx), *I1 = Type::getInt1Ty(Ctx);
+        ArrayRef<Type *> Params = F->getFunctionType()->params();
+        if (F->getName() == "jeandle.new_instance") {
+          if (Params != ArrayRef<Type *>({Klass, I32, I1}))
+            return false;
+        } else if (F->getName() == "jeandle.new_array") {
+          if (Params != ArrayRef<Type *>({Klass, I32, I32, I32, I32, I1, I1}))
+            return false;
+        } else
+          return false;
+      }
+    } else if (!isa<ConstantPointerNull>(Input) && !isJavaHeapAtomicOop(Input)) {
+      return false;
+    }
+    Sources.push_back(Input);
+  }
+  // Every component must reach a reference source, including a cycle joined
+  // with an independently grounded select arm.
+  while (!Sources.empty()) {
+    Value *Source = Sources.pop_back_val();
+    if (Visited.erase(Source))
+      append_range(Sources, Users[Source]);
+  }
+  return Visited.empty();
+}
 
 /// Maximum recursion depth for extractKlassConstantImpl.
 /// Prevents infinite recursion on deeply nested or cyclic IR patterns.

@@ -21,6 +21,7 @@ public:
 
   static constexpr const char *HeapBase = "heap-base";
 
+  // A Java method compilation carries one !{i1 UseCompressedOops} operand.
   static constexpr const char *JavaMethodCompilation =
       "java-method-compilation";
 

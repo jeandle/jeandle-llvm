@@ -14,6 +14,8 @@ add_llvm_component_library(LLVMJeandleTransforms
   CharacterIntrinsicSpecialization.cpp
   CHADevirtualization.cpp
   ConstantFieldFolding.cpp
+  NarrowOopDeopt.cpp
+  OopComparisons.cpp
   ExpandNarrowOopCast.cpp
   InsertGCBarriers.cpp
   InvariantTypeCheckOptimization.cpp

@@ -13,6 +13,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -26,7 +27,9 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
@@ -38,6 +41,9 @@
 using namespace llvm;
 using namespace llvm::jeandle;
 using namespace llvm::PatternMatch;
+
+STATISTIC(NumOopFactBudgetExhausted,
+          "Number of oop nullness queries exhausting the proof budget");
 
 const char *llvm::jeandle::checkProofReasonName(CheckProofReason Reason) {
   switch (Reason) {
@@ -126,14 +132,187 @@ static bool isNonNullCoalescingSelect(SelectInst &SI, Instruction *Point,
   return false;
 }
 
+Value *llvm::jeandle::matchOopConversion(Value *V) {
+  if (auto *Cast = dyn_cast<AddrSpaceCastOperator>(V)) {
+    Value *Input = Cast->getOperand(0);
+    if (isOopCast(Input->getType(), V->getType()) && isJavaOopBase(Input))
+      return Input;
+  }
+  if (auto *Call = dyn_cast<CallBase>(V))
+    if (Value *Input = getOopConversionInput(*Call))
+      if (isJavaOopBase(Input))
+        return Input;
+  return nullptr;
+}
+
+namespace {
+struct OopFactPoint {
+  Instruction *Inst;
+  Value *Condition = nullptr;
+  bool Outcome = false;
+};
+
+static OopFactPoint incomingPoint(PHINode &PN, unsigned I) {
+  Instruction *Term = PN.getIncomingBlock(I)->getTerminator();
+  auto *Br = dyn_cast<BranchInst>(Term);
+  if (Br && Br->isConditional() && Br->getSuccessor(0) != Br->getSuccessor(1))
+    return {Term, Br->getCondition(), Br->getSuccessor(0) == PN.getParent()};
+  return {Term};
+}
+
+// An AND's true edge and an OR's false edge constrain both operands. In
+// particular a failed widened guard need not have failed its null check.
+static bool testsNull(Value *Condition, bool Outcome, Value *V, bool WantNull,
+                      unsigned Depth = 0) {
+  Value *L, *R;
+  if (Depth == 5)
+    return false;
+  if (auto *Cmp = dyn_cast<ICmpInst>(Condition)) {
+    if (!Cmp->isEquality())
+      return false;
+    bool IsNullEdge = Outcome == (Cmp->getPredicate() == ICmpInst::ICMP_EQ);
+    return IsNullEdge == WantNull &&
+           match(Cmp, m_c_ICmp(m_Specific(V), m_Zero()));
+  }
+  if ((Outcome && match(Condition, m_LogicalAnd(m_Value(L), m_Value(R)))) ||
+      (!Outcome && match(Condition, m_LogicalOr(m_Value(L), m_Value(R)))))
+    return testsNull(L, Outcome, V, WantNull, Depth + 1) ||
+           testsNull(R, Outcome, V, WantNull, Depth + 1);
+  return false;
+}
+
+static bool proveOop(Value *V, OopFactPoint P, bool WantNull, DominatorTree &DT,
+                     AssumptionCache &AC, unsigned &Budget, unsigned Depth,
+                     OopCheckFacts &Facts) {
+  if (!Budget || Depth == 20) {
+    ++NumOopFactBudgetExhausted;
+    return false;
+  }
+  if (!DT.isReachableFromEntry(P.Inst->getParent()))
+    return false;
+  --Budget;
+  if (isa<ConstantPointerNull>(V))
+    return WantNull;
+  if (isa<UndefValue>(V))
+    return false;
+
+  auto Recurse = [&](Value *Input, OopFactPoint Where) {
+    return proveOop(Input, Where, WantNull, DT, AC, Budget, Depth + 1,
+                    Facts);
+  };
+  if (isGuaranteedNotToBeUndefOrPoison(V, &AC, P.Inst, &DT)) {
+    if (P.Condition && testsNull(P.Condition, P.Outcome, V, WantNull))
+      return true;
+    auto *BB = P.Inst->getParent();
+    for (auto *N = DT.getNode(BB)->getIDom(); N && Budget; N = N->getIDom()) {
+      --Budget;
+      auto *Br = dyn_cast<BranchInst>(N->getBlock()->getTerminator());
+      if (!Br || !Br->isConditional() ||
+          Br->getSuccessor(0) == Br->getSuccessor(1))
+        continue;
+      for (unsigned I = 0; I < 2; ++I)
+        if (testsNull(Br->getCondition(), I == 0, V, WantNull) &&
+            DT.dominates(BasicBlockEdge(Br->getParent(), Br->getSuccessor(I)),
+                         BB))
+          return true;
+    }
+    if (!WantNull &&
+        isKnownNonZero(V, SimplifyQuery(P.Inst->getModule()->getDataLayout(),
+                                        &DT, &AC, P.Inst)))
+      return true;
+  }
+  if (Value *Input = matchOopConversion(V))
+    if (Facts.usesCompressedOops())
+      return Recurse(Input, P);
+  if (auto *Freeze = dyn_cast<FreezeInst>(V))
+    if (isGuaranteedNotToBeUndefOrPoison(Freeze->getOperand(0), &AC, P.Inst,
+                                         &DT))
+      return Recurse(Freeze->getOperand(0), P);
+  if (auto *GEP = dyn_cast<GEPOperator>(V))
+    if (GEP->hasAllZeroIndices())
+      return Recurse(GEP->getPointerOperand(), P);
+  if (auto *SI = dyn_cast<SelectInst>(V)) {
+    Value *Cond = SI->getCondition();
+    if (!isGuaranteedNotToBeUndefOrPoison(Cond, &AC, P.Inst, &DT))
+      return false;
+    std::optional<bool> Choice;
+    if (auto *C = dyn_cast<ConstantInt>(Cond))
+      Choice = !C->isZero();
+    else if (P.Condition == Cond)
+      Choice = P.Outcome;
+    else
+      Choice = isImpliedByDomCondition(Cond, P.Inst,
+                                       P.Inst->getModule()->getDataLayout());
+    if (Choice)
+      return Recurse(*Choice ? SI->getTrueValue() : SI->getFalseValue(), P);
+    return Recurse(SI->getTrueValue(), {P.Inst, Cond, true}) &&
+           Recurse(SI->getFalseValue(), {P.Inst, Cond, false});
+  }
+  if (auto *PN = dyn_cast<PHINode>(V)) {
+    bool Grounded = false;
+    for (unsigned I = 0; I < PN->getNumIncomingValues(); ++I) {
+      Value *Input = PN->getIncomingValue(I);
+      if (!DT.isReachableFromEntry(PN->getIncomingBlock(I)) || Input == PN)
+        continue;
+      // Each incoming value denotes its instance at the end of the
+      // predecessor, which may belong to an earlier loop iteration.
+      if (!Recurse(Input, incomingPoint(*PN, I)))
+        return false;
+      Grounded = true;
+    }
+    return Grounded;
+  }
+  return false;
+}
+
+static bool oopFact(Value *V, OopFactPoint P, bool WantNull, DominatorTree &DT,
+                    AssumptionCache &AC, OopCheckFacts &Facts) {
+  if (!isJavaOopType(V->getType()) ||
+      !P.Inst->getModule()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation))
+    return false;
+  unsigned Budget = 128;
+  return proveOop(V, P, WantNull, DT, AC, Budget, 0, Facts);
+}
+} // namespace
+
+bool OopCheckFacts::usesCompressedOops() {
+  if (!Compressed)
+    Compressed = moduleUsesCompressedOops(*DT.getRoot()->getModule());
+  return *Compressed;
+}
+
+bool OopCheckFacts::isKnownNull(Value *V, Instruction *Point) {
+  return oopFact(V, {Point}, true, DT, AC, *this);
+}
+
+bool OopCheckFacts::isKnownNull(Use &U) {
+  auto *I = cast<Instruction>(U.getUser());
+  OopFactPoint P{I};
+  if (auto *PN = dyn_cast<PHINode>(I))
+    P = incomingPoint(*PN, U.getOperandNo());
+  if (auto *SI = dyn_cast<SelectInst>(I))
+    if (U.getOperandNo() &&
+        isGuaranteedNotToBeUndefOrPoison(SI->getCondition(), &AC, I, &DT))
+      P = {I, SI->getCondition(), U.getOperandNo() == 1};
+  return oopFact(U.get(), P, true, DT, AC, *this);
+}
+
 CheckProof llvm::jeandle::knownDefinedNonNull(Value *V, Instruction *Point,
                                               DominatorTree &DT,
                                               AssumptionCache &AC,
                                               LoopInfo &LI) {
+  return OopCheckFacts(DT, AC).knownDefinedNonNull(V, Point, LI);
+}
+
+CheckProof OopCheckFacts::knownDefinedNonNull(Value *V, Instruction *Point,
+                                             LoopInfo &LI) {
   auto Result = [&](CheckProofReason R) { return CheckProof{R, Point, 0, V}; };
   if (!V->getType()->isPointerTy() ||
       !DT.isReachableFromEntry(Point->getParent()))
     return Result(CheckProofReason::Unsupported);
+  if (oopFact(V, {Point}, false, DT, AC, *this))
+    return Result(CheckProofReason::Proven);
   SmallVector<Value *, 16> Pending{V}, Sources, Conditions;
   bool HasPhi = false;
   SmallPtrSet<Value *, 32> Seen, Grounded;
@@ -1164,7 +1343,7 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
       // there is no path condition that could prove an index below it.
       if (auto *Arg = dyn_cast<Argument>(Length))
         if (BB.isEntryBlock() && !HasEntryAssume &&
-            !Arg->hasAttribute(Attribute::Range))
+            !Arg->hasAttribute(llvm::Attribute::Range))
           continue;
       Candidates.push_back({Cmp, Index, Length, Result});
     }

@@ -13,6 +13,7 @@
 
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/PassManager.h"
+#include <optional>
 
 namespace llvm {
 class AssumptionCache;
@@ -49,6 +50,22 @@ struct CheckProof {
 const char *checkProofReasonName(CheckProofReason Reason);
 
 // Read-only queries. No state or cached evidence survives a query or mutation.
+Value *matchOopConversion(Value *V);
+// Reuse the compilation's encoding mode across queries in one function.
+// Each proof still uses its own program point and traversal budget.
+class OopCheckFacts {
+  DominatorTree &DT;
+  AssumptionCache &AC;
+  std::optional<bool> Compressed;
+
+public:
+  OopCheckFacts(DominatorTree &DT, AssumptionCache &AC) : DT(DT), AC(AC) {}
+  bool usesCompressedOops();
+  bool isKnownNull(Value *V, Instruction *Point);
+  bool isKnownNull(Use &U);
+  CheckProof knownDefinedNonNull(Value *V, Instruction *Point, LoopInfo &LI);
+};
+
 Value *checkArrayIdentity(Value *V, Instruction *Point, DominatorTree &DT,
                           AssumptionCache &AC);
 CheckProof knownDefinedNonNull(Value *V, Instruction *Point, DominatorTree &DT,

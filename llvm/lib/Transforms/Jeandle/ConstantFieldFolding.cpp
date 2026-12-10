@@ -31,6 +31,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Jeandle/StringIntrinsics.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
@@ -1740,8 +1741,8 @@ bool foldFieldLoad(Module &M, const jeandle::VMCallbacks &CB,
         if (isWideOopType(Cast->getType()))
           DecodeCasts.push_back(Cast);
 
-    Value *WideC = nullptr;
-    if (!DecodeCasts.empty()) {
+    if (!LI->use_empty()) {
+      Value *WideC;
       if (NewOopId < 0) {
         WideC = ConstantPointerNull::get(cast<PointerType>(WideTy));
       } else {
@@ -1752,25 +1753,11 @@ bool foldFieldLoad(Module &M, const jeandle::VMCallbacks &CB,
         Cast->replaceAllUsesWith(WideC);
         Cast->eraseFromParent();
       }
+      if (!LI->use_empty())
+        LI->replaceAllUsesWith(jeandle::createOopCast(
+            Builder, WideC, LI->getType(), "folded.narrow.oop"));
     }
-
-    if (!LI->use_empty()) {
-      // Remaining users want the narrow value.
-      Value *NarrowC;
-      if (NewOopId < 0) {
-        NarrowC = ConstantPointerNull::get(cast<PointerType>(LI->getType()));
-      } else {
-        if (!WideC) {
-          WideC = createConstOopLoad(M, Builder, NewOopId);
-          ++NumOopChains;
-        }
-        NarrowC = Builder.CreateAddrSpaceCast(WideC, LI->getType(),
-                                              "folded.narrow.oop");
-      }
-      LI->replaceAllUsesWith(NarrowC);
-    }
-    if (LI->use_empty())
-      LI->eraseFromParent();
+    LI->eraseFromParent();
     return true;
   }
 

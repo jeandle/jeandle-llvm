@@ -1,8 +1,8 @@
 ; RUN: opt -passes=expand-narrow-oop-cast -verify-each -S %s | FileCheck %s
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
-declare hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3))
-declare hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1))
+declare hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3)) nounwind "gc-leaf-function"
+declare hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1)) nounwind "gc-leaf-function"
 declare void @effect(ptr addrspace(1))
 
 ; Expand the casts and keep each comparison on its decoded object.
@@ -70,3 +70,21 @@ define i1 @other_address_space(ptr addrspace(4) %p) #0 {
 
 attributes #0 = { "java-method"="0" "use-compressed-oops" }
 !java-method-compilation = !{}
+
+@oop_handle_42 = external global ptr addrspace(1)
+declare void @consume(ptr addrspace(3), ptr addrspace(3), ptr addrspace(3))
+
+define void @nonliteral_inputs() #0 {
+; CHECK-LABEL: @nonliteral_inputs(
+; CHECK: %obj = load ptr addrspace(1), ptr @oop_handle_42
+; CHECK-NEXT: [[N:%.*]] = call hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1) %obj)
+; CHECK-NEXT: [[U:%.*]] = call hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1) undef)
+; CHECK-NEXT: [[P:%.*]] = call hotspotcc ptr addrspace(3) @jeandle.encode_heap_oop(ptr addrspace(1) poison)
+; CHECK-NEXT: call void @consume(ptr addrspace(3) [[N]], ptr addrspace(3) [[U]], ptr addrspace(3) [[P]])
+  %obj = load ptr addrspace(1), ptr @oop_handle_42
+  %n = addrspacecast ptr addrspace(1) %obj to ptr addrspace(3)
+  %u = addrspacecast ptr addrspace(1) undef to ptr addrspace(3)
+  %p = addrspacecast ptr addrspace(1) poison to ptr addrspace(3)
+  call void @consume(ptr addrspace(3) %n, ptr addrspace(3) %u, ptr addrspace(3) %p)
+  ret void
+}

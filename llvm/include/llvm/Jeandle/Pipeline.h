@@ -36,11 +36,13 @@ public:
 
   LLVM_ABI static ModulePassManager
   buildJeandlePipeline(PassBuilder &PB, OptimizationLevel Level,
-                       PipelineMode Mode = PipelineMode::MethodCompilation);
+                       PipelineMode Mode = PipelineMode::MethodCompilation,
+                       std::string *Diagnostic = nullptr);
 
-  void run(Module &M);
+  std::string run(Module &M);
 
 private:
+  std::string Diagnostic;
   PassInstrumentationCallbacks PIC;
   StandardInstrumentations SI;
   ModulePassManager PM;
