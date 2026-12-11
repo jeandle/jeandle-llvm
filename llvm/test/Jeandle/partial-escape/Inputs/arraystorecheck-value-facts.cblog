@@ -9,3 +9,4 @@ GetSecondarySupers 4444 = []
 IsSubtype 4444 4444 = true
 IsEffectivelyFinal 4444 = true
 GetKlassConstant 4444 = 4444
+IsObjectKlass 4444 = false

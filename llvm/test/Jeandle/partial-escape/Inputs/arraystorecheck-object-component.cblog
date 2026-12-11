@@ -1,0 +1,4 @@
+RequiresStrictLockOrder = 1
+ElementBasicTypeOfArrayKlass 9999 = 8
+ArrayElementKlass 9999 = 4444
+IsObjectKlass 4444 = true

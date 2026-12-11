@@ -5,10 +5,13 @@ declare hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1), ptr addrspace(
 declare hotspotcc i1 @jeandle.check_nullable_value(ptr, ptr addrspace(1)) nounwind "gc-leaf-function"
 declare hotspotcc i1 @jeandle.check_instanceof(ptr, ptr addrspace(1) nonnull)
 
+; An exact value type disjoint from the component class admits only null.
 ; CHECK-LABEL: define i1 @nullable_exact(
 ; CHECK-NOT: @jeandle.new_array
 ; CHECK-NOT: @jeandle.array_store_check(
-; CHECK: call hotspotcc i1 @jeandle.check_nullable_value(ptr inttoptr (i64 4444 to ptr), ptr addrspace(1) %v)
+; CHECK-NOT: @jeandle.check_nullable_value(
+; CHECK: icmp eq ptr addrspace(1) %v, null
+; CHECK: ret i1
 define i1 @nullable_exact(ptr addrspace(1) "java-klass"="7777" "java-klass-exact" %v) gc "hotspotgc" {
 entry:
   %a = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 8888 to ptr), i32 1, i32 24, i32 16, i32 1048576, i1 false, i1 false)

@@ -161,11 +161,18 @@ u:
   resume i64 %lp
 }
 
-; CHECK-LABEL: @over_budget(
-; CHECK: @jeandle.new_array
-; CHECK: @jeandle.memcmp
-; CHECK: ret i32
-define i32 @over_budget(ptr addrspace(1) %real) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+; A 17-byte window: whole words at 0 and 8, then the last word ending at the
+; end of the window.
+; CHECK-LABEL: @wide_window(
+; CHECK-NOT: @jeandle.new_array
+; CHECK-NOT: @jeandle.memcmp(
+; CHECK-COUNT-2: load i64
+; CHECK-NOT: load
+; CHECK: {{[^0-9]}}i64 9{{(,|$)}}
+; CHECK: load i64
+; CHECK-NOT: load
+; CHECK: ret i32 %
+define i32 @wide_window(ptr addrspace(1) %real) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %a = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 20, i32 40, i32 16, i32 100, i1 false, i1 false) to label %work unwind label %u
 work:

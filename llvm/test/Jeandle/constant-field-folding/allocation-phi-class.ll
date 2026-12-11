@@ -54,4 +54,66 @@ define ptr addrspace(1) @maybe_null(i1 %c) {
   ret ptr addrspace(1) %m
 }
 
+; A loop-carried merge projects each allocation's Klass. The property PHIs
+; sit where the receiver PHIs sit.
+; CHECK-LABEL: @loop_klass(
+; CHECK: %[[KL:.*]] = phi ptr [ inttoptr (i64 300 to ptr), %entry ], [ %[[INNER:.*]], %latch ]
+; CHECK: %[[INNER]] = phi ptr [ inttoptr (i64 100 to ptr), %left ], [ inttoptr (i64 200 to ptr), %right ]
+; CHECK-NOT: @jeandle.load_klass
+; CHECK: ret ptr %[[KL]]
+define ptr @loop_klass(i1 %c, i1 %more) {
+entry:
+  %c0 = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 300 to ptr), i32 16, i1 false)
+  br label %header
+header:
+  %obj = phi ptr addrspace(1) [ %c0, %entry ], [ %merged, %latch ]
+  br i1 %more, label %body, label %exit
+body:
+  br i1 %c, label %left, label %right
+left:
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  br label %merge
+right:
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 200 to ptr), i32 16, i1 false)
+  br label %merge
+merge:
+  %merged = phi ptr addrspace(1) [ %a, %left ], [ %b, %right ]
+  br label %latch
+latch:
+  br label %header
+exit:
+  %k = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %obj)
+  ret ptr %k
+}
+
+; Equal Klasses around a loop-carried cycle stay a single value. The
+; receiver's own PHIs of references remain; no Klass PHI is created.
+; CHECK-LABEL: @loop_klass_uniform(
+; CHECK-NOT: = phi ptr [
+; CHECK-NOT: @jeandle.load_klass
+; CHECK: ret ptr inttoptr (i64 100 to ptr)
+define ptr @loop_klass_uniform(i1 %c, i1 %more) {
+entry:
+  %c0 = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  br label %header
+header:
+  %obj = phi ptr addrspace(1) [ %c0, %entry ], [ %merged, %latch ]
+  br i1 %more, label %body, label %exit
+body:
+  br i1 %c, label %left, label %right
+left:
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  br label %merge
+right:
+  br label %merge
+merge:
+  %merged = phi ptr addrspace(1) [ %a, %left ], [ %obj, %right ]
+  br label %latch
+latch:
+  br label %header
+exit:
+  %k = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %obj)
+  ret ptr %k
+}
+
 !java-method-compilation = !{}

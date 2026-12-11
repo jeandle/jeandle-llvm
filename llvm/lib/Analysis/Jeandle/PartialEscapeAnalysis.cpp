@@ -152,9 +152,8 @@ static llvm::cl::opt<bool> JeandlePEAEliminateLocks(
     llvm::cl::desc("PEA: eliminate balanced monitor enter/exit pairs on "
                    "virtual (non-escaping) receivers."));
 
-// Concrete destination stores use ArrayCopyLoadStoreMaxElem. Virtual fields
-// already have an array-length bound, while raw byte assembly has a separate
-// small budget for partial groups.
+// A copied window lies inside a virtual array, so the array length limit of
+// virtualization also bounds the code a copy fold emits.
 static llvm::cl::opt<bool> JeandlePEAFoldCopy(
     "jeandle-pea-fold-copy", llvm::cl::init(true), llvm::cl::Hidden,
     llvm::cl::desc("PEA: fold array copies on eligible virtual objects."));
@@ -562,6 +561,16 @@ struct BlockExitData {
 static bool hasPrimitiveArrayGroups(const jeandle::VirtualObject &VO) {
   return VO.isArray() && VO.ArrayElementType &&
          !VO.ArrayElementType->isPointerTy();
+}
+
+// The decode of a loaded compressed reference is a representation change, not
+// a derived pointer: it names the same heap memory as the load behind it.
+static Value *stripNarrowOopDecode(Value *V) {
+  auto *Decode = dyn_cast<AddrSpaceCastInst>(V);
+  if (Decode && jeandle::isWideOopType(V->getType()) &&
+      jeandle::isNarrowOopType(Decode->getOperand(0)->getType()))
+    return Decode->getOperand(0);
+  return V;
 }
 
 static std::optional<jeandle::VirtualObject::FieldDesc>
@@ -7710,6 +7719,10 @@ bool Analyzer::foldArrayStoreCheck(CallBase *CB) {
     return Fold(true);
   if (!Element)
     return hasPrimitiveArrayGroups(ArrayObj) && Fold(true);
+  // Every reference, null included, is an instance of a java.lang.Object
+  // component; the value's own type is not consulted.
+  if (VM->IsObjectKlass && VM->IsObjectKlass(Element))
+    return Fold(true);
 
   jeandle::JavaType JT;
   if (ValueID) {
@@ -7726,11 +7739,17 @@ bool Analyzer::foldArrayStoreCheck(CallBase *CB) {
       return Fold(true);
     // Type facts constrain non-null values. Null succeeds even when the
     // static class and the component class are disjoint.
-    if (Compatible && JT.Exact &&
-        (ValueID || isKnownNonZero(Val, SimplifyQuery(DL, &DT, nullptr, CB))))
-      return Fold(false);
-  } else if (VM->IsObjectKlass && VM->IsObjectKlass(Element)) {
-    return Fold(true);
+    if (Compatible && JT.Exact) {
+      if (ValueID || isKnownNonZero(Val, SimplifyQuery(DL, &DT, nullptr, CB)))
+        return Fold(false);
+      // An exact class disjoint from the component class leaves null as the
+      // only value that can pass, which needs no Klass to test.
+      auto *IsNull = new ICmpInst(
+          ICmpInst::ICMP_EQ, Val,
+          ConstantPointerNull::get(cast<PointerType>(Val->getType())));
+      emitReplaceCall(CB, placeScalarInstruction(IsNull, CB), *ArrayID);
+      return true;
+    }
   }
   // A replacement must never retain another still-virtual operand.
   return !ValueID &&
@@ -8211,9 +8230,9 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
   while (Value *Alias = Aliases.getScalarAlias(Length))
     Length = Alias;
   auto *N = dyn_cast<ConstantInt>(Length);
-  // Two overlapping loads of at most eight bytes must cover the window.
-  constexpr unsigned MaxCompareBytes = 16;
-  if (!N || N->getValue().ugt(MaxCompareBytes))
+  // A window lies inside a virtual array on at least one side, and that
+  // array's length bounds the number of compared bytes.
+  if (!N || N->getValue().getActiveBits() > 32)
     return false;
   unsigned Count = N->getZExtValue();
   std::optional<ObjectID> IDs[2];
@@ -8238,8 +8257,11 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
     if (!IDs[Side]) {
       // Only a genuinely concrete operand may feed a load. Unknown PHIs or
       // derived pointers could still hide an allocation with eliminated stores.
-      if (!isa<Argument, LoadInst, CallBase>(Base) ||
-          Aliases.getScalarAlias(Base) ||
+      // A loaded compressed reference is inspected at its load, so the heap
+      // load and its decode are held to the same alias and identity rules.
+      Value *Origin = stripNarrowOopDecode(Base);
+      if (!isa<Argument, LoadInst, CallBase>(Origin) ||
+          Aliases.getScalarAlias(Origin) || Aliases.getScalarAlias(Base) ||
           resolveVirtualRef(Base, CurrentState, Aliases, DL))
         return false;
       continue;
@@ -8281,9 +8303,9 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
         Same = B.CreateLogicalAnd(Same, B.CreateICmpEQ(L, R));
     }
   } else if (Count) {
-    // Mirror the kernel's unaligned first and (possibly overlapping) last
-    // loads. When the first word differs, the tail may be unreadable. Reuse
-    // the first address on that path so no additional range is dereferenced.
+    // Mirror the kernel's unaligned first and last loads: whole words from
+    // the start of the window and, when the length is not a whole number of
+    // words, a last word ending at its end.
     Value *Real = CB->getArgOperand(1 - VirtualSide);
     unsigned Width = llvm::bit_floor(std::min(Count, 8u));
     Type *WordTy = B.getIntNTy(Width * 8);
@@ -8296,13 +8318,22 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
       }
       return B.CreateICmpEQ(Word, B.CreateAlignedLoad(WordTy, Addr, Align(1)));
     };
-    Same = CompareWord(0, Real);
-    if (Count > Width) {
-      unsigned Tail = Count - Width;
-      Value *TailAddr = B.CreateGEP(B.getInt8Ty(), Real, B.getInt64(Tail));
-      Value *Addr = B.CreateSelect(Same, TailAddr, Real);
-      // The original kernel does not observe a poison tail after a mismatch.
-      Same = B.CreateLogicalAnd(Same, CompareWord(Tail, Addr));
+    SmallVector<unsigned, 16> Starts;
+    for (unsigned Start = 0; Start + Width <= Count; Start += Width)
+      Starts.push_back(Start);
+    if (Count % Width)
+      Starts.push_back(Count - Width);
+    for (const auto &[I, Start] : enumerate(Starts)) {
+      Value *Addr = Real;
+      if (I) {
+        Value *WordAddr = B.CreateGEP(B.getInt8Ty(), Real, B.getInt64(Start));
+        // The kernel reads a later word only after an earlier match. Reuse
+        // the first address otherwise, so no additional range is dereferenced.
+        Addr = B.CreateSelect(Same, WordAddr, Real);
+        Same = B.CreateLogicalAnd(Same, CompareWord(Start, Addr));
+      } else {
+        Same = CompareWord(Start, Addr);
+      }
     }
   }
   for (auto ID : IDs)
@@ -9362,12 +9393,8 @@ bool Analyzer::foldCopyToConcrete(CallBase *CB) {
   Value *Dest = CB->getArgOperand(2);
   // A parameter, actual heap load, or call result can name concrete memory.
   // A mixed select/phi or a derived pointer does not establish disjointness.
-  Value *Origin = Dest;
-  if (auto *Decode = dyn_cast<AddrSpaceCastInst>(Dest);
-      Decode && jeandle::isWideOopType(Dest->getType()) &&
-      jeandle::isNarrowOopType(Decode->getOperand(0)->getType()))
-    Origin = Decode->getOperand(0);
-  if (!isa<Argument, LoadInst, CallBase>(Origin) || !CB->getType()->isVoidTy() ||
+  if (!isa<Argument, LoadInst, CallBase>(stripNarrowOopDecode(Dest)) ||
+      !CB->getType()->isVoidTy() ||
       jeandle::copyNeedsInitializationBarrier(*CB) ||
       resolveVirtualRef(Dest, CurrentState, Aliases, DL))
     return false;
@@ -9387,8 +9414,7 @@ bool Analyzer::foldCopyToConcrete(CallBase *CB) {
   auto SrcPos = getCopyConstantI64(CB->getArgOperand(1));
   auto DestPos = getCopyConstantI64(CB->getArgOperand(3));
   auto Len = getCopyConstantI64(CB->getArgOperand(4));
-  if (!SrcPos || *SrcPos < 0 || !DestPos || *DestPos < 0 || !Len || *Len < 0 ||
-      *Len > VMConsts.arrayCopyLoadStoreMaxElem())
+  if (!SrcPos || *SrcPos < 0 || !DestPos || *DestPos < 0 || !Len || *Len < 0)
     return false;
   auto SrcEnd = checkedOffsetAdd(*SrcPos, *Len);
   auto DestEnd = checkedOffsetAdd(*DestPos, *Len);
@@ -9458,9 +9484,7 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
   auto SrcLo = getCopyConstantI64(CB->getArgOperand(1));
   auto DestLo = getCopyConstantI64(CB->getArgOperand(3));
   auto Len = getCopyConstantI64(CB->getArgOperand(4));
-  // Partial groups may require extracting and reassembling individual bytes.
-  constexpr int64_t MaxBytes = 32;
-  if (!SrcLo || !DestLo || !Len || *Len < 0 || *Len > MaxBytes)
+  if (!SrcLo || !DestLo || !Len || *Len < 0)
     return false;
   auto InPayload = [&](const VirtualObject &VO, int64_t Offset) {
     auto End = checkedArrayElementOffset(VO.ArrayBaseOffset, VO.ArrayLength,

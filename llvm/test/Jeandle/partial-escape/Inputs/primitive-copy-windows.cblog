@@ -3,3 +3,10 @@ ElementBasicTypeOfArrayKlass 12345 = 1
 ElementBasicTypeOfArrayKlass 12346 = 4
 IsInterface 12346 = false
 GetSecondarySupers 12346 = []
+# memcmp-decoded-operand.ll: processAllocation of a byte[] (10001) and of an
+# Object[] (10003) queries ElementBasicTypeOfArrayKlass.
+ElementBasicTypeOfArrayKlass 10001 = 1
+ElementBasicTypeOfArrayKlass 10003 = 8
+# dense_unsafe_copy: processAllocation(12349 — long[128]) queries
+# ElementBasicTypeOfArrayKlass.
+ElementBasicTypeOfArrayKlass 12349 = 5

@@ -9,7 +9,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
@@ -29,6 +32,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 #include <limits>
+#include <memory>
 #include <string>
 
 namespace llvm {
@@ -73,6 +77,51 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
   return false;
 }
 
+namespace {
+
+// Bound on the walk through a receiver's merge graph. Pathological merge
+// graphs give up conservatively instead of burning compile time.
+constexpr unsigned MaxAllocationPropertyDepth = 32;
+
+struct AllocationPropertyMerge;
+
+// One incoming edge of a merge: an allocation's property, another merge, or
+// the merge itself (a loop-carried value that is never reassigned).
+struct AllocationPropertyEdge {
+  enum Kind { Leaf, Merge, Self } Kind = Leaf;
+  Value *Property = nullptr;
+  AllocationPropertyMerge *Source = nullptr;
+};
+
+// A PHI or select of the receiver's merge graph and what each incoming value
+// denotes.
+struct AllocationPropertyMerge {
+  Instruction *Merge;
+  SmallVector<AllocationPropertyEdge, 4> Edges;
+  // Merges holding an edge to this one, for the fixed point below.
+  SmallVector<AllocationPropertyMerge *, 4> Users;
+  Value *Single = nullptr; // The one property seen so far.
+  bool Multi = false;      // The edges denote more than one property.
+  bool Queued = false;
+  Value *Node = nullptr; // The generated property PHI or select.
+};
+
+// The property an edge contributes once every merge is classified.
+Value *edgeProperty(const AllocationPropertyEdge &Edge,
+                    const AllocationPropertyMerge &PM) {
+  switch (Edge.Kind) {
+  case AllocationPropertyEdge::Leaf:
+    return Edge.Property;
+  case AllocationPropertyEdge::Self:
+    return PM.Node;
+  case AllocationPropertyEdge::Merge:
+    return Edge.Source->Multi ? Edge.Source->Node : Edge.Source->Single;
+  }
+  return nullptr;
+}
+
+} // namespace
+
 Value *
 projectAllocationProperty(Value *Receiver, Type *PropertyTy,
                           function_ref<Value *(CallBase *)> GetProperty) {
@@ -80,37 +129,185 @@ projectAllocationProperty(Value *Receiver, Type *PropertyTy,
   auto *Select = dyn_cast<SelectInst>(Receiver);
   if (!Phi && !Select)
     return nullptr;
-  if (Phi && (Phi->getParent()->isEHPad() || !Phi->getNumIncomingValues()))
+
+  // Analysis only. Nothing is inserted before every incoming value has
+  // resolved, so a rejected merge graph leaves the IR untouched.
+  DenseMap<Value *, std::unique_ptr<AllocationPropertyMerge>> Merges;
+  SmallVector<AllocationPropertyMerge *, 8> Discovered;
+  bool Failed = false;
+
+  auto Resolve = [&](auto &&Self, Value *V,
+                     unsigned Depth) -> AllocationPropertyEdge {
+    if (Depth > MaxAllocationPropertyDepth) {
+      Failed = true;
+      return {};
+    }
+    if (auto *Alloc = dyn_cast<CallBase>(V)) {
+      Value *Property = jeandle::pea::isJeandleAllocation(Alloc)
+                            ? GetProperty(Alloc)
+                            : nullptr;
+      if (!Property || Property->getType() != PropertyTy) {
+        Failed = true;
+        return {};
+      }
+      return {AllocationPropertyEdge::Leaf, Property, nullptr};
+    }
+    auto *IncomingPhi = dyn_cast<PHINode>(V);
+    auto *IncomingSelect = dyn_cast<SelectInst>(V);
+    if (!IncomingPhi && !IncomingSelect) {
+      Failed = true;
+      return {};
+    }
+    auto Known = Merges.find(V);
+    if (Known != Merges.end())
+      // Met again: a shared merge or the back edge of a loop-carried merge.
+      // The least fixed point below decides what it denotes.
+      return {AllocationPropertyEdge::Merge, nullptr, Known->second.get()};
+    if (IncomingPhi && (IncomingPhi->getParent()->isEHPad() ||
+                        !IncomingPhi->getNumIncomingValues())) {
+      Failed = true;
+      return {};
+    }
+
+    auto Owned = std::make_unique<AllocationPropertyMerge>();
+    Owned->Merge = IncomingPhi ? static_cast<Instruction *>(IncomingPhi)
+                               : static_cast<Instruction *>(IncomingSelect);
+    AllocationPropertyMerge *PM = Owned.get();
+    Merges[V] = std::move(Owned);
+    Discovered.push_back(PM);
+
+    unsigned N = IncomingPhi ? IncomingPhi->getNumIncomingValues() : 2;
+    for (unsigned I = 0; I != N && !Failed; ++I) {
+      Value *Incoming = IncomingPhi ? IncomingPhi->getIncomingValue(I)
+                                    : IncomingSelect->getOperand(I + 1);
+      if (Incoming == V) {
+        PM->Edges.push_back({AllocationPropertyEdge::Self, nullptr, nullptr});
+        continue;
+      }
+      AllocationPropertyEdge Edge = Self(Self, Incoming, Depth + 1);
+      if (Failed)
+        break;
+      if (Edge.Kind == AllocationPropertyEdge::Merge)
+        Edge.Source->Users.push_back(PM);
+      PM->Edges.push_back(Edge);
+    }
+    return {AllocationPropertyEdge::Merge, nullptr, PM};
+  };
+
+  AllocationPropertyMerge *Root = Resolve(Resolve, Receiver, 0).Source;
+  if (Failed || !Root)
     return nullptr;
 
-  // Only SSA values flow over these edges. In particular, an allocation
-  // invoke need not be moved or speculated in order to read its operands.
-  SmallVector<Value *, 4> Properties;
-  unsigned N = Phi ? Phi->getNumIncomingValues() : 2;
-  for (unsigned I = 0; I != N; ++I) {
-    Value *Incoming =
-        Phi ? Phi->getIncomingValue(I) : Select->getOperand(I + 1);
-    auto *Allocation = dyn_cast<CallBase>(Incoming);
-    if (!Allocation || !jeandle::pea::isJeandleAllocation(Allocation))
+  // Least fixed point of the property each merge can denote. A back edge adds
+  // nothing beyond the properties entering the cycle, so a merge is uniform
+  // exactly when every property reaching it is the same value.
+  SmallVector<AllocationPropertyMerge *, 8> Pending;
+  auto Observe = [&](AllocationPropertyMerge *PM, Value *Property) {
+    if (PM->Multi || PM->Single == Property)
+      return;
+    if (PM->Single)
+      PM->Multi = true;
+    else
+      PM->Single = Property;
+    if (!PM->Queued) {
+      PM->Queued = true;
+      Pending.push_back(PM);
+    }
+  };
+  for (AllocationPropertyMerge *PM : Discovered) {
+    PM->Queued = true;
+    Pending.push_back(PM);
+    for (const AllocationPropertyEdge &E : PM->Edges)
+      if (E.Kind == AllocationPropertyEdge::Leaf)
+        Observe(PM, E.Property);
+  }
+  while (!Pending.empty()) {
+    AllocationPropertyMerge *PM = Pending.pop_back_val();
+    PM->Queued = false;
+    for (AllocationPropertyMerge *User : PM->Users) {
+      if (PM->Multi) {
+        if (!User->Multi) {
+          User->Multi = true;
+          if (!User->Queued) {
+            User->Queued = true;
+            Pending.push_back(User);
+          }
+        }
+      } else if (PM->Single) {
+        Observe(User, PM->Single);
+      }
+    }
+  }
+  for (AllocationPropertyMerge *PM : Discovered)
+    if (!PM->Multi && !PM->Single)
+      return nullptr; // A cycle without any allocation.
+
+  // A select on a cycle is not modelled: the merge graph is left untouched.
+  SmallPtrSet<const AllocationPropertyMerge *, 16> OnCycleSeen;
+  auto OnCycle = [&](auto &&Self, AllocationPropertyMerge *From,
+                     AllocationPropertyMerge *Current) -> bool {
+    for (const AllocationPropertyEdge &E : Current->Edges) {
+      if (E.Kind == AllocationPropertyEdge::Self) {
+        if (Current == From)
+          return true;
+        continue;
+      }
+      if (E.Kind != AllocationPropertyEdge::Merge)
+        continue;
+      if (E.Source == From)
+        return true;
+      if (OnCycleSeen.insert(E.Source).second && Self(Self, From, E.Source))
+        return true;
+    }
+    return false;
+  };
+  for (AllocationPropertyMerge *PM : Discovered) {
+    if (isa<PHINode>(PM->Merge))
+      continue;
+    OnCycleSeen.clear();
+    if (OnCycle(OnCycle, PM, PM))
       return nullptr;
-    Value *Property = GetProperty(Allocation);
-    if (!Property || Property->getType() != PropertyTy)
-      return nullptr;
-    Properties.push_back(Property);
   }
 
-  if (llvm::all_equal(Properties))
-    return Properties.front();
-  if (Select) {
-    IRBuilder<> B(Select);
-    return B.CreateSelect(Select->getCondition(), Properties[0], Properties[1],
-                          "allocation.property");
+  // Property nodes sit where their merges sit, so each one dominates the same
+  // edges as the receiver value it stands for.
+  for (AllocationPropertyMerge *PM : Discovered) {
+    auto *PN = dyn_cast<PHINode>(PM->Merge);
+    if (PM->Multi && PN)
+      // Created empty first: cyclic merges refer to each other's node.
+      PM->Node = PHINode::Create(PropertyTy, PN->getNumIncomingValues(),
+                                 "allocation.property",
+                                 PN->getParent()->getFirstNonPHIIt());
   }
-  auto *Result = PHINode::Create(PropertyTy, N, "allocation.property",
-                                 Phi->getParent()->getFirstNonPHIIt());
-  for (unsigned I = 0; I != N; ++I)
-    Result->addIncoming(Properties[I], Phi->getIncomingBlock(I));
-  return Result;
+  // A select reads its operands, so a nested select is built on first use.
+  auto BuildNode = [&](auto &&Self, AllocationPropertyMerge &PM) -> Value * {
+    if (!PM.Multi)
+      return PM.Single;
+    if (!PM.Node) {
+      auto *SI = cast<SelectInst>(PM.Merge);
+      SmallVector<Value *, 2> Operands;
+      for (const AllocationPropertyEdge &E : PM.Edges)
+        Operands.push_back(E.Kind == AllocationPropertyEdge::Merge
+                               ? Self(Self, *E.Source)
+                               : edgeProperty(E, PM));
+      IRBuilder<> B(SI);
+      PM.Node = B.CreateSelect(SI->getCondition(), Operands[0], Operands[1],
+                               "allocation.property");
+    }
+    return PM.Node;
+  };
+  for (AllocationPropertyMerge *PM : Discovered)
+    if (PM->Multi)
+      BuildNode(BuildNode, *PM);
+  for (AllocationPropertyMerge *PM : Discovered) {
+    auto *PN = dyn_cast<PHINode>(PM->Merge);
+    if (!PM->Multi || !PN)
+      continue;
+    auto *Node = cast<PHINode>(PM->Node);
+    for (const auto &[E, Block] : zip(PM->Edges, PN->blocks()))
+      Node->addIncoming(edgeProperty(E, *PM), Block);
+  }
+  return Root->Multi ? Root->Node : Root->Single;
 }
 
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,

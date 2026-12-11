@@ -1,10 +1,11 @@
 ; RUN: opt -S -passes=java-op-length-folding -verify-each %s | FileCheck %s
 
-; Different array lengths become a scalar PHI. Conservative fallbacks include:
-;  - mutual cycle hiding a different length: a = phi(alloc10, b);
-;    b = phi(a, alloc20) — at runtime a CAN be the 20-array, so the
-;    cycle back-edge must not be treated as "no information" alone.
-;  - phi with an undef incoming.
+; Different array lengths become scalar PHIs. A mutual cycle carrying a
+; different length resolves to two property PHIs: a = phi(alloc10, b);
+; b = phi(a, alloc20) — at runtime a CAN be the 20-array, so the cycle must
+; contribute the back-edge property rather than "no information".
+;
+; Conservative fallback: a phi with an undef incoming.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc i32 @jeandle.arraylength(ptr addrspace(1) readonly)
@@ -55,7 +56,7 @@ unwind:
   resume i64 %ex
 }
 
-define i32 @test_mutual_cycle_conflict(i1 %c0, i1 %c1) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i32 @test_mutual_cycle_distinct_lengths(i1 %c0, i1 %c1) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %x = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(
           ptr inttoptr (i64 12345 to ptr), i32 10, i32 56, i32 16, i32 1048576, i1 false, i1 false)
@@ -110,8 +111,11 @@ u:
 ; CHECK: call void @state() [ "deopt"(i32 13, i32 13, i64 12, ptr addrspace(1) %obj) ]
 ; CHECK-NEXT: ret i32 [[EDGE_LEN]]
 
-; CHECK-LABEL: define i32 @test_mutual_cycle_conflict
-; CHECK: %len = call hotspotcc i32 @jeandle.arraylength
+; CHECK-LABEL: define i32 @test_mutual_cycle_distinct_lengths
+; CHECK: %[[A:.*]] = phi i32 [ 10, %d ], [ %[[B:.*]], %l ]
+; CHECK: %[[B]] = phi i32 [ %[[A]], %h ], [ 20, %g ]
+; CHECK-NOT: jeandle.arraylength
+; CHECK: ret i32 %[[A]]
 
 ; CHECK-LABEL: define i32 @test_phi_undef
 ; CHECK: %len = call hotspotcc i32 @jeandle.arraylength

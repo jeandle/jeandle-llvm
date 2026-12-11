@@ -41,8 +41,14 @@ class BatchAAResults;
 bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
                                BatchAAResults &AA);
 
-/// Project an allocation operand through a PHI or select of fresh objects.
-/// Values supplied by GetProperty must be available at their allocation.
+/// Project an allocation operand through the merge graph of fresh objects:
+/// PHIs and selects whose incoming values are allocations or other merges of
+/// the receiver, including loop-carried cycles. Values supplied by GetProperty
+/// must be available at their allocation. Returns nullptr unless every leaf
+/// is an allocation and every merge denotes a property; a select on a cycle
+/// and a merge graph deeper than 32 levels are rejected as well. The result
+/// is a value supplied by GetProperty, or a PHI or select placed where the
+/// receiver's merge sits, so it is available wherever the receiver is.
 Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
                                  function_ref<Value *(CallBase *)> GetProperty);
 

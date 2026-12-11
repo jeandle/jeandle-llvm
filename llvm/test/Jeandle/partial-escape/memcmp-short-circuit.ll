@@ -33,6 +33,23 @@ define i32 @real_operand(i8 noundef %x, i8 %tail, ptr addrspace(1) %real) gc "ho
   ret i32 %r
 }
 
+; Every word of a long window after the first is read through the running
+; result, so a mismatch leaves the remaining loads on the first word's address.
+; CHECK-LABEL: @long_real_operand(
+; CHECK-NOT: @jeandle.memcmp
+; CHECK: load i64, ptr addrspace(1) %real
+; CHECK-COUNT-2: select i1 %{{[^,]+}}, ptr addrspace(1) %{{[^,]+}}, ptr addrspace(1) %real
+; CHECK-NEXT: load i64
+; CHECK-NOT: load
+; CHECK: ret i32
+define i32 @long_real_operand(i8 noundef %x, ptr addrspace(1) %real) gc "hotspotgc" {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 20, i32 40, i32 16, i32 100, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %a, i64 16
+  store i8 %x, ptr addrspace(1) %p
+  %r = call hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) %p, ptr addrspace(1) %real, i64 17)
+  ret i32 %r
+}
+
 ; A defined byte in a packed vector remains readable when other lanes are poison.
 ; CHECK-LABEL: @packed_lane(
 ; CHECK: freeze <4 x i8> %packed
