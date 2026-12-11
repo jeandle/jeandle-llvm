@@ -12,6 +12,7 @@
 #define LLVM_TRANSFORMS_JEANDLE_NARROWOOPDEOPT_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <cstdint>
 
@@ -22,11 +23,18 @@ class Value;
 
 namespace jeandle {
 
+/// A local or expression-stack slot eligible for a compressed value: its narrow
+/// encoding and the call operand that carries the encoding.
+struct NarrowOopSlot {
+  uint64_t Encoding;
+  unsigned EncodingOperand;
+};
+
 /// Cache eligible local and expression-stack operands while folding comparisons
 /// in a function. Calls and their bundle layouts remain in place.
 class NarrowOopDeoptSlots {
   SmallPtrSet<const CallBase *, 8> ParsedCalls;
-  DenseMap<const Use *, uint64_t> NarrowEncodings;
+  DenseMap<const Use *, NarrowOopSlot> NarrowEncodings;
 
 public:
   bool contains(const Use &U);

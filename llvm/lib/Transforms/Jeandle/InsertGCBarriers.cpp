@@ -23,7 +23,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
-#include "llvm/Transforms/Jeandle/ExpandNarrowOopCast.h"
+#include "llvm/Transforms/Jeandle/OopComparisons.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;

@@ -33,6 +33,7 @@
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
 #include "llvm/Transforms/Jeandle/NumericIntrinsicFolding.h"
+#include "llvm/Transforms/Jeandle/OopComparisons.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeTransform.h"
 #include "llvm/Transforms/Jeandle/PrePEAAllocationUnrollHints.h"

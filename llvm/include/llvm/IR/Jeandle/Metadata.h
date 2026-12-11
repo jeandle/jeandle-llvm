@@ -21,7 +21,10 @@ public:
 
   static constexpr const char *HeapBase = "heap-base";
 
-  // A Java method compilation carries one !{i1 UseCompressedOops} operand.
+  // A Java method compilation carries one
+  // !{i1 UseCompressedOops, i1 ZeroHeapBase} operand. The second flag is
+  // absent in compilations that recorded only whether references are
+  // compressed.
   static constexpr const char *JavaMethodCompilation =
       "java-method-compilation";
 

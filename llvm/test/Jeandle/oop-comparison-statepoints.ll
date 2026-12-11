@@ -4,8 +4,9 @@ target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare void @poll()
 declare hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3)) nounwind "gc-leaf-function" "lower-phase"="9"
 
-; The decode moves to the non-null successor. Its narrow input, originally
-; read before the safepoint, is the only root in the outgoing reference.
+; The decode moves to the non-null successor, which the profile takes for
+; the rare path. Its narrow input, read before the safepoint, is the only
+; root in the outgoing reference.
 define ptr addrspace(1) @before(ptr addrspace(3) noundef %n) #0 gc "hotspotgc" {
 ; CHECK-LABEL: @before(
 ; CHECK: @llvm.experimental.gc.statepoint
@@ -19,7 +20,7 @@ define ptr addrspace(1) @before(ptr addrspace(3) noundef %n) #0 gc "hotspotgc" {
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
   call void @poll()
   %zero = icmp eq ptr addrspace(1) %w, null
-  br i1 %zero, label %exit, label %live
+  br i1 %zero, label %exit, label %live, !prof !2
 live:
   ret ptr addrspace(1) %w
 exit:
@@ -42,23 +43,24 @@ define ptr addrspace(1) @after(ptr addrspace(3) noundef %n) #0 gc "hotspotgc" {
 
 attributes #0 = { "java-method"="0" "use-compressed-oops" }
 !java-method-compilation = !{}
+!1 = !{!"branch_weights", i32 1, i32 9}
+!2 = !{!"branch_weights", i32 9, i32 1}
 
-; Keep the first narrow reference across the poll for an ordinary identity
-; comparison. The Java slot shares that narrow root with the comparison.
-declare void @observe(ptr addrspace(1))
+; The Java slot shares the narrow root that the comparison keeps across the
+; poll.
 define i1 @two_reads(ptr addrspace(1) %slot) #0 gc "hotspotgc" {
 ; CHECK-LABEL: @two_reads(
 ; CHECK: [[N:%.*]] = load atomic ptr addrspace(3)
-; CHECK: [[W:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) [[N]])
+; CHECK-NOT: addrspacecast
 ; CHECK: @llvm.experimental.gc.statepoint
-; CHECK-SAME: ptr addrspace(1) [[W]]
+; CHECK-SAME: "gc-live"(ptr addrspace(3) [[N]], ptr addrspace(1) %slot)
 ; CHECK-SAME: "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) [[N]], i64 458768, ptr addrspace(3) [[N]])
 ; CHECK: [[R:%.*]] = call coldcc ptr addrspace(3) @llvm.experimental.gc.relocate
 ; CHECK: [[M:%.*]] = load atomic ptr addrspace(3)
 ; CHECK-NEXT: %same = icmp eq ptr addrspace(3) [[R]], [[M]]
   %n = load atomic ptr addrspace(3), ptr addrspace(1) %slot acquire, align 4
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
-  call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 1, i32 1, i64 12, ptr addrspace(1) %w) ]
+  call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 12, ptr addrspace(1) %w) ]
   %m = load atomic ptr addrspace(3), ptr addrspace(1) %slot seq_cst, align 4
   %other = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
   %same = icmp eq ptr addrspace(1) %w, %other
@@ -66,19 +68,65 @@ define i1 @two_reads(ptr addrspace(1) %slot) #0 gc "hotspotgc" {
 }
 
 ; Locals in the root and expression stack slots in the inlinee may name the
-; same two values. Argument passing still uses decoded pointers.
-declare void @keep(ptr addrspace(1), ptr addrspace(1))
+; same two values.
 define i1 @two_frames(ptr addrspace(3) noundef %a, ptr addrspace(3) noundef %b) #0 gc "hotspotgc" {
 ; CHECK-LABEL: @two_frames(
-; CHECK: [[A:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %a)
-; CHECK: [[B:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %b)
+; CHECK-NOT: addrspacecast
 ; CHECK: @llvm.experimental.gc.statepoint
-; CHECK-SAME: @keep, i32 2, i32 0, ptr addrspace(1) [[A]], ptr addrspace(1) [[B]]
+; CHECK-SAME: "gc-live"(ptr addrspace(3) %a, ptr addrspace(3) %b)
 ; CHECK-SAME: "deopt"(i64 0, i32 3, i32 3, i64 16, ptr addrspace(3) %a, i64 4294967312, ptr addrspace(3) %b, i64 393233, i64 42, i64 0, i32 9, i32 9, i64 65552, ptr addrspace(3) %a, i64 4295032848, ptr addrspace(3) %b,
 ; CHECK: icmp eq ptr addrspace(3)
   %x = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
   %y = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
-  call void @keep(ptr addrspace(1) %x, ptr addrspace(1) %y) [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %x, i64 4294967308, ptr addrspace(1) %y, i64 393233, i64 42, i64 0, i32 9, i32 9, i64 65548, ptr addrspace(1) %x, i64 4295032844, ptr addrspace(1) %y) ]
+  call void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %x, i64 4294967308, ptr addrspace(1) %y, i64 393233, i64 42, i64 0, i32 9, i32 9, i64 65548, ptr addrspace(1) %x, i64 4295032844, ptr addrspace(1) %y) ]
   %same = icmp eq ptr addrspace(1) %x, %y
   ret i1 %same
+}
+
+; The loop variable of a list walk whose exit the profile takes for the
+; likely path is merged in the narrow form. The body decodes it on the
+; non-null path, and the next node crosses the poll in the narrow form on
+; its way to the backedge.
+define i32 @walk(ptr addrspace(3) %head) #0 gc "hotspotgc" {
+; CHECK-LABEL: @walk(
+; CHECK-NOT: addrspacecast
+; CHECK: entry:
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK-NEXT: [[P:%.*]] = phi ptr addrspace(3) [ %head, %entry ], [ %next.relocated, %latch ]
+; CHECK-NEXT: %acc = phi i32 [ 0, %entry ], [ %sum, %latch ]
+; CHECK-NEXT: %again = icmp ne ptr addrspace(3) [[P]], null
+; CHECK-NEXT: br i1 %again, label %body, label %exit
+; CHECK: body:
+; CHECK-NEXT: [[W:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) [[P]])
+; CHECK-NEXT: %value.ptr = getelementptr i32, ptr addrspace(1) [[W]], i64 12
+; CHECK: %next.ptr = getelementptr i8, ptr addrspace(1) [[W]], i64 16
+; CHECK: latch:
+; CHECK-NEXT: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "gc-live"(ptr addrspace(3) %next, ptr addrspace(3) %node.narrow)
+; CHECK-SAME: "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) [[P]], i64 458768, ptr addrspace(3) %node.narrow,
+; CHECK-NEXT: %next.relocated = call coldcc ptr addrspace(3) @llvm.experimental.gc.relocate.p3
+; CHECK-NEXT: %node.narrow.relocated = call coldcc ptr addrspace(3) @llvm.experimental.gc.relocate.p3
+; CHECK-NEXT: br label %loop
+  entry:
+    %head.wide = addrspacecast ptr addrspace(3) %head to ptr addrspace(1)
+    br label %loop
+  loop:
+    %node = phi ptr addrspace(1) [ %head.wide, %entry ], [ %next.wide, %latch ]
+    %acc = phi i32 [ 0, %entry ], [ %sum, %latch ]
+    %again = icmp ne ptr addrspace(1) %node, null
+    br i1 %again, label %body, label %exit, !prof !1
+  body:
+    %value.ptr = getelementptr i32, ptr addrspace(1) %node, i64 12
+    %value = load i32, ptr addrspace(1) %value.ptr
+    %sum = add i32 %acc, %value
+    %next.ptr = getelementptr i8, ptr addrspace(1) %node, i64 16
+    %next = load atomic ptr addrspace(3), ptr addrspace(1) %next.ptr unordered, align 4
+    br label %latch
+  latch:
+    call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 12, ptr addrspace(1) %node) ]
+    %next.wide = addrspacecast ptr addrspace(3) %next to ptr addrspace(1)
+    br label %loop
+  exit:
+    ret i32 %acc
 }

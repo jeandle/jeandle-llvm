@@ -14,6 +14,8 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 
+#include <optional>
+
 namespace llvm::jeandle {
 
 inline bool isOopCast(Type *From, Type *To) {
@@ -64,7 +66,7 @@ inline bool moduleUsesCompressedOops(const Module &M) {
     return false;
   if (Mode->getNumOperands() == 1) {
     const MDNode *Record = Mode->getOperand(0);
-    if (Record->getNumOperands() == 1)
+    if (Record->getNumOperands() >= 1)
       if (auto *Flag = mdconst::dyn_extract_or_null<ConstantInt>(Record->getOperand(0)))
         if (Flag->getType()->isIntegerTy(1))
           return !Flag->isZero();
@@ -74,6 +76,22 @@ inline bool moduleUsesCompressedOops(const Module &M) {
     return isJeandleJavaMethod(F) &&
            F.hasFnAttribute(Attribute::UseCompressedOops);
   });
+}
+
+/// The second flag of the compilation record says whether the heap base is
+/// zero, i.e. whether decoding a reference adds a base register. It is
+/// unknown for compilations that recorded only the compressed encoding.
+inline std::optional<bool> moduleHasZeroHeapBase(const Module &M) {
+  const NamedMDNode *Mode = M.getNamedMetadata(Metadata::JavaMethodCompilation);
+  if (!Mode || Mode->getNumOperands() != 1)
+    return std::nullopt;
+  const MDNode *Record = Mode->getOperand(0);
+  if (Record->getNumOperands() < 2)
+    return std::nullopt;
+  auto *Flag = mdconst::dyn_extract_or_null<ConstantInt>(Record->getOperand(1));
+  if (!Flag || !Flag->getType()->isIntegerTy(1))
+    return std::nullopt;
+  return !Flag->isZero();
 }
 
 /// Construct a cast at a known Java reference storage boundary.
