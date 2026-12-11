@@ -759,6 +759,51 @@ declare void @sink(ptr addrspace(1))
 declare void @safepoint()
 declare i32 @llvm.experimental.deoptimize.i32(...)
 
+; A null guard on a merged reference. With a heap base register the guard
+; compares the narrow merge and the decode follows the test into the body;
+; with a zero heap base the wide comparison stays for the machine pass.
+define i32 @merged_guard(ptr addrspace(3) %head) #0 {
+; ZERO-LABEL: @merged_guard(
+; ZERO: %node = phi ptr addrspace(1)
+; ZERO-NEXT: %acc = phi i32
+; ZERO-NEXT: %guard = icmp ne ptr addrspace(1) %node, null
+; ZERO-NEXT: br i1 %guard, label %body, label %npe, !make.implicit !{{[0-9]+}}
+; ZERO: body:
+; ZERO-NEXT: %value.ptr = getelementptr i32, ptr addrspace(1) %node, i64 12
+; BASE-LABEL: @merged_guard(
+; BASE: loop:
+; BASE-NEXT: %node.narrow = phi ptr addrspace(3)
+; BASE-NEXT: %acc = phi i32
+; BASE-NEXT: %guard = icmp ne ptr addrspace(3) %node.narrow, null
+; BASE-NEXT: br i1 %guard, label %body, label %npe, !make.implicit !{{[0-9]+}}
+; BASE: body:
+; BASE-NEXT: %node = addrspacecast ptr addrspace(3) %node.narrow to ptr addrspace(1)
+; BASE-NEXT: %value.ptr = getelementptr i32, ptr addrspace(1) %node, i64 12
+entry:
+  %head.wide = addrspacecast ptr addrspace(3) %head to ptr addrspace(1)
+  br label %loop
+loop:
+  %node = phi ptr addrspace(1) [ %head.wide, %entry ], [ %next.wide, %latch ]
+  %acc = phi i32 [ 0, %entry ], [ %sum, %latch ]
+  %guard = icmp ne ptr addrspace(1) %node, null
+  br i1 %guard, label %body, label %npe, !make.implicit !4
+npe:
+  ret i32 -1
+body:
+  %value.ptr = getelementptr i32, ptr addrspace(1) %node, i64 12
+  %value = load i32, ptr addrspace(1) %value.ptr
+  %sum = add i32 %acc, %value
+  %next.ptr = getelementptr i8, ptr addrspace(1) %node, i64 16
+  %next = load atomic ptr addrspace(3), ptr addrspace(1) %next.ptr unordered, align 4
+  %next.wide = addrspacecast ptr addrspace(3) %next to ptr addrspace(1)
+  %again = icmp ne ptr addrspace(3) %next, null
+  br i1 %again, label %latch, label %exit
+latch:
+  br label %loop
+exit:
+  ret i32 %sum
+}
+
 attributes #0 = { "java-method"="0" "use-compressed-oops" }
 ; A record without the heap-base flag, one with a heap base register, and
 ; a malformed one that no compilation writes.
@@ -766,4 +811,5 @@ attributes #0 = { "java-method"="0" "use-compressed-oops" }
 !1 = !{i1 true}
 !2 = !{i1 true, i1 false}
 !3 = !{i1 true, i64 0}
+!4 = !{}
 !8 = !{!"branch_weights", i32 9, i32 1}

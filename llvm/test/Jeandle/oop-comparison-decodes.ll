@@ -232,6 +232,28 @@ join:
   ret i32 %value
 }
 
+; A null guard that the machine pass could fold into a faulting access in the
+; wide form compares the narrow value: with a heap base register the access
+; addresses through the heap base register, which the machine pass cannot
+; fold, and the wide form pays the null-safe decode on every path.
+define i32 @implicit_guard(ptr addrspace(3) %n) #0 {
+; CHECK-LABEL: @implicit_guard(
+; CHECK: %test = icmp ne ptr addrspace(3) %n, null
+; CHECK-NEXT: br i1 %test, label %read, label %common.ret, !make.implicit !{{[0-9]+}}
+; CHECK: read:
+; CHECK-NEXT: ptrtoint ptr addrspace(3) %n to i32
+; CHECK-NOT: select
+; CHECK: %v = load i32
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %test = icmp ne ptr addrspace(1) %w, null
+  br i1 %test, label %read, label %fail, !make.implicit !2
+read:
+  %v = load i32, ptr addrspace(1) %w
+  ret i32 %v
+fail:
+  ret i32 0
+}
+
 attributes #0 = { "java-method"="0" "use-compressed-oops" }
 attributes #1 = { "jeandle-implicit-null-check" }
 ; References are compressed and the heap has a base register.

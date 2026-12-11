@@ -134,7 +134,8 @@ bool addressesReference(Value *Pointer, Value *W, const DataLayout &DL) {
 
 // Whether ImplicitNullChecks can still turn a null guard on the decoded
 // reference into a faulting access. Only shapes that certainly block it are
-// rejected; an unknown one keeps the wide form that is generated anyway.
+// rejected: an unknown one keeps the wide form with a zero heap base, where
+// that form is the cheaper one anyway.
 bool mayFormImplicitCheck(BasicBlock &NotNull, Value *W, const DataLayout &DL) {
   for (Instruction &I : NotNull) {
     if (isa<LoadInst, StoreInst>(I)) {
@@ -168,7 +169,9 @@ class OopComparisonFolder {
   DominatorTree &DT;
   /// A decode without a heap base register is a single shift. The wide form
   /// then costs nothing that the narrow one saves, unless the comparison is
-  /// the only use of the decoded reference.
+  /// the only use of the decoded reference. A null guard keeps its wide
+  /// comparison only with a zero heap base: the machine pass cannot fold an
+  /// access that addresses through the heap base register.
   const bool ZeroBased;
   mutable NarrowOopDeoptSlots Slots;
   CmpSet KeepWide;
@@ -265,10 +268,15 @@ class OopComparisonFolder {
   }
 
   // An implicit null guard keeps its wide comparison while the machine pass
-  // can still fold it into the faulting access: that form has no test at
-  // all. Where it finds no access, the explicit test takes over; with a heap
-  // base register the narrow test then saves the null-safe decode.
+  // can still fold it into the faulting access, and the decoded reference
+  // costs nothing that the narrow form saves: with a zero heap base it is
+  // one shift. With a heap base register the machine pass cannot fold an
+  // access through the heap base register, and the wide form pays the
+  // null-safe decode on every path: the guard then compares the narrow
+  // value, and the decode follows the test.
   void collectKeepWide(ArrayRef<ICmpInst *> Cmps) {
+    if (!ZeroBased)
+      return;
     for (ICmpInst *Cmp : Cmps) {
       if (!isImplicitGuard(*Cmp))
         continue;
@@ -460,7 +468,11 @@ class OopComparisonFolder {
     for (Use *U : DeoptSlots) {
       auto &CB = *cast<CallBase>(U->getUser());
       // A wide value that lives past the call serves the slot at no cost.
-      if (Moved && DT.dominates(Moved, &CB) && liveAcrossCall(*Moved, CB))
+      // With a heap base register every frame state behind the guard takes
+      // the wide value: a narrow slot would keep a second copy of the
+      // reference alive up to the call, also around a loop.
+      if (Moved && DT.dominates(Moved, &CB) &&
+          (!ZeroBased || liveAcrossCall(*Moved, CB)))
         U->set(Moved);
       else
         Slots.narrow(*U, Narrow);

@@ -164,14 +164,20 @@ fail:
 }
 
 ; A null guard keeps the register that the load can use as a faulting
-; address, in either mode.
+; address with a zero heap base. With a heap base register the machine pass
+; cannot use it, and the guard compares the narrow value.
 define i32 @implicit_load(ptr addrspace(3) %n) #0 {
 ; COMMON-LABEL: @implicit_load(
-; COMMON-NEXT: %w = addrspacecast
-; COMMON-NEXT: %test = icmp ne ptr addrspace(1) %w, null
-; COMMON-NEXT: br i1 %test, label %read, label %fail, !make.implicit !{{[0-9]+}}
-; COMMON: read:
-; COMMON-NEXT: %v = load i32, ptr addrspace(1) %w
+; ZERO-NEXT: %w = addrspacecast
+; ZERO-NEXT: %test = icmp ne ptr addrspace(1) %w, null
+; ZERO-NEXT: br i1 %test, label %read, label %fail, !make.implicit !{{[0-9]+}}
+; ZERO: read:
+; ZERO-NEXT: %v = load i32, ptr addrspace(1) %w
+; BASE-NEXT: %test = icmp ne ptr addrspace(3) %n, null
+; BASE-NEXT: br i1 %test, label %read, label %fail, !make.implicit !{{[0-9]+}}
+; BASE: read:
+; BASE-NEXT: %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+; BASE-NEXT: %v = load i32, ptr addrspace(1) %w
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
   %test = icmp ne ptr addrspace(1) %w, null
   br i1 %test, label %read, label %fail, !make.implicit !0
