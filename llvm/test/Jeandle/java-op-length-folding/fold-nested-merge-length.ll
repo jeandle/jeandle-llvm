@@ -142,7 +142,30 @@ exit:
   ret i32 %len
 }
 
-; A select on a cycle is not modelled; the query is kept.
+; A common length needs no new SSA value on the backedge. The selected
+; array remains live independently of the query.
+declare void @publish(ptr addrspace(1))
+; CHECK-LABEL: define i32 @uniform_select_cycle(
+; CHECK-NOT: allocation.property
+; CHECK-NOT: @jeandle.arraylength
+; CHECK: call void @publish(ptr addrspace(1) %next)
+; CHECK-NEXT: ret i32 4
+define i32 @uniform_select_cycle(i1 %flag, i1 %more) gc "hotspotgc" {
+entry:
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12345 to ptr), i32 4, i32 32, i32 16, i32 1048576, i1 false, i1 false)
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12345 to ptr), i32 4, i32 32, i32 16, i32 1048576, i1 false, i1 false)
+  br label %loop
+loop:
+  %p = phi ptr addrspace(1) [ %a, %entry ], [ %next, %loop ]
+  %next = select i1 %flag, ptr addrspace(1) %b, ptr addrspace(1) %p
+  br i1 %more, label %loop, label %exit
+exit:
+  %len = call hotspotcc i32 @jeandle.arraylength(ptr addrspace(1) %next)
+  call void @publish(ptr addrspace(1) %next)
+  ret i32 %len
+}
+
+; Different lengths would require a new select on the cycle.
 ; CHECK-LABEL: define i32 @select_on_cycle(
 ; CHECK: call hotspotcc i32 @jeandle.arraylength
 ; CHECK: ret i32

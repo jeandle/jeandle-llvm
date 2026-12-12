@@ -169,9 +169,9 @@ Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
     unsigned Depth = 0;
     Value *Single = nullptr;
     bool Multiple = false;
+    bool HasSelect = false;
     for (PropertyNode *N : *It) {
-      if (isa<SelectInst>(N->Input) && It.hasCycle())
-        return nullptr;
+      HasSelect |= isa<SelectInst>(N->Input);
       for (PropertyNode *Child : N->Inputs) {
         if (!Child->Depth && !Child->Property)
           continue; // Internal edge.
@@ -183,6 +183,10 @@ Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
       }
     }
     if (!Depth || Depth > MaxAllocationPropertyDepth)
+      return nullptr;
+    // A uniform component reuses its external value, even through selects.
+    // Only PHIs can be built with their cyclic inputs filled in later.
+    if (Multiple && HasSelect && It.hasCycle())
       return nullptr;
     for (PropertyNode *N : *It) {
       N->Depth = Depth;

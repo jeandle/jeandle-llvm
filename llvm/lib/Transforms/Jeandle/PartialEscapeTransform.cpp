@@ -1403,15 +1403,20 @@ void jeandle::ReplaceCallEffect::apply(jeandle::TransformContext &Ctx) {
   if (!CopyElements.empty()) {
     auto *Copy = cast<CallBase>(Target);
     IRBuilder<> B(Copy);
+    Value *Dest = Copy->getArgOperand(2);
+    const DataLayout &DL = Ctx.F.getDataLayout();
+    Align BaseAlign = Dest->getPointerAlignment(DL);
     int64_t Offset = CopyDestOffset;
     for (Value *Element : CopyElements) {
-      uint64_t Size = Ctx.F.getDataLayout()
-                          .getTypeStoreSize(Element->getType())
-                          .getFixedValue();
-      Value *Addr = B.CreateInBoundsGEP(B.getInt8Ty(), Copy->getArgOperand(2),
-                                        B.getInt64(Offset), "pea.copy.dest");
-      B.CreateAlignedStore(Element, Addr, Align(Size))
-          ->setAtomic(AtomicOrdering::Unordered);
+      uint64_t Size = DL.getTypeStoreSize(Element->getType()).getFixedValue();
+      Value *Addr = B.CreateInBoundsGEP(B.getInt8Ty(), Dest, B.getInt64(Offset),
+                                        "pea.copy.dest");
+      Align A = std::max(Align(Size), commonAlignment(BaseAlign, Offset));
+      StoreInst *Store = B.CreateAlignedStore(Element, Addr, A);
+      // Give SLP simple stores only when no other thread can observe
+      // them. A shared Java array requires atomicity per element.
+      if (!CopyDestIsPrivate)
+        Store->setAtomic(AtomicOrdering::Unordered);
       Offset += Size;
     }
   }

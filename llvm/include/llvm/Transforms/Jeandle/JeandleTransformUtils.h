@@ -45,9 +45,9 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
 /// PHIs and selects whose incoming values are allocations or other merges of
 /// the receiver, including loop-carried cycles. Values supplied by GetProperty
 /// must be available at their allocation. Returns nullptr unless every leaf
-/// is an allocation and every merge denotes a property; a select on a cycle
-/// and a merge graph deeper than 32 levels are rejected as well. Each PHI
-/// component counts once on the longest path to an allocation. The walk is
+/// is an allocation and every merge denotes a property. A cycle containing
+/// selects must have one common external property. Each component counts
+/// once toward the maximum depth of 32 on a path to an allocation. The walk is
 /// bounded to 256 distinct nodes and 1024 input edges. StripWrapper may
 /// identify whole-object inputs when all leaves share a single property.
 /// The result is available wherever the receiver is.

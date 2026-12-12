@@ -52,6 +52,7 @@
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/Jeandle/DeoptPoolBundleLowering.h"
 #include "llvm/Analysis/Jeandle/DeoptPoolPlanner.h"
@@ -8139,12 +8140,17 @@ public:
     Cell Read;
   };
 
+  int64_t fragmentEnd(int64_t Offset, int64_t End) {
+    const Field *F = find(Offset);
+    if (!F)
+      return End;
+    int64_t Next = F->Offset > Offset ? F->Offset : F->Offset + F->ByteSize;
+    return std::min(End, Next);
+  }
+
   bool planRange(int64_t Offset, int64_t End, SmallVectorImpl<Fragment> &Out) {
     while (Offset < End) {
-      int64_t Next = End;
-      if (const Field *F = find(Offset))
-        Next = std::min(End, F->Offset > Offset ? F->Offset
-                                                : F->Offset + F->ByteSize);
+      int64_t Next = fragmentEnd(Offset, End);
       auto C = plan(Offset, (Next - Offset) * 8);
       if (!C)
         return false;
@@ -8379,24 +8385,41 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
   bool Checked =
       CB->getAttributes().hasFnAttr(jeandle::Attribute::ValidatedMemCmp);
 
-  // Match the kernel's unaligned first and last words. For two virtual
-  // operands keep individual byte comparisons to mask poison in later cells.
-  unsigned Width = Both || !Count ? 1 : llvm::bit_floor(std::min(Count, 8u));
   std::optional<PrimitiveWindow> Windows[2];
   SmallVector<PrimitiveWindow::Fragment, 16> Parts[2];
   SmallVector<unsigned, 16> Ends;
-  for (unsigned Side : {0u, 1u}) {
-    if (!Count || !IDs[Side])
-      continue;
-    PrimitiveWindow &Window = Side && IDs[0] == IDs[1]
-                                  ? *Windows[0]
-                                  : Windows[Side].emplace(*this, *IDs[Side]);
-    for (unsigned I = 0; I < Count; I += Width) {
-      int64_t Start = Offsets[Side] + std::min(I, Count - Width);
-      if (!Window.planRange(Start, Start + Width, Parts[Side]))
-        return false;
-      if (!Both)
-        Ends.push_back(Parts[Side].size());
+  unsigned Width = Count ? llvm::bit_floor(std::min(Count, 8u)) : 1;
+  if (Count) {
+    auto &First = Windows[0].emplace(*this, Owner);
+    if (Both) {
+      auto &Second =
+          *IDs[1] == Owner ? First : Windows[1].emplace(*this, *IDs[1]);
+      // Intersect the two storage partitions. Each comparison consumes at
+      // most one field on each side, so a later independent field cannot
+      // poison an earlier mismatch. Keep matching wide stores intact.
+      for (unsigned I = 0; I < Count;) {
+        int64_t L = Offsets[0] + I, R = Offsets[1] + I;
+        int64_t Bytes = std::min(First.fragmentEnd(L, Offsets[0] + Count) - L,
+                                 Second.fragmentEnd(R, Offsets[1] + Count) - R);
+        // Gaps can span the entire array. Bound their integer type even
+        // when the VM raises the virtualization limit.
+        Bytes = std::min<int64_t>(Bytes, IntegerType::MAX_INT_BITS / 8);
+        auto Left = First.plan(L, Bytes * 8);
+        auto Right = Second.plan(R, Bytes * 8);
+        if (!Left || !Right)
+          return false;
+        Parts[0].push_back({&First, *Left});
+        Parts[1].push_back({&Second, *Right});
+        I += Bytes;
+      }
+    } else {
+      // Match the kernel's unaligned first and last words.
+      for (unsigned I = 0; I < Count; I += Width) {
+        int64_t Start = Offsets[VirtualSide] + std::min(I, Count - Width);
+        if (!First.planRange(Start, Start + Width, Parts[VirtualSide]))
+          return false;
+        Ends.push_back(Parts[VirtualSide].size());
+      }
     }
   }
   if (Both && *IDs[0] != *IDs[1])
@@ -8407,13 +8430,37 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
       IRBuilderCallbackInserter(
           [&](Instruction *I) { placeScalarInstruction(I, CB); }));
   Value *Same = B.getTrue();
-  SmallVector<Value *, 16> Matches;
+  struct Match {
+    Value *Equal;
+    bool Defined;
+  };
+  SmallVector<Match, 16> Matches;
   if (Both) {
-    for (auto [Left, Right] : zip(Parts[0], Parts[1])) {
+    // ValueTracking can walk the parent block. Speculative instructions
+    // owned by PEA have no parent until the effects are committed.
+    auto IsDefined = [](Value *V) {
+      if (auto *Load = dyn_cast<LoadInst>(V))
+        return Load->hasMetadata(LLVMContext::MD_noundef);
+      if (auto *I = dyn_cast<Instruction>(V); I && !I->getParent())
+        return isa<FreezeInst>(I);
+      return isGuaranteedNotToBeUndefOrPoison(V);
+    };
+    for (auto [Left, Right] : zip_equal(Parts[0], Parts[1])) {
       Value *L = Left.Window->emit(Left.Read, CB);
       Value *R = Right.Window->emit(Right.Read, CB);
-      if (L != R)
-        Matches.push_back(B.CreateICmpEQ(L, R));
+      if (L == R)
+        continue;
+      bool Defined =
+          IsDefined(Left.Read.Source) && IsDefined(Right.Read.Source);
+      Value *Equal = B.CreateICmpEQ(L, R);
+      // A checked comparison can examine the whole window. Freeze each
+      // uncertain result separately, before reducing it with other fields.
+      // A defined mismatch then wins even if a later field is poison.
+      if (Checked && !Defined) {
+        Equal = B.CreateFreeze(Equal);
+        Defined = true;
+      }
+      Matches.push_back({Equal, Defined});
     }
   } else if (Count) {
     Value *Real = CB->getArgOperand(1 - VirtualSide);
@@ -8436,23 +8483,29 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
       Value *Match =
           B.CreateICmpEQ(Word, B.CreateAlignedLoad(WordTy, Addr, Align(1)));
       if (Checked)
-        Matches.push_back(Match);
+        Matches.push_back({Match, false});
       else
         Same = B.CreateLogicalAnd(Same, Match);
     }
   }
-  // Pair adjacent ranges in order. Logical AND masks a possibly poison
-  // suffix after the first mismatch, even when all loads are independent.
+  // A plain AND exposes a reduction to SLP. A possibly poison suffix
+  // must still be masked after an earlier mismatch.
   while (Matches.size() > 1) {
     unsigned Out = 0;
-    for (unsigned I = 0; I < Matches.size(); I += 2)
-      Matches[Out++] = I + 1 == Matches.size()
-                           ? Matches[I]
-                           : B.CreateLogicalAnd(Matches[I], Matches[I + 1]);
+    for (unsigned I = 0; I < Matches.size(); I += 2) {
+      Match M = Matches[I];
+      if (I + 1 < Matches.size()) {
+        Match Next = Matches[I + 1];
+        M.Equal = Next.Defined ? B.CreateAnd(M.Equal, Next.Equal)
+                               : B.CreateLogicalAnd(M.Equal, Next.Equal);
+        M.Defined &= Next.Defined;
+      }
+      Matches[Out++] = M;
+    }
     Matches.resize(Out);
   }
   if (!Matches.empty())
-    Same = Matches.front();
+    Same = Matches.front().Equal;
   for (auto ID : IDs)
     if (ID && Count)
       observeFieldDefinitions(*ID, FieldDefinitions);
@@ -9520,6 +9573,31 @@ bool Analyzer::planVirtualPrimitiveCopy(
   return true;
 }
 
+// A concrete destination can still be private, e.g. a fresh array too
+// large for scalar replacement. Exclude just the destination use that
+// this fold replaces. Follow derived pointers, including loop backedges.
+static bool isPrivateCopyDestination(CallBase *Copy) {
+  Value *Dest = Copy->getArgOperand(2);
+  if (!jeandle::pea::isJeandleNewArrayCall(dyn_cast<CallBase>(Dest)))
+    return false;
+
+  struct Tracker : CaptureTracker {
+    const Use *Destination;
+    bool Captured = false;
+    explicit Tracker(const Use *U) : Destination(U) {}
+    bool shouldExplore(const Use *U) override { return U != Destination; }
+    void tooManyUses() override { Captured = true; }
+    Action captured(const Use *, UseCaptureInfo CI) override {
+      if (!capturesAnything(CI.UseCC))
+        return Continue;
+      Captured = true;
+      return Stop;
+    }
+  } T(&Copy->getArgOperandUse(2));
+  PointerMayBeCaptured(Dest, &T, 0);
+  return !T.Captured;
+}
+
 // The validated arraycopy contract includes null and bounds guards on both
 // arrays. Match the exact primitive array klass for the storage layout.
 bool Analyzer::foldCopyToConcrete(CallBase *CB) {
@@ -9574,6 +9652,7 @@ bool Analyzer::foldCopyToConcrete(CallBase *CB) {
   auto &E = emitReplaceCall(CB, nullptr, *SrcID);
   E.CopyDestOffset = Src.ArrayBaseOffset + *DestPos * Src.ArrayIndexScale;
   E.CopyElements = std::move(Elements);
+  E.CopyDestIsPrivate = isPrivateCopyDestination(CB);
   HasFoldedScalarArrayComputation = true;
   ++AttemptStats.CopyFolds;
   return true;

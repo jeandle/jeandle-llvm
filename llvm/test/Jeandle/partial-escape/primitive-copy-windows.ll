@@ -166,3 +166,55 @@ define void @publish_to_field(ptr addrspace(1) %holder) gc "hotspotgc" {
   ret void
 }
 !0 = !{i64 12346}
+
+; A large fresh destination can be concrete and still thread private. A
+; dynamic load observes the copied elements, without publishing the array.
+; CHECK-LABEL: @private_destination(
+; CHECK: %dst = call ptr addrspace(1) @jeandle.new_array
+; CHECK-NOT: @jeandle.new_array
+; CHECK-COUNT-8: store i32 %x, ptr addrspace(1)
+; CHECK-NOT: store
+; CHECK-NOT: @jeandle.copy
+; CHECK: load atomic i32
+define i32 @private_destination(i32 %x, i64 %i) gc "hotspotgc" {
+  %dst = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12346 to ptr), i32 256, i32 1040, i32 16, i32 1048576, i1 false, i1 false)
+  %src = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12346 to ptr), i32 8, i32 48, i32 16, i32 1048576, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %src, i64 16
+  %p1 = getelementptr i8, ptr addrspace(1) %src, i64 20
+  %p2 = getelementptr i8, ptr addrspace(1) %src, i64 24
+  %p3 = getelementptr i8, ptr addrspace(1) %src, i64 28
+  %p4 = getelementptr i8, ptr addrspace(1) %src, i64 32
+  %p5 = getelementptr i8, ptr addrspace(1) %src, i64 36
+  %p6 = getelementptr i8, ptr addrspace(1) %src, i64 40
+  %p7 = getelementptr i8, ptr addrspace(1) %src, i64 44
+  store i32 %x, ptr addrspace(1) %p
+  store i32 %x, ptr addrspace(1) %p1
+  store i32 %x, ptr addrspace(1) %p2
+  store i32 %x, ptr addrspace(1) %p3
+  store i32 %x, ptr addrspace(1) %p4
+  store i32 %x, ptr addrspace(1) %p5
+  store i32 %x, ptr addrspace(1) %p6
+  store i32 %x, ptr addrspace(1) %p7
+  call void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dst, i64 0, i64 8, ptr null, ptr null, i64 8, i64 256) #0
+  %q = getelementptr i32, ptr addrspace(1) %dst, i64 %i
+  %r = load atomic i32, ptr addrspace(1) %q unordered, align 4
+  ret i32 %r
+}
+
+; A fresh destination can also be shared through a derived pointer.
+declare void @escape(ptr addrspace(1))
+; CHECK-LABEL: @published_destination(
+; CHECK: call void @escape
+; CHECK: store atomic i32 %x, ptr addrspace(1) {{.*}} unordered, align 4
+; CHECK-NOT: @jeandle.copy
+; CHECK: ret void
+define void @published_destination(i32 %x) gc "hotspotgc" {
+  %dst = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12346 to ptr), i32 256, i32 1040, i32 16, i32 1048576, i1 false, i1 false)
+  %addr = getelementptr i8, ptr addrspace(1) %dst, i64 20
+  call void @escape(ptr addrspace(1) %addr)
+  %src = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12346 to ptr), i32 1, i32 24, i32 16, i32 1048576, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %src, i64 16
+  store i32 %x, ptr addrspace(1) %p
+  call void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dst, i64 1, i64 1, ptr null, ptr null, i64 1, i64 256) #0
+  ret void
+}

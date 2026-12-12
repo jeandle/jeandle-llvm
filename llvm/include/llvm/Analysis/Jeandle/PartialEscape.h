@@ -697,6 +697,7 @@ public:
   unsigned DynamicOperand = 0;
   // A validated arraycopy publishes these element-sized stores to real memory
   // only when the source-owned replacement survives commit.
+  bool CopyDestIsPrivate = false;
   int64_t CopyDestOffset = 0;
   SmallVector<WeakTrackingVH, 0> CopyElements;
 

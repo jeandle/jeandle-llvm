@@ -38,6 +38,7 @@
 #include "llvm/IR/Jeandle/VMConstants.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 
@@ -720,10 +721,15 @@ bool rewriteGetClassMirrorComparison(ICmpInst *Cmp,
   return true;
 }
 
+// The receiver PHIs and selects survive a folding round. Track replacements
+// of projected values and retry failed projections only in the next round.
+using KlassProjections = DenseMap<Value *, WeakTrackingVH>;
+
 // Fresh objects are non-null on their normal continuation. The Klass operand
 // already names VM metadata recorded for that allocation. Keep independent
 // identity uses of the merged oop (including deopt state) untouched.
-bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror) {
+bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror,
+                              KlassProjections &Projections) {
   Value *Object = CI->getArgOperand(0);
   if (!isa<PHINode, SelectInst>(Object))
     return false;
@@ -748,12 +754,15 @@ bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror) {
     return false;
   }
 
-  Value *Replacement = projectAllocationProperty(
-      Object, KlassTy, [](CallBase *Alloc) -> Value * {
-        return jeandle::pea::extractAllocationKlass(Alloc)
-                   ? Alloc->getArgOperand(0)
-                   : nullptr;
-      });
+  auto [It, Inserted] = Projections.try_emplace(Object);
+  if (Inserted)
+    It->second = projectAllocationProperty(
+        Object, KlassTy, [](CallBase *Alloc) -> Value * {
+          return jeandle::pea::extractAllocationKlass(Alloc)
+                     ? Alloc->getArgOperand(0)
+                     : nullptr;
+        });
+  Value *Replacement = It->second;
   if (!Replacement)
     return false;
   if (Mirror) {
@@ -773,11 +782,11 @@ bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror) {
 bool foldGetClassCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                       const DenseMap<Value *, int> &ConstOops,
                       DominatorTree &DT, const DataLayout &DL,
-                      jeandle::IsNullEdgeOracle IsNullEdge,
-                      LazyValueInfo &LVI) {
+                      jeandle::IsNullEdgeOracle IsNullEdge, LazyValueInfo &LVI,
+                      KlassProjections &Projections) {
   if (!isGetClassCall(CI))
     return false;
-  if (foldAllocationKlassMerge(CI, /*GetMirror=*/true))
+  if (foldAllocationKlassMerge(CI, /*GetMirror=*/true, Projections))
     return true;
   if (!CB.GetJavaMirror)
     return false;
@@ -820,10 +829,11 @@ bool foldLoadKlassCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                        const DenseMap<Value *, int> &ConstOops,
                        DominatorTree &DT, const DataLayout &DL,
                        jeandle::IsNullEdgeOracle IsNullEdge,
-                       DenseSet<uintptr_t> &KnownKlasses, LazyValueInfo &LVI) {
+                       DenseSet<uintptr_t> &KnownKlasses, LazyValueInfo &LVI,
+                       KlassProjections &Projections) {
   if (!isLoadKlassCall(CI))
     return false;
-  if (foldAllocationKlassMerge(CI, /*GetMirror=*/false))
+  if (foldAllocationKlassMerge(CI, /*GetMirror=*/false, Projections))
     return true;
 
   Value *Receiver = CI->getArgOperand(0);
@@ -1943,11 +1953,12 @@ PreservedAnalyses ConstantFieldFolding::run(Function &F,
 
     // Fold object Klass loads before layout-helper queries so that a complete
     // constant-oop -> Klass* -> layout-helper chain collapses in one round.
+    KlassProjections Projections;
     for (CallInst *CI : LoadKlassCalls) {
       if (CI->getParent() == nullptr)
         continue;
       if (foldLoadKlassCall(CI, *CB, ConstOops, DT, DL, IsNullEdge,
-                            KnownKlasses, LVI)) {
+                            KnownKlasses, LVI, Projections)) {
         ++NumKlassesFolded;
         RoundChanged = true;
         Changed = true;
@@ -1990,7 +2001,8 @@ PreservedAnalyses ConstantFieldFolding::run(Function &F,
     for (CallInst *CI : GetClassCalls) {
       if (CI->getParent() == nullptr)
         continue;
-      if (foldGetClassCall(CI, *CB, ConstOops, DT, DL, IsNullEdge, LVI)) {
+      if (foldGetClassCall(CI, *CB, ConstOops, DT, DL, IsNullEdge, LVI,
+                           Projections)) {
         ++NumGetClassesFolded;
         RoundChanged = true;
         Changed = true;

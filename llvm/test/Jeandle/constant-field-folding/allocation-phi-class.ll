@@ -116,4 +116,47 @@ exit:
   ret ptr %k
 }
 
+; CHECK-LABEL: @uniform_select_cycle(
+; CHECK-NOT: allocation.property
+; CHECK-NOT: @jeandle.load_klass
+; CHECK: ret ptr inttoptr (i64 100 to ptr)
+define ptr @uniform_select_cycle(i1 %c, i1 %more) {
+entry:
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  br label %loop
+loop:
+  %obj = phi ptr addrspace(1) [ %a, %entry ], [ %next, %loop ]
+  %next = select i1 %c, ptr addrspace(1) %obj, ptr addrspace(1) %b
+  br i1 %more, label %loop, label %exit
+exit:
+  %k = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %obj)
+  ret ptr %k
+}
+
+; All queries share the projected metadata. Each mirror read remains at
+; its own query, even across a safepoint that can move the mirror.
+declare void @use(ptr, ptr addrspace(1))
+; CHECK-LABEL: @shared_projection(
+; CHECK: [[K:%.*]] = select i1 %c, ptr inttoptr (i64 100 to ptr), ptr inttoptr (i64 200 to ptr)
+; CHECK-NEXT: %obj = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
+; CHECK-NEXT: [[M1:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.klass_mirror(ptr [[K]])
+; CHECK-NEXT: call void @use(ptr [[K]], ptr addrspace(1) [[M1]])
+; CHECK-NEXT: call void @safepoint()
+; CHECK-NEXT: [[M2:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.klass_mirror(ptr [[K]])
+; CHECK-NEXT: call void @use(ptr [[K]], ptr addrspace(1) [[M2]])
+define void @shared_projection(i1 %c) {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 200 to ptr), i32 16, i1 false)
+  %obj = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %k1 = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %obj)
+  %m1 = call hotspotcc ptr addrspace(1) @jeandle.get_class(ptr addrspace(1) %obj)
+  call void @use(ptr %k1, ptr addrspace(1) %m1)
+  call void @safepoint()
+  %k2 = call hotspotcc ptr @jeandle.load_klass(ptr addrspace(1) %obj)
+  %m2 = call hotspotcc ptr addrspace(1) @jeandle.get_class(ptr addrspace(1) %obj)
+  call void @use(ptr %k2, ptr addrspace(1) %m2)
+  ret void
+}
+
 !java-method-compilation = !{}
