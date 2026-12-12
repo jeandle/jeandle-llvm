@@ -40,7 +40,7 @@ entry:
 next:
  %b = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 4, i32 32, i32 16, i32 100, i1 false, i1 false) to label %work unwind label %u
 work:
- %r = call i32 @jeandle.string_indexof(ptr addrspace(1) %a, i32 4, ptr addrspace(1) %b, i32 2, i32 1, i32 0)
+ %r = call i32 @jeandle.string_indexof(ptr addrspace(1) %a, i32 4, ptr addrspace(1) %b, i32 2, i32 1, i32 0) [ "deopt"(ptr addrspace(1) %a, ptr addrspace(1) %b) ]
  ret i32 %r
 u:
  %lp = landingpad i64 cleanup

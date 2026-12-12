@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -42,6 +43,7 @@
 #include "llvm/Transforms/Jeandle/CheckReadiness.h"
 #include "llvm/Transforms/Jeandle/ConstrainedMainChecks.h"
 #include "llvm/Transforms/Jeandle/InvariantTypeCheckOptimization.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Scalar/ConstraintElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -781,47 +783,6 @@ static bool hasLoopCheck(Function &F, LoopInfo &LI) {
   return false;
 }
 
-// The object pool represents direct virtual identities, but cannot select a
-// virtual identity conditionally. Do not introduce synthetic failures whose
-// frame state would force such an identity to materialize before PEA.
-static bool hasConditionalAllocation(const Value *V) {
-  V = getUnderlyingObject(V);
-  if (!isa<PHINode, SelectInst>(V))
-    return false;
-  SmallVector<const Value *, 8> Worklist{V};
-  SmallPtrSet<const Value *, 32> Visited;
-  constexpr unsigned Budget = 32;
-  while (!Worklist.empty()) {
-    const Value *Object = getUnderlyingObject(Worklist.pop_back_val());
-    if (!Visited.insert(Object).second)
-      continue;
-    if (Visited.size() > Budget)
-      return true;
-    if (auto *CB = dyn_cast<CallBase>(Object)) {
-      if (jeandle::pea::isJeandleAllocation(CB))
-        return true;
-    } else if (auto *SI = dyn_cast<SelectInst>(Object)) {
-      Worklist.push_back(SI->getTrueValue());
-      Worklist.push_back(SI->getFalseValue());
-    } else if (auto *PN = dyn_cast<PHINode>(Object)) {
-      if (PN->getNumIncomingValues() > Budget)
-        return true;
-      append_range(Worklist, PN->incoming_values());
-    }
-  }
-  return false;
-}
-
-static bool hasConditionalVirtualState(const CallInst &Deopt) {
-  auto Bundle = Deopt.getOperandBundle(LLVMContext::OB_deopt);
-  if (!Bundle)
-    return false;
-  return any_of(Bundle->Inputs, [](const Use &U) {
-    return jeandle::isWideOopType(U->getType()) &&
-           hasConditionalAllocation(U.get());
-  });
-}
-
 // A profile guard may only specialize checks exposed by the caller or an
 // inlined callee. Passing the value to an opaque call cannot use this fact.
 static bool resolveArgumentNullProfiles(Function &F,
@@ -884,6 +845,30 @@ PreservedAnalyses InitializedArrayLoads::run(Function &F,
   return PA;
 }
 
+static unsigned dropWideningPermissions(
+    Function &F,
+    function_ref<bool(Value *, BasicBlock &, CallInst &)> ShouldDrop) {
+  unsigned Dropped = 0;
+  for (BasicBlock &BB : F) {
+    auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
+    Value *Condition, *WC;
+    BasicBlock *Pass, *Fail;
+    if (!BI || !parseWidenableBranch(BI, Condition, WC, Pass, Fail))
+      continue;
+    auto *Deopt = Fail->getTerminatingDeoptimizeCall();
+    if (!Deopt || !ShouldDrop(Condition, *Pass, *Deopt))
+      continue;
+    Value *OldCondition = BI->getCondition();
+    WeakTrackingVH Widenable(WC);
+    BI->setCondition(Condition);
+    RecursivelyDeleteTriviallyDeadInstructions(OldCondition);
+    if (Widenable && Widenable->use_empty())
+      cast<Instruction>(Widenable)->eraseFromParent();
+    ++Dropped;
+  }
+  return Dropped;
+}
+
 // Drop widening permissions that have no useful check left or would prevent
 // conditional virtual state from being represented by PEA. Keep permissions
 // visible until here: adding them after frame-state simplification could
@@ -893,28 +878,39 @@ PreservedAnalyses CheckPreparation::run(Function &F,
   if (F.isDeclaration())
     return PreservedAnalyses::all();
   bool Changed = resolveArgumentNullProfiles(F, FAM);
-  if (!F.getParent()->getNamedMetadata(
-          jeandle::Metadata::JavaMethodCompilation))
-    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
-  for (BasicBlock &BB : F) {
-    auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
-    Value *Condition, *WC;
-    BasicBlock *Pass, *Fail;
-    if (!BI || !parseWidenableBranch(BI, Condition, WC, Pass, Fail))
-      continue;
-    auto *Deopt = Fail->getTerminatingDeoptimizeCall();
-    if (!Deopt || (Condition != ConstantInt::getTrue(F.getContext()) &&
-                   !hasConditionalVirtualState(*Deopt)))
-      continue;
-    Value *OldCondition = BI->getCondition();
-    WeakTrackingVH Widenable(WC);
-    BI->setCondition(Condition);
-    RecursivelyDeleteTriviallyDeadInstructions(OldCondition);
-    if (Widenable && Widenable->use_empty())
-      cast<Instruction>(Widenable)->eraseFromParent();
-    Changed = true;
+  if (F.getParent()->getNamedMetadata(
+          jeandle::Metadata::JavaMethodCompilation)) {
+    auto ShouldDrop = [&](Value *Condition, BasicBlock &, CallInst &Deopt) {
+      return Condition == ConstantInt::getTrue(F.getContext()) ||
+             hasConditionalVirtualState(Deopt);
+    };
+    Changed |= dropWideningPermissions(F, ShouldDrop) != 0;
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
+// The machine pass needs a direct comparison and a load through its non-null
+// receiver. Stop at the first memory operation or call. Arraylength lowers to
+// a load of the array header after check optimization.
+static bool hasFaultingLoad(Value *Condition, BasicBlock &Pass) {
+  auto *Cmp = dyn_cast<ICmpInst>(Condition);
+  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_NE ||
+      !isa<ConstantPointerNull>(Cmp->getOperand(1)) ||
+      !Pass.getSinglePredecessor())
+    return false;
+  Value *Receiver = Cmp->getOperand(0);
+  for (Instruction &I : Pass) {
+    if (auto *Load = dyn_cast<LoadInst>(&I))
+      return Load->isUnordered() &&
+             addressesOopReference(Load->getPointerOperand(), Receiver,
+                                   Pass.getDataLayout());
+    if (auto *Call = dyn_cast<CallInst>(&I))
+      return jeandle::pea::isJeandleArrayLength(Call) &&
+             Call->arg_size() == 1 && Call->getArgOperand(0) == Receiver;
+    if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects())
+      return false;
+  }
+  return false;
 }
 
 namespace {
@@ -1102,6 +1098,20 @@ PreservedAnalyses CheckOptimization::run(Function &F,
   }
   if (OptimizeChecks && WithinBudget &&
       (HasLoops || HasArrayLength || Guards)) {
+    // Keep independent straight-line loads available for implicit null checks.
+    // In loops, widening can instead remove checks from every iteration.
+    if (Guards > 1) {
+      unsigned Dropped = dropWideningPermissions(
+          F, [&](Value *Condition, BasicBlock &Pass, CallInst &Deopt) {
+            return Deopt.hasFnAttr(jeandle::Metadata::ImplicitNullCheck) &&
+                   !LI.getLoopFor(&Pass) && hasFaultingLoad(Condition, Pass);
+          });
+      if (Dropped) {
+        Guards -= Dropped;
+        Changed = true;
+        FAM.invalidate(F, PreservedAnalyses::none());
+      }
+    }
     if (HasAnchors)
       PM.addPass(LoopCheckAnchorAbsorption(&AnchorRuns));
     if (HasLoops) {

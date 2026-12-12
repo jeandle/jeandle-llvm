@@ -9,7 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/OopComparisons.h"
-#include "llvm/ADT/APInt.h"
+#include "llvm/Analysis/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -18,6 +18,7 @@
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/ProfDataUtils.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/NarrowOopDeopt.h"
 
 #include <optional>
@@ -119,19 +120,6 @@ bool isTransparentCall(const CallBase &CB, unsigned Depth = 0) {
   });
 }
 
-// The access addresses the tested reference itself and lies within its first
-// page, which is what a faulting null check needs.
-bool addressesReference(Value *Pointer, Value *W, const DataLayout &DL) {
-  if (Pointer == W)
-    return true;
-  auto *GEP = dyn_cast<GEPOperator>(Pointer);
-  if (!GEP || GEP->getPointerOperand() != W)
-    return false;
-  APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
-  return GEP->accumulateConstantOffset(DL, Offset) && Offset.isSignedIntN(13) &&
-         Offset.getSExtValue() > -4096;
-}
-
 // Whether ImplicitNullChecks can still turn a null guard on the decoded
 // reference into a faulting access. Only shapes that certainly block it are
 // rejected: an unknown one keeps the wide form with a zero heap base, where
@@ -139,7 +127,7 @@ bool addressesReference(Value *Pointer, Value *W, const DataLayout &DL) {
 bool mayFormImplicitCheck(BasicBlock &NotNull, Value *W, const DataLayout &DL) {
   for (Instruction &I : NotNull) {
     if (isa<LoadInst, StoreInst>(I)) {
-      if (addressesReference(
+      if (addressesOopReference(
               isa<LoadInst>(I) ? I.getOperand(0) : I.getOperand(1), W, DL))
         return true;
       continue;
@@ -550,23 +538,6 @@ class OopComparisonFolder {
     }
   }
 
-  // Whether Target is reachable from Start without passing through Barrier.
-  static bool reachableAvoiding(const BasicBlock *Start,
-                                const BasicBlock *Target,
-                                const BasicBlock *Barrier) {
-    SmallPtrSet<const BasicBlock *, 16> Seen;
-    SmallVector<const BasicBlock *, 16> Work{Start};
-    while (!Work.empty()) {
-      const BasicBlock *BB = Work.pop_back_val();
-      if (BB == Barrier || !Seen.insert(BB).second)
-        continue;
-      if (BB == Target)
-        return true;
-      append_range(Work, successors(BB));
-    }
-    return false;
-  }
-
   // The edge into a PHI is taken only when the incoming reference is not
   // null: the block ends with a null test of the input, of the merge itself
   // on a self reference, or of the narrow value behind the input.
@@ -593,8 +564,8 @@ class OopComparisonFolder {
   // The incoming reference was tested non-null on every way to its block:
   // a dominating block branches on that reference, and its null successor
   // cannot reach the incoming block without passing the test again. A latch
-  // thereby carries the value that the loop head has just tested, whatever
-  // lies between the two.
+  // can thereby carry a value tested in the loop head across a poll. Bound
+  // both the dominator walk and the reachability query for each input.
   bool isGuardedNonNull(PHINode &Phi, unsigned Index) const {
     BasicBlock *From = Phi.getIncomingBlock(Index);
     Value *V = Phi.getIncomingValue(Index);
@@ -603,8 +574,9 @@ class OopComparisonFolder {
     const DomTreeNode *FromNode = DT.getNode(From);
     if (!FromNode)
       return false;
-    for (const DomTreeNode *Node = FromNode->getIDom(); Node;
-         Node = Node->getIDom()) {
+    unsigned Budget = 16;
+    for (const DomTreeNode *Node = FromNode->getIDom(); Node && Budget;
+         Node = Node->getIDom(), --Budget) {
       BasicBlock *Test = Node->getBlock();
       auto *Br = dyn_cast<BranchInst>(Test->getTerminator());
       if (!Br || !Br->isConditional() ||
@@ -618,7 +590,8 @@ class OopComparisonFolder {
         continue;
       BasicBlock *Null =
           Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_NE);
-      if (!reachableAvoiding(Null, From, Test))
+      SmallPtrSet<BasicBlock *, 1> Excluded{Test};
+      if (!isPotentiallyReachable(Null, From, &Excluded))
         return true;
     }
     return false;
@@ -643,10 +616,6 @@ class OopComparisonFolder {
              isJavaOopType(Cmp->getOperand(0)->getType());
     });
     bool Guarded = Phi && !ZeroBased;
-    if (Guarded)
-      for (unsigned Idx = 0; Idx < Phi->getNumIncomingValues(); ++Idx)
-        Guarded = Guarded &&
-                  (isNonNullEdge(*Phi, Idx) || isGuardedNonNull(*Phi, Idx));
     if (!Compared && !Guarded)
       return false;
     // Another PHI of this block reads the reference on an incoming edge,
@@ -679,6 +648,18 @@ class OopComparisonFolder {
     }
     if (!NarrowTy)
       return false;
+
+    // Only search for guards after ruling out ordinary wide inputs.
+    if (Guarded) {
+      for (unsigned Idx = 0; Idx < Phi->getNumIncomingValues(); ++Idx) {
+        if (!isNonNullEdge(*Phi, Idx) && !isGuardedNonNull(*Phi, Idx)) {
+          if (!Compared)
+            return false;
+          Guarded = false;
+          break;
+        }
+      }
+    }
     auto *NarrowPtrTy = cast<PointerType>(NarrowTy);
     auto NarrowInput = [&](Value *V) -> Value * {
       if (isa<ConstantPointerNull>(V))
@@ -726,17 +707,9 @@ class OopComparisonFolder {
       auto *Decode = dyn_cast<AddrSpaceCastInst>(U.getUser());
       if (!Decode || !isDecode(*Decode))
         return false;
-      const ICmpInst *Waiting = nullptr;
-      for (const Use &V : Decode->uses()) {
-        if (V.getUser() == M.Wide || isNarrowableUse(V))
-          continue;
-        // A comparison that waits for the merge folds afterwards.
-        auto *Cmp = dyn_cast<ICmpInst>(V.getUser());
-        if (!Cmp || Waiting || KeepWide.count(Cmp) || readsPendingMerge(*Cmp))
-          return true;
-        Waiting = Cmp;
-      }
-      return false;
+      return any_of(Decode->uses(), [&](const Use &V) {
+        return V.getUser() != M.Wide && !isNarrowableUse(V);
+      });
     });
   }
 

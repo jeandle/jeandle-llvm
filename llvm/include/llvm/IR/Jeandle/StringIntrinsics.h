@@ -34,6 +34,15 @@ struct StringIntrinsic {
   bool Layout = false;
   bool leftUTF16() const { return Encoding & 1; }
   bool rightUTF16() const { return Encoding & 2; }
+  // A small, fully expanded search has no loop and no remaining poll.
+  // Its only bundle describes how to restart at that optional poll.
+  bool canElideBundles(const CallBase &CB) const {
+    return !CB.hasOperandBundles() ||
+           ((Kind == StringIntrinsicKind::IndexOf ||
+             Kind == StringIntrinsicKind::IndexOfChar) &&
+            CB.getNumOperandBundles() == 1 &&
+            CB.getOperandBundleAt(0).getTagID() == LLVMContext::OB_deopt);
+  }
   bool isConversion() const {
     return Kind == StringIntrinsicKind::CopyUTF16 ||
            Kind == StringIntrinsicKind::Compress ||

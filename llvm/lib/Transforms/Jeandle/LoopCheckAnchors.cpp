@@ -13,19 +13,17 @@
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/GuardUtils.h"
-#include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
-#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
-#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Scalar/GuardWidening.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -37,6 +35,9 @@ constexpr StringLiteral ConditionName = "jeandle.loop.anchor.condition";
 constexpr StringLiteral AnchorMD = "jeandle.loop.anchor";
 constexpr StringLiteral PointMD = "jeandle.loop.widening.point";
 constexpr unsigned MaxRegionalRuns = 96;
+// Copies of unrolled or inlined checkpoints can each require a whole-function
+// dominance scan, even when there are no loops left to absorb checks from.
+constexpr unsigned MaxAnchors = 256;
 
 bool isCondition(const Value *V) {
   auto *CI = dyn_cast<CallInst>(V);
@@ -79,12 +80,21 @@ BranchInst *markerBranch(CallInst &CI) {
 }
 
 bool collectAnchors(Function &F, SmallVectorImpl<Anchor> &Anchors) {
-  DenseMap<BasicBlock *, unsigned> Groups;
+  struct Group {
+    unsigned ID;
+    bool Open;
+  };
+  DenseMap<BasicBlock *, Group> Groups;
   SmallPtrSet<BranchInst *, 16> Marked;
   bool Valid = true;
   for (Instruction &I : instructions(F)) {
     if (!isCondition(&I))
       continue;
+    if (Anchors.size() >= MaxAnchors) {
+      remark(F, "analysis-budget", &I);
+      F.addFnAttr(LoopCheckAnchorDisabled);
+      return false;
+    }
     auto *CI = cast<CallInst>(&I);
     BranchInst *BI = markerBranch(*CI);
     MDNode *MD = BI ? BI->getMetadata(AnchorMD) : nullptr;
@@ -106,10 +116,13 @@ bool collectAnchors(Function &F, SmallVectorImpl<Anchor> &Anchors) {
       remark(F, "anchor-marker-lost", CI);
       continue;
     }
+    bool IsOpen = Open->isOne();
     auto [It, Inserted] =
-        Groups.try_emplace(BI->getSuccessor(1), Groups.size());
-    Anchors.push_back({BI, CI, !Open->isZero(),
-                       BI->getMetadata(PointMD) != nullptr, It->second});
+        Groups.try_emplace(BI->getSuccessor(1), Group{Groups.size(), IsOpen});
+    if (!Inserted && It->second.Open != IsOpen)
+      Valid = false;
+    Anchors.push_back(
+        {BI, CI, IsOpen, BI->getMetadata(PointMD) != nullptr, It->second.ID});
   }
   for (Instruction &I : instructions(F))
     if (I.getMetadata(AnchorMD) &&
@@ -117,10 +130,6 @@ bool collectAnchors(Function &F, SmallVectorImpl<Anchor> &Anchors) {
       Valid = false;
       remark(F, "anchor-marker-lost", &I);
     }
-  for (const Anchor &A : Anchors)
-    for (const Anchor &B : Anchors)
-      if (A.Group == B.Group && A.Open != B.Open)
-        Valid = false;
   if (!Valid)
     F.addFnAttr(LoopCheckAnchorDisabled);
   return Valid;
@@ -129,18 +138,24 @@ bool collectAnchors(Function &F, SmallVectorImpl<Anchor> &Anchors) {
 struct Regions {
   SmallVector<SmallPtrSet<BasicBlock *, 32>, 8> Blocks;
   SmallVector<bool, 8> HasLoop;
+  SmallVector<unsigned, 4> Closed;
 
   Regions(Function &F, ArrayRef<Anchor> Anchors, LoopInfo &LI,
           DominatorTree &DT) {
-    unsigned Count = 0;
+    SmallVector<SmallVector<BasicBlock *, 2>, 8> Copies;
     DenseMap<BasicBlock *, unsigned> At;
     for (const Anchor &A : Anchors) {
-      Count = std::max(Count, A.Group + 1);
-      if (!A.Point)
-        At[A.Branch->getParent()] = A.Group;
+      if (Copies.size() <= A.Group)
+        Copies.resize(A.Group + 1);
+      if (A.Point)
+        continue;
+      if (!A.Open && Copies[A.Group].empty())
+        Closed.push_back(A.Group);
+      Copies[A.Group].push_back(A.Branch->getParent());
+      At[A.Branch->getParent()] = A.Group;
     }
-    Blocks.resize(Count);
-    HasLoop.resize(Count, false);
+    Blocks.resize(Copies.size());
+    HasLoop.resize(Copies.size(), false);
     for (Loop *L : LI.getLoopsInPreorder()) {
       SmallPtrSet<BasicBlock *, 32> Entry;
       SmallVector<BasicBlock *, 16> Work;
@@ -165,9 +180,8 @@ struct Regions {
         auto It = At.find(BB);
         if (It != At.end()) {
           unsigned G = It->second;
-          bool InsideCopy = any_of(Anchors, [&](const Anchor &A) {
-            return !A.Point && A.Group == G && L->contains(A.Branch);
-          });
+          bool InsideCopy = any_of(
+              Copies[G], [&](BasicBlock *Copy) { return L->contains(Copy); });
           if (!InsideCopy) {
             if (Owner && *Owner != G)
               Valid = false;
@@ -200,11 +214,10 @@ struct Regions {
     }
   }
 
-  bool blocked(BasicBlock *BB, const Anchor &Root,
-               ArrayRef<Anchor> Anchors) const {
-    return any_of(Anchors, [&](const Anchor &A) {
-      return !A.Open && !A.Point && Blocks[A.Group].contains(BB) &&
-             !Blocks[A.Group].contains(Root.Branch->getParent());
+  bool blocked(BasicBlock *BB, const Anchor &Root) const {
+    return any_of(Closed, [&](unsigned G) {
+      return Blocks[G].contains(BB) &&
+             !Blocks[G].contains(Root.Branch->getParent());
     });
   }
 };
@@ -280,40 +293,6 @@ bool useful(const BasicBlock &BB) {
   return false;
 }
 
-bool conditionalState(const CallInst &Deopt) {
-  auto Bundle = Deopt.getOperandBundle(LLVMContext::OB_deopt);
-  if (!Bundle)
-    return false;
-  for (const Use &U : Bundle->Inputs) {
-    if (!jeandle::isWideOopType(U->getType()))
-      continue;
-    const Value *V = getUnderlyingObject(U.get());
-    if (!isa<PHINode, SelectInst>(V))
-      continue;
-    SmallVector<const Value *, 8> Work{V};
-    SmallPtrSet<const Value *, 32> Seen;
-    while (!Work.empty()) {
-      V = getUnderlyingObject(Work.pop_back_val());
-      if (!Seen.insert(V).second)
-        continue;
-      if (Seen.size() > 32)
-        return true;
-      if (auto *CB = dyn_cast<CallBase>(V)) {
-        if (jeandle::pea::isJeandleAllocation(CB))
-          return true;
-      } else if (auto *PN = dyn_cast<PHINode>(V)) {
-        if (PN->getNumIncomingValues() > 32)
-          return true;
-        append_range(Work, PN->incoming_values());
-      } else if (auto *SI = dyn_cast<SelectInst>(V)) {
-        Work.push_back(SI->getTrueValue());
-        Work.push_back(SI->getFalseValue());
-      }
-    }
-  }
-  return false;
-}
-
 bool transparent(const Instruction &I) {
   if (auto *LI = dyn_cast<LoadInst>(&I))
     return LI->isUnordered();
@@ -382,7 +361,7 @@ bool addLengthPoints(Function &F, ArrayRef<Anchor> Anchors, Regions &R,
     const Anchor *Best = nullptr;
     for (const Anchor &A : Anchors) {
       if (!A.Open || A.Point || !R.HasLoop[A.Group] ||
-          !R.Blocks[A.Group].contains(PH) || R.blocked(PH, A, Anchors) ||
+          !R.Blocks[A.Group].contains(PH) || R.blocked(PH, A) ||
           !DT.dominates(A.Branch, Insert) || !stateValid(A, *Insert, DT))
         continue;
       if (!Best || DT.dominates(Best->Branch, A.Branch))
@@ -497,7 +476,7 @@ PreservedAnalyses LoopCheckAnchorMaintenance::run(Function &F,
           });
         });
     if (HasCandidate &&
-        conditionalState(
+        hasConditionalVirtualState(
             *A.Branch->getSuccessor(1)->getTerminatingDeoptimizeCall())) {
       remark(F, "conditional-virtual-state", A.Branch);
       F.addFnAttr(LoopCheckAnchorDisabled);
@@ -543,11 +522,11 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
   }
   bool Changed = false;
   if (AddLengthPoints) {
-    // Splitting preheaders does not create loops, and each original loop can
-    // acquire at most one point. Inlinees do not share a 32-anchor frontend
-    // cap.
-    unsigned MaxPoints =
-        AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size();
+    // A split adds one point. Bound the number of region rebuilds even
+    // when inlining brings in more loops than the frontend limit.
+    unsigned MaxPoints = std::min<unsigned>(
+        MaxAnchors - Anchors.size(),
+        AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size());
     for (unsigned Added = 0; Added != MaxPoints; ++Added) {
       auto &LI = AM.getResult<LoopAnalysis>(F);
       auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
@@ -588,19 +567,21 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       remark(F, "no-owned-loop", Root.Branch);
       continue;
     }
+    // Charge the search even when no visible guard survives in this round.
+    if (Runs >= MaxRegionalRuns) {
+      remark(F, "analysis-budget", Root.Branch);
+      break;
+    }
+    ++Runs;
     auto Visible = [&](BasicBlock *BB) {
-      return R.Blocks[Root.Group].contains(BB) && !R.blocked(BB, Root, Anchors);
+      return R.Blocks[Root.Group].contains(BB) && !R.blocked(BB, Root);
     };
-    bool HasGuard = any_of(F, [&](BasicBlock &BB) {
-      return Visible(&BB) && isGuardAsWidenableBranch(BB.getTerminator());
+    bool HasGuard = any_of(R.Blocks[Root.Group], [&](BasicBlock *BB) {
+      return isGuardAsWidenableBranch(BB->getTerminator()) &&
+             !R.blocked(BB, Root);
     });
     if (!HasGuard)
       continue;
-    if (Runs >= MaxRegionalRuns) {
-      remark(F, "analysis-budget", Root.Branch);
-      continue;
-    }
-    ++Runs;
     SmallVector<std::pair<BranchInst *, WeakTrackingVH>, 16> Hidden;
     for (BasicBlock &BB : F) {
       auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
@@ -610,10 +591,11 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
         continue;
       bool Profitable = !BFI || BFI->getBlockFreq(&BB) >=
                                     BFI->getBlockFreq(Root.Branch->getParent());
-      if (Visible(&BB) && Profitable)
-        continue;
-      if (Visible(&BB) && !Profitable)
+      if (Visible(&BB)) {
+        if (Profitable)
+          continue;
         remark(F, "profitability", BI);
+      }
       Hidden.push_back({BI, BI->getCondition()});
       BI->setCondition(Cond);
     }

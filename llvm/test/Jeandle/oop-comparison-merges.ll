@@ -169,6 +169,78 @@ define i1 @argument_input(ptr addrspace(1) %arg, ptr addrspace(3) %n, i1 %c) #0 
   ret i1 %empty
 }
 
+; Neither the incoming comparisons nor the comparison of the merged value
+; can use a narrow operand. Keep the two decodes and reuse them at the join.
+define i1 @wide_comparisons(i1 %choose, ptr addrspace(3) %a, ptr addrspace(3) %b,
+                            ptr addrspace(1) %wide, ptr addrspace(1) %needle) #0 {
+; COMMON-LABEL: @wide_comparisons(
+; COMMON: %da = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+; COMMON-NEXT: %ca = icmp eq ptr addrspace(1) %da, %wide
+; COMMON: %db = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+; COMMON-NEXT: %cb = icmp eq ptr addrspace(1) %db, %wide
+; COMMON: join:
+; COMMON-NEXT: %m = phi ptr addrspace(1) [ %da, %left ], [ %db, %right ]
+; COMMON-NEXT: %side = phi i1 [ %ca, %left ], [ %cb, %right ]
+; COMMON-NEXT: %cmp = icmp eq ptr addrspace(1) %m, %needle
+entry:
+  br i1 %choose, label %left, label %right
+left:
+  %da = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %ca = icmp eq ptr addrspace(1) %da, %wide
+  br label %join
+right:
+  %db = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %cb = icmp eq ptr addrspace(1) %db, %wide
+  br label %join
+join:
+  %m = phi ptr addrspace(1) [ %da, %left ], [ %db, %right ]
+  %side = phi i1 [ %ca, %left ], [ %cb, %right ]
+  %cmp = icmp eq ptr addrspace(1) %m, %needle
+  %r = xor i1 %side, %cmp
+  ret i1 %r
+}
+
+; The first non-null test lies beyond the dominator search budget. The
+; merge has no comparison of its own, so it needs both guards to narrow.
+define ptr addrspace(1) @distant_guard(i1 %choose, ptr addrspace(3) %a, ptr addrspace(3) %b) #0 {
+; COMMON-LABEL: @distant_guard(
+; COMMON: join:
+; COMMON-NEXT: %m = phi ptr addrspace(1)
+; COMMON-NEXT: ret ptr addrspace(1) %m
+entry:
+  br i1 %choose, label %left, label %right
+left:
+  %da = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %ca = icmp ne ptr addrspace(1) %da, null
+  br i1 %ca, label %b1, label %exit
+b1: br label %b2
+b2: br label %b3
+b3: br label %b4
+b4: br label %b5
+b5: br label %b6
+b6: br label %b7
+b7: br label %b8
+b8: br label %b9
+b9: br label %b10
+b10: br label %b11
+b11: br label %b12
+b12: br label %b13
+b13: br label %b14
+b14: br label %b15
+b15: br label %b16
+b16: br label %b17
+b17: br label %join
+right:
+  %db = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %cb = icmp ne ptr addrspace(1) %db, null
+  br i1 %cb, label %join, label %exit
+join:
+  %m = phi ptr addrspace(1) [ %da, %b17 ], [ %db, %right ]
+  ret ptr addrspace(1) %m
+exit:
+  ret ptr addrspace(1) null
+}
+
 ; Another PHI of the block takes the merged reference on an incoming edge,
 ; where a decode after the PHIs is not available.
 define i32 @twin(ptr addrspace(3) %head) #0 {

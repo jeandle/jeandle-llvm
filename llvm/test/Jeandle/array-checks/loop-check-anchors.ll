@@ -60,5 +60,25 @@ fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -139) ["deopt"(ptr %a)]
   ret i32 %r
 }
+
+; Copies sharing a failure block must agree on whether it is open.
+define i32 @conflicting_permissions() {
+; ABSORB-LABEL: define i32 @conflicting_permissions(
+; ABSORB-SAME: ) #[[DISABLED]]
+; ABSORB-NOT: call i1 @jeandle.loop.anchor.condition
+; ABSORB: ret i32 1
+entry:
+  %open = call i1 @jeandle.loop.anchor.condition()
+  br i1 %open, label %copy, label %fail, !jeandle.loop.anchor !0
+copy:
+  %closed = call i1 @jeandle.loop.anchor.condition()
+  br i1 %closed, label %done, label %fail, !jeandle.loop.anchor !1
+done:
+  ret i32 1
+fail:
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -139) ["deopt"()]
+  ret i32 %r
+}
 ; ABSORB: attributes #[[DISABLED]] = { "jeandle-anchor-absorption-disabled" }
 !0 = !{i1 true, i32 0, i32 0}
+!1 = !{i1 false, i32 0, i32 0}

@@ -62,7 +62,7 @@ declare void @jeandle.string_inflate(ptr addrspace(1), i32, ptr addrspace(1), i3
 ; CHECK-NOT: call
 ; CHECK: ret i32
  define i32 @substring(ptr addrspace(1) %a, ptr addrspace(1) %b) {
- %r = call i32 @jeandle.string_indexof(ptr addrspace(1) %a, i32 4, ptr addrspace(1) %b, i32 2, i32 1, i32 1)
+ %r = call i32 @jeandle.string_indexof(ptr addrspace(1) %a, i32 4, ptr addrspace(1) %b, i32 2, i32 1, i32 1) [ "deopt"(ptr addrspace(1) %a, ptr addrspace(1) %b) ]
  ret i32 %r
 }
 
