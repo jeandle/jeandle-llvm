@@ -46,11 +46,15 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
 /// the receiver, including loop-carried cycles. Values supplied by GetProperty
 /// must be available at their allocation. Returns nullptr unless every leaf
 /// is an allocation and every merge denotes a property; a select on a cycle
-/// and a merge graph deeper than 32 levels are rejected as well. The result
-/// is a value supplied by GetProperty, or a PHI or select placed where the
-/// receiver's merge sits, so it is available wherever the receiver is.
-Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
-                                 function_ref<Value *(CallBase *)> GetProperty);
+/// and a merge graph deeper than 32 levels are rejected as well. Each PHI
+/// component counts once on the longest path to an allocation. The walk is
+/// bounded to 256 distinct nodes and 1024 input edges. StripWrapper may
+/// identify whole-object inputs when all leaves share a single property.
+/// The result is available wherever the receiver is.
+Value *projectAllocationProperty(
+    Value *Receiver, Type *PropertyTy,
+    function_ref<Value *(CallBase *)> GetProperty,
+    function_ref<Value *(Value *)> StripWrapper = nullptr);
 
 /// Prove non-nullness at a use without inferring it from JavaType, whose
 /// facts are conditional on the queried oop being non-null.

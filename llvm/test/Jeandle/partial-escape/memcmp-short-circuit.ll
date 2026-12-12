@@ -65,3 +65,42 @@ define i32 @packed_lane(i8 noundef %x, ptr addrspace(1) %real) gc "hotspotgc" {
 }
 
 !java-method-compilation = !{}
+
+; A checked Arrays.equals call can read its entire payload even after a
+; mismatch. A call-site proof must not change the unmarked calls above.
+; CHECK-LABEL: @checked_real_first(
+; CHECK-NOT: @jeandle.new_array
+; CHECK: load i64, ptr addrspace(1) %real, align 1
+; CHECK: %[[NEXT:.*]] = getelementptr i8, ptr addrspace(1) %real, i64 8
+; CHECK-NOT: select
+; CHECK: load i64, ptr addrspace(1) %[[NEXT]], align 1
+; CHECK: %[[TAIL:.*]] = getelementptr i8, ptr addrspace(1) %real, i64 9
+; CHECK-NOT: select
+; CHECK: load i64, ptr addrspace(1) %[[TAIL]], align 1
+; CHECK-NOT: @jeandle.memcmp
+; CHECK: ret i32
+define i32 @checked_real_first(i8 %x, ptr addrspace(1) %real) gc "hotspotgc" {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 17, i32 40, i32 16, i32 100, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %a, i64 16
+  %last = getelementptr i8, ptr addrspace(1) %a, i64 32
+  store i8 %x, ptr addrspace(1) %last
+  %r = call hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) %real, ptr addrspace(1) %p, i64 17) "jeandle.memcmp.validated"
+  ret i32 %r
+}
+
+; Splitting one packed source into many cells must preserve a single
+; choice of defined vector lanes and share the conversion to integer bits.
+; CHECK-LABEL: @packed_window(
+; CHECK: freeze <4 x i8> %packed
+; CHECK: bitcast <4 x i8> %{{.*}} to i32
+; CHECK-NOT: freeze <4 x i8>
+; CHECK-NOT: bitcast <4 x i8>
+; CHECK-NOT: @jeandle.memcmp
+; CHECK: ret i32
+define i32 @packed_window(<4 x i8> %packed, ptr addrspace(1) %real) gc "hotspotgc" {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 8, i32 24, i32 16, i32 100, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %a, i64 16
+  store <4 x i8> %packed, ptr addrspace(1) %p, align 4
+  %r = call hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) %p, ptr addrspace(1) %real, i64 8)
+  ret i32 %r
+}

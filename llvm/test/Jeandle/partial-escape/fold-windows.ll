@@ -1,4 +1,4 @@
-; RUN: opt -S -verify-each -passes='require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg' -jeandle-vm-callback-log=%S/Inputs/primitive-copy-windows.cblog %s | FileCheck %s --check-prefixes=FOLD
+; RUN: opt -S -verify-each -passes='require<partial-escape-analysis>,partial-escape-transform,instcombine,early-cse,instcombine,simplifycfg' -jeandle-vm-callback-log=%S/Inputs/primitive-copy-windows.cblog %s | FileCheck %s --check-prefixes=FOLD
 ; RUN: opt -S -verify-each -passes='require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg' -jeandle-vm-callback-log=%S/Inputs/primitive-copy-windows.cblog -jeandle-pea-max-array-length=16 %s | FileCheck %s --check-prefixes=KEEP
 
 ; Fold windows are bounded by the virtual arrays that hold them. An array
@@ -630,16 +630,10 @@ entry:
 }
 
 ; The same two arrays and the same 1016 bytes, with the source window at the
-; element alignment and the destination window one byte later. No destination
-; element is supplied by a single source element: each one is assembled from
-; the last byte of one source element and the first 7 bytes of the next, so
-; the fold reads all 1016 bytes one at a time. That is the most code a copied
-; byte costs.
- ; Elements 0, 64 and 127 of the destination are read back and compared with
-; what they must hold, so the result is the constant only when those elements
-; are assembled correctly. Element e of the source holds x + e, so a byte of
-; one of them taken from the wrong element, shifted inside the window, or
-; left at its default fails its comparison.
+; element alignment and the destination window one byte later. The two
+; ends retain default bytes. Check the entire middle element against the
+; high byte of x + 63 and the low seven bytes of x + 64. InstCombine can
+; turn both expressions into funnel shifts, which EarlyCSE then unifies.
 ; FOLD-LABEL: define i64 @dense_unsafe_copy_shifted(
 ; FOLD-NOT: @jeandle.new_array
 ; FOLD-NOT: call hotspotcc void @jeandle.unsafe_copy_memory
@@ -1057,22 +1051,11 @@ entry:
   %o5 = and i1 %o4, %c3
   %q6 = getelementptr i8, ptr addrspace(1) %dst, i64 528
   %l6 = load i64, ptr addrspace(1) %q6, align 8
-  %w7 = and i64 %l6, 255
-  %t7 = lshr i64 %v63, 56
-  %k7 = and i64 %t7, 255
-  %c7 = icmp eq i64 %w7, %k7
-  %s8 = lshr i64 %l6, 8
-  %w8 = and i64 %s8, 255
-  %k8 = and i64 %v64, 255
-  %c8 = icmp eq i64 %w8, %k8
-  %s9 = lshr i64 %l6, 56
-  %w9 = and i64 %s9, 255
-  %t9 = lshr i64 %v64, 48
-  %k9 = and i64 %t9, 255
-  %c9 = icmp eq i64 %w9, %k9
-  %o10 = and i1 %o5, %c7
-  %o11 = and i1 %o10, %c8
-  %o12 = and i1 %o11, %c9
+  %lo = lshr i64 %v63, 56
+  %hi = shl i64 %v64, 8
+  %expected = or i64 %lo, %hi
+  %middle = icmp eq i64 %l6, %expected
+  %o12 = and i1 %o5, %middle
   %q13 = getelementptr i8, ptr addrspace(1) %dst, i64 1032
   %l13 = load i64, ptr addrspace(1) %q13, align 8
   %w14 = and i64 %l13, 255

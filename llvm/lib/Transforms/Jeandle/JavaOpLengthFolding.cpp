@@ -30,21 +30,14 @@
 // constant-offset stores that PEA can virtualize, and constant-folds the
 // per-element bounds checks in the unrolled body.
 //
-// The argument of jeandle.arraylength can be ANY ptr addrspace(1) value, so
-// resolution is a bounded three-state recursion over casts, GEPs, PHIs, and
-// selects (see resolveArrayLength). Conditional merges AND loop-carried
-// PHIs are both handled; the cycle rule (a back-edge into an in-progress
-// PHI contributes NoInfo) is sound because a cycle adds no values beyond
-// the least fixed point of the non-cycle incomings:
-//   a = phi(alloc10, b); b = phi(a, alloc20)
-// values(a) = values(alloc10) u values(b), values(b) = values(a) u
-// values(alloc20); the fixpoint is {alloc10, alloc20}, so the a-incoming of
-// b contributes nothing new, and a correctly resolves to Conflict (10 != 20).
+// The property projection handles shared and loop-carried merges. A
+// whole-object wrapper is transparent for a common length only.
 //
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/JavaOpLengthFolding.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -68,90 +61,26 @@ using namespace llvm;
 
 namespace {
 
-// Outcome of resolving one pointer expression to a unique array length.
-enum class ResolveKind {
-  Resolved, // Provably refers only to new_array allocations sharing Length.
-  NoInfo,   // Contributes no new values (a cycle back-edge into an
-            // in-progress PHI/select).
-  Conflict, // Cannot prove a unique length (non-new_array leaf, disagreeing
-            // arms, undef/poison, depth exceeded).
-};
-struct ResolveResult {
-  ResolveKind Kind;
-  Value *Length; // valid only when Kind == Resolved
-};
-
-// Bound on the recursion depth over PHI/select chains. Pathological merge
-// diamonds give up conservatively instead of burning compile time.
-static constexpr unsigned MaxResolveDepth = 16;
-
-static ResolveResult resolveArrayLength(Value *V, const DataLayout &DL,
-                                        unsigned Depth,
-                                        SmallPtrSetImpl<Value *> &Active,
-                                        SmallPtrSetImpl<Value *> &Allocations) {
-  if (Depth > MaxResolveDepth)
-    return {ResolveKind::Conflict, nullptr};
-
-  // Peel identity-preserving wrappers (bitcast, addrspacecast within
-  // addrspace(1), freeze) and constant-offset GEPs — the same helper PEA
-  // uses for object identity, so the two agree on which laundered pointers
-  // are transparent. Only a whole-object reference (offset 0) may fold: a
-  // derived pointer into the middle of an array is not the array.
-  int64_t Offset = 0;
-  bool NonConstant = false;
-  Value *Root =
-      jeandle::pea::stripPointerCastsAndOffsets(V, DL, &Offset, &NonConstant);
-  if (NonConstant || Offset != 0 || !Root)
-    return {ResolveKind::Conflict, nullptr};
-
-  if (auto *CB = dyn_cast<CallBase>(Root)) {
-    if (Value *Length = jeandle::pea::getJeandleNewArrayLength(CB)) {
-      Allocations.insert(CB);
-      return {ResolveKind::Resolved, Length};
-    }
-    return {ResolveKind::Conflict, nullptr};
-  }
-
-  // PHI and select merge several candidate arrays. All non-cycle incomings
-  // must resolve to the SAME length Value (pointer equality; constants are
-  // context-uniqued, so equal constants compare equal).
-  SmallVector<Value *, 4> Incomings;
-  if (auto *PN = dyn_cast<PHINode>(Root)) {
-    if (!Active.insert(PN).second)
-      return {ResolveKind::NoInfo, nullptr}; // cycle back-edge
-    for (Value *Inc : PN->incoming_values())
-      Incomings.push_back(Inc);
-  } else if (auto *SI = dyn_cast<SelectInst>(Root)) {
-    if (!Active.insert(SI).second)
-      return {ResolveKind::NoInfo, nullptr};
-    Incomings.push_back(SI->getTrueValue());
-    Incomings.push_back(SI->getFalseValue());
-  } else {
-    // Function arguments, loads, other calls, undef/poison, ... — opaque.
-    return {ResolveKind::Conflict, nullptr};
-  }
-
-  ResolveResult Acc{ResolveKind::NoInfo, nullptr};
-  for (Value *Inc : Incomings) {
-    if (Inc == Root)
-      continue; // self-edge adds no new value
-    ResolveResult R =
-        resolveArrayLength(Inc, DL, Depth + 1, Active, Allocations);
-    if (R.Kind == ResolveKind::Conflict) {
-      Acc = R;
-      break;
-    }
-    if (R.Kind == ResolveKind::NoInfo)
-      continue;
-    if (Acc.Kind == ResolveKind::NoInfo)
-      Acc = R;
-    else if (Acc.Length != R.Length) {
-      Acc = {ResolveKind::Conflict, nullptr};
-      break;
-    }
-  }
-  Active.erase(Root);
-  return Acc;
+static Value *resolveArrayLength(Value *Receiver, Type *Ty,
+                                 const DataLayout &DL,
+                                 SmallPtrSetImpl<Value *> &Allocations) {
+  auto Strip = [&](Value *V) -> Value * {
+    int64_t Offset = 0;
+    bool NonConstant = false;
+    Value *Base =
+        jeandle::pea::stripPointerCastsAndOffsets(V, DL, &Offset, &NonConstant);
+    return NonConstant || Offset ? nullptr : Base;
+  };
+  auto GetLength = [&](CallBase *Alloc) {
+    Allocations.insert(Alloc);
+    return jeandle::pea::getJeandleNewArrayLength(Alloc);
+  };
+  Value *Base = Strip(Receiver);
+  if (!Base)
+    return nullptr;
+  if (auto *Alloc = dyn_cast<CallBase>(Base))
+    return GetLength(Alloc);
+  return projectAllocationProperty(Receiver, Ty, GetLength, Strip);
 }
 
 // Dead pointer wrappers can keep an otherwise unused allocation alive after
@@ -258,6 +187,8 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
     WeakTrackingVH Len;
   };
   SmallVector<Fold, 8> Folds;
+  // The collection phase never RAUWs a receiver or a projected value.
+  DenseMap<Value *, Value *> Lengths;
   SmallVector<WeakTrackingVH, 8> Candidates;
   SmallPtrSet<Value *, 16> CandidateSet;
   for (BasicBlock &BB : F) {
@@ -270,18 +201,13 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
       if (!isa<CallInst>(CB) && !isa<InvokeInst>(CB))
         continue;
 
-      SmallPtrSet<Value *, 8> Active;
+      Value *Receiver = CB->getArgOperand(0);
       SmallPtrSet<Value *, 8> Allocations;
-      ResolveResult R = resolveArrayLength(CB->getArgOperand(0), DL,
-                                           /*Depth=*/0, Active, Allocations);
-      Value *Len = R.Length;
-      if (R.Kind != ResolveKind::Resolved) {
-        Len = projectAllocationProperty(
-            CB->getArgOperand(0), CB->getType(), [&](CallBase *Alloc) {
-              Allocations.insert(Alloc);
-              return jeandle::pea::getJeandleNewArrayLength(Alloc);
-            });
-      }
+      auto [It, Inserted] = Lengths.try_emplace(Receiver, nullptr);
+      if (Inserted)
+        It->second =
+            resolveArrayLength(Receiver, CB->getType(), DL, Allocations);
+      Value *Len = It->second;
       if (!Len || Len->getType() != CB->getType())
         continue; // non-standard declaration; both are i32 in practice.
 

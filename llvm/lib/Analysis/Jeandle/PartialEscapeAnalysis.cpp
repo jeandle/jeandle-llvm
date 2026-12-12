@@ -72,6 +72,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/CharacterIntrinsics.h"
 #include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
 #include "llvm/IR/Jeandle/JavaType.h"
@@ -2086,8 +2087,8 @@ private:
   bool foldCharacterIntrinsic(CallBase *CB);
   bool stringArrayRange(jeandle::ObjectID ID, int64_t Start, int64_t Count,
                         bool UTF16, bool CharArray);
-  Value *readStringElement(jeandle::ObjectID ID, int64_t Index, bool UTF16,
-                           bool CharArray = false);
+  class PrimitiveWindow;
+  Value *readStringElement(PrimitiveWindow &Window, int64_t Index, bool UTF16);
   bool foldArrayConversion(CallBase *CB, std::optional<jeandle::ObjectID> Left,
                            jeandle::ObjectID Right, bool SrcUTF16, bool SrcChar,
                            bool DstUTF16, bool DstChar,
@@ -2095,9 +2096,6 @@ private:
   bool foldStringGetChar(CallBase *CB);
   bool foldVectorizedHashCode(CallBase *CB);
   std::optional<jeandle::ObjectID> resolveVirtualArray(Value *V);
-  Value *readPrimitiveCell(jeandle::ObjectID ID, int64_t Offset, unsigned Bits,
-                           Instruction *InsertContext = nullptr,
-                           bool ValidateOnly = false);
   Value *placeScalarInstruction(Instruction *I, Instruction *InsertContext);
   // Known non-escaping LLVM intrinsics (assume, lifetime/invariant
   // markers, debug, annotations, branch hints, ...) are no-ops for PEA;
@@ -6802,15 +6800,28 @@ bool Analyzer::processStore(StoreInst *SI) {
         BaseOffset, VObj.ArrayLength, VObj.ArrayIndexScale);
     auto StoreEnd = FD ? jeandle::pea::checkedOffsetAdd(*Offset, FD->ByteSize)
                        : std::nullopt;
-    auto Fields = activeFields(VObj, FieldStates[*BaseID], DL);
+    // Active groups are disjoint. Only the nearest preceding group can
+    // straddle a boundary, and its byte span fits in FieldDesc::ByteSize.
+    const auto &Fields = FieldStates[*BaseID];
+    auto CutsGroup = [&](int64_t Boundary) {
+      constexpr auto MaxSpan = std::numeric_limits<uint8_t>::max();
+      for (int64_t Off = Boundary - 1;
+           Off >= BaseOffset && Boundary - Off < MaxSpan; --Off) {
+        auto It = Fields.find(Off);
+        if (It == Fields.end())
+          continue;
+        auto Group = fieldForValue(VObj, Off, It->second.getDeclaredType(), DL);
+        return !Group || Off + Group->ByteSize > Boundary;
+      }
+      return false;
+    };
     // Each virtual span covers complete physical elements. This keeps scalar
     // entries disjoint across predecessors and lets wider groups share the
     // same element-based merge and deopt representation.
     if (!FD || !VObj.ArrayIndexScale || *Offset < BaseOffset ||
         (*Offset - BaseOffset) % VObj.ArrayIndexScale != 0 ||
         FD->ByteSize % VObj.ArrayIndexScale != 0 || !ArrayEnd || !StoreEnd ||
-        *StoreEnd > *ArrayEnd ||
-        !isCompleteGroupWindow(Fields, *Offset, *StoreEnd)) {
+        *StoreEnd > *ArrayEnd || CutsGroup(*Offset) || CutsGroup(*StoreEnd)) {
       materializeOperandsAtStore();
       return true;
     }
@@ -6877,14 +6888,12 @@ bool Analyzer::processStore(StoreInst *SI) {
   }
   if (hasPrimitiveArrayGroups(VObj)) {
     auto FD = fieldForValue(VObj, *Offset, PhysicalVal->getType(), DL);
-    auto &Fields = FieldStates[*BaseID];
-    SmallVector<int64_t, 8> Erase;
-    for (const auto &[Off, FV] : Fields)
-      if (Off >= *Offset && Off < *Offset + FD->ByteSize)
-        Erase.push_back(Off);
-    for (int64_t Off : Erase)
-      Fields.erase(Off);
-    clearCopyFoldReachingDefs(*BaseID, *Offset, *Offset + FD->ByteSize);
+    // The entry at Offset is replaced below. Drop any interior starts
+    // and their reaching definitions together.
+    for (unsigned I = 1; I < FD->ByteSize; ++I) {
+      FieldStates[*BaseID].erase(*Offset + I);
+      FieldDefinitions[*BaseID].erase(*Offset + I);
+    }
   }
   FieldStates[*BaseID][*Offset] = jeandle::FieldValue::scalar(SemanticVal);
   FieldDefinitionSet &Defs = FieldDefinitions[*BaseID][*Offset];
@@ -8040,83 +8049,179 @@ Value *Analyzer::placeScalarInstruction(Instruction *I,
   return I;
 }
 
-Value *Analyzer::readPrimitiveCell(jeandle::ObjectID ID, int64_t Offset,
-                                   unsigned Bits, Instruction *InsertContext,
-                                   bool ValidateOnly) {
-  using namespace jeandle;
-  const VirtualObject &VO = *Result.VirtualObjects[ID];
-  Type *Ty = Type::getIntNTy(F.getContext(), Bits);
-  for (const auto &Field : activeFields(VO, FieldStates[ID], DL)) {
-    auto Overlap = Field.overlaps(Offset, Bits / 8);
-    if (!Overlap)
-      return nullptr;
-    if (!*Overlap)
-      continue;
-    // A missing starting offset is a default only when no active group
-    // intersects the read. Packed values can contain the entire cell.
-    if (Field.Offset > Offset ||
-        Field.Offset + Field.ByteSize < Offset + Bits / 8)
-      return nullptr;
-    const FieldValue &FV = FieldStates[ID].find(Field.Offset)->second;
+// A read-only view of one virtual array at one operation. The field map
+// can change on the next store, merge or retry. Keep both the access plans
+// and the cached unpacking instructions local to this operation.
+class Analyzer::PrimitiveWindow {
+  using Field = jeandle::VirtualObject::FieldDesc;
+  Analyzer &A;
+  jeandle::ObjectID ID;
+  SmallVector<Field, 8> Fields;
+  SmallVector<Value *, 8> Packed;
+  unsigned Cursor = 0;
+
+public:
+  struct Cell {
+    Value *Source;
+    unsigned Index;
+    unsigned Shift;
+    unsigned Bits;
+  };
+
+  PrimitiveWindow(Analyzer &A, jeandle::ObjectID ID)
+      : A(A), ID(ID), Fields(activeFields(*A.Result.VirtualObjects[ID],
+                                          A.FieldStates[ID], A.DL)),
+        Packed(Fields.size(), nullptr) {}
+
+  const jeandle::VirtualObject &object() const {
+    return *A.Result.VirtualObjects[ID];
+  }
+  ArrayRef<Field> fields() const { return Fields; }
+
+  // Find the group containing Offset or the next group after a gap.
+  // Sequential reads advance once per group. An overlapping tail or a
+  // backwards search resumes at the first group ending after Offset.
+  const Field *find(int64_t Offset) {
+    auto Before = [Offset](const Field &F) {
+      return F.Offset + F.ByteSize <= Offset;
+    };
+    if (Cursor && !Before(Fields[Cursor - 1]))
+      Cursor = llvm::partition_point(Fields, Before) - Fields.begin();
+    while (Cursor < Fields.size() && Before(Fields[Cursor]))
+      ++Cursor;
+    return Cursor == Fields.size() ? nullptr : &Fields[Cursor];
+  }
+
+  // Resolve aliases and validate constant slices before observing any
+  // reaching definitions or recording effects. A gap is the Java default.
+  std::optional<Cell> plan(int64_t Offset, unsigned Bits) {
+    auto End = jeandle::pea::checkedOffsetAdd(Offset, Bits / 8);
+    if (!End)
+      return std::nullopt;
+    Type *Ty = Type::getIntNTy(A.F.getContext(), Bits);
+    const Field *F = find(Offset);
+    if (!F || F->Offset >= *End)
+      return Cell{ConstantInt::get(Ty, 0), unsigned(Fields.size()), 0, Bits};
+    if (F->Offset > Offset || F->Offset + F->ByteSize < *End)
+      return std::nullopt;
+    const auto &FV = A.FieldStates.find(ID)->second.find(F->Offset)->second;
     if (!FV.isScalar())
-      return nullptr;
+      return std::nullopt;
     Value *V = FV.getScalar();
-    while (Value *Alias = Aliases.getScalarAlias(V))
+    while (Value *Alias = A.Aliases.getScalarAlias(V))
       V = Alias;
-    if (isa<UndefValue>(V))
-      return nullptr;
-    unsigned GroupBits = Field.ByteSize * 8;
-    Type *GroupTy = Type::getIntNTy(F.getContext(), GroupBits);
-    if (!CastInst::isBitCastable(V->getType(), GroupTy))
-      return nullptr;
-    unsigned Shift = DL.isLittleEndian()
-                         ? (Offset - Field.Offset) * 8
-                         : (Field.Offset + Field.ByteSize - Offset) * 8 - Bits;
-    // Constant-only consumers must not leave speculative instructions when
-    // a later cell prevents folding the operation.
+    unsigned GroupBits = F->ByteSize * 8;
+    Type *GroupTy = Type::getIntNTy(A.F.getContext(), GroupBits);
+    if (isa<UndefValue>(V) || !CastInst::isBitCastable(V->getType(), GroupTy))
+      return std::nullopt;
+    unsigned Shift = (A.DL.isLittleEndian() ? Offset - F->Offset
+                                            : F->Offset + F->ByteSize - *End) *
+                     8;
     if (auto *C = dyn_cast<Constant>(V)) {
       Constant *Part =
-          ConstantFoldCastOperand(Instruction::BitCast, C, GroupTy, DL);
-      if (!Part)
-        return nullptr;
-      if (Shift)
+          ConstantFoldCastOperand(Instruction::BitCast, C, GroupTy, A.DL);
+      if (Shift && Part)
         Part = ConstantFoldBinaryOpOperands(
-            Instruction::LShr, Part, ConstantInt::get(GroupTy, Shift), DL);
+            Instruction::LShr, Part, ConstantInt::get(GroupTy, Shift), A.DL);
       if (GroupBits != Bits && Part)
-        Part = ConstantFoldCastOperand(Instruction::Trunc, Part, Ty, DL);
-      if (Part && !isa<UndefValue>(Part)) {
-        if (!ValidateOnly)
-          observeFieldDefinition(ID, Field.Offset, FieldDefinitions);
-        return Part;
-      }
-      return nullptr;
+        Part = ConstantFoldCastOperand(Instruction::Trunc, Part, Ty, A.DL);
+      if (!Part || isa<UndefValue>(Part))
+        return std::nullopt;
+      return Cell{Part, Cursor, 0, Bits};
     }
-    if (!InsertContext && !ValidateOnly && (V->getType() != Ty || Shift))
+    return Cell{V, Cursor, Shift, Bits};
+  }
+
+  // Split only at storage boundaries. A wide store can supply a whole
+  // fragment without an extract and repack for each of its bytes.
+  struct Fragment {
+    PrimitiveWindow *Window;
+    Cell Read;
+  };
+
+  bool planRange(int64_t Offset, int64_t End, SmallVectorImpl<Fragment> &Out) {
+    while (Offset < End) {
+      int64_t Next = End;
+      if (const Field *F = find(Offset))
+        Next = std::min(End, F->Offset > Offset ? F->Offset
+                                                : F->Offset + F->ByteSize);
+      auto C = plan(Offset, (Next - Offset) * 8);
+      if (!C)
+        return false;
+      Out.push_back({this, *C});
+      Offset = Next;
+    }
+    return true;
+  }
+
+  template <typename Builder>
+  static Value *pack(ArrayRef<Fragment> Parts, unsigned Bits, Builder &B,
+                     Instruction *At, bool FreezeParts) {
+    assert(!Parts.empty());
+    if (Parts.size() == 1)
+      return Parts.front().Window->emit(Parts.front().Read, At);
+    Type *Ty = B.getIntNTy(Bits);
+    Value *Result = ConstantInt::get(Ty, 0);
+    unsigned Pos = 0;
+    for (const Fragment &Part : Parts) {
+      Value *V = Part.Window->emit(Part.Read, At);
+      // A copied group can subsequently be read in independent pieces.
+      if (FreezeParts && !isa<ConstantInt>(V))
+        V = B.CreateFreeze(V);
+      unsigned Shift = Part.Window->A.DL.isLittleEndian()
+                           ? Pos
+                           : Bits - Pos - Part.Read.Bits;
+      Result = B.CreateOr(Result, B.CreateShl(B.CreateZExt(V, Ty), Shift));
+      Pos += Part.Read.Bits;
+    }
+    assert(Pos == Bits);
+    return Result;
+  }
+
+  Value *emit(Cell C, Instruction *At) {
+    if (C.Index == Fields.size())
+      return C.Source;
+    const Field &F = Fields[C.Index];
+    Value *&Group = Packed[C.Index];
+    if (!Group)
+      A.observeFieldDefinition(ID, F.Offset, A.FieldDefinitions);
+    if (isa<Constant>(C.Source))
+      return C.Source;
+
+    Type *Ty = Type::getIntNTy(A.F.getContext(), C.Bits);
+    if (!At && (C.Source->getType() != Ty || C.Shift))
       return nullptr;
-    // Validation returns only a readability witness. It neither observes
-    // reaching definitions nor places packed extraction instructions.
-    if (ValidateOnly)
-      return V;
-    observeFieldDefinition(ID, Field.Offset, FieldDefinitions);
-    // A vector store defines each lane independently. Freeze before packing
-    // so poison in a different lane cannot poison the requested bytes.
-    if (V->getType()->isVectorTy() && !isGuaranteedNotToBeUndefOrPoison(V))
-      V = placeScalarInstruction(new FreezeInst(V, "cell.lanes"), InsertContext);
-    if (V->getType() != GroupTy)
-      V = placeScalarInstruction(new BitCastInst(V, GroupTy, "string.bits"),
-                                 InsertContext);
-    if (Shift)
-      V = placeScalarInstruction(
-          BinaryOperator::CreateLShr(V, ConstantInt::get(GroupTy, Shift),
-                                     "string.cell.shift"),
-          InsertContext);
-    if (GroupBits != Bits)
-      V = placeScalarInstruction(new TruncInst(V, Ty, "string.cell"),
-                                 InsertContext);
+    auto Place = [&](Instruction *I) {
+      return A.placeScalarInstruction(I, At);
+    };
+    if (!Group) {
+      Group = C.Source;
+      // Each lane was stored independently. Packing must not propagate a
+      // poison lane to other lanes of the same group.
+      if (Group->getType()->isVectorTy() &&
+          !isGuaranteedNotToBeUndefOrPoison(Group))
+        Group = Place(new FreezeInst(Group, "cell.lanes"));
+      Type *GroupTy = Type::getIntNTy(A.F.getContext(), F.ByteSize * 8);
+      if (Group->getType() != GroupTy)
+        Group = Place(new BitCastInst(Group, GroupTy, "string.bits"));
+    }
+    Value *V = Group;
+    if (C.Shift)
+      V = Place(BinaryOperator::CreateLShr(
+          V, ConstantInt::get(V->getType(), C.Shift), "string.cell.shift"));
+    if (V->getType() != Ty)
+      V = Place(new TruncInst(V, Ty, "string.cell"));
     return V;
   }
-  return ConstantInt::get(Ty, 0);
-}
+
+  Value *read(int64_t Offset, unsigned Bits, Instruction *At = nullptr,
+              bool ValidateOnly = false) {
+    auto C = plan(Offset, Bits);
+    if (!C)
+      return nullptr;
+    return ValidateOnly ? C->Source : emit(*C, At);
+  }
+};
 
 bool Analyzer::foldStringGetChar(CallBase *CB) {
   using namespace jeandle;
@@ -8140,26 +8245,17 @@ bool Analyzer::foldStringGetChar(CallBase *CB) {
   auto Offset = pea::checkedArrayElementOffset(VO.ArrayBaseOffset, *N, 2);
   if (!Offset || !pea::isUsableFieldOffset(*Offset))
     return false;
-  Value *Word = readPrimitiveCell(*ID, *Offset, 16, CB);
+  PrimitiveWindow Window(*this, *ID);
+  Value *Word = Window.read(*Offset, 16, CB);
   if (!Word) {
-    Value *First = readPrimitiveCell(*ID, *Offset, 8, CB);
-    Value *Second = readPrimitiveCell(*ID, *Offset + 1, 8, CB);
+    Value *First = Window.read(*Offset, 8, CB);
+    Value *Second = Window.read(*Offset + 1, 8, CB);
     if (!First || !Second)
       return false;
     // Only virtual byte cells participate. Keep both reaching definitions
     // observable if a later use cancels virtualization of this array.
     observeFieldDefinition(*ID, *Offset + 1, FieldDefinitions);
-    auto Place = [&](Instruction *I) -> Value * {
-      I->setDebugLoc(CB->getDebugLoc());
-      Result.OwnedInsts.emplace_back(I);
-      auto E = std::make_unique<PlaceInstructionEffect>();
-      E->Block = CB->getParent();
-      E->Target = CB;
-      E->InstructionToPlace = I;
-      E->SeqNo = Result.nextSeqNo();
-      Result.addBlockEffect(std::move(E));
-      return I;
-    };
+    auto Place = [&](Instruction *I) { return placeScalarInstruction(I, CB); };
     Type *WordTy = Type::getInt16Ty(F.getContext());
     Value *Low = Place(new ZExtInst(DL.isLittleEndian() ? First : Second,
                                     WordTy, "string.low"));
@@ -8189,15 +8285,13 @@ bool Analyzer::stringArrayRange(jeandle::ObjectID ID, int64_t Start,
          Count <= VO.ArrayLength / Cells - Start;
 }
 
-Value *Analyzer::readStringElement(jeandle::ObjectID ID, int64_t Index,
-                                   bool UTF16, bool CharArray) {
-  using namespace jeandle;
-  const VirtualObject &VO = *Result.VirtualObjects[ID];
-  int64_t Offset = VO.ArrayBaseOffset + Index * (UTF16 ? 2 : 1);
-  Value *Lo = readPrimitiveCell(ID, Offset, CharArray ? 16 : 8);
-  if (!Lo || !UTF16 || CharArray)
+Value *Analyzer::readStringElement(PrimitiveWindow &Window, int64_t Index,
+                                   bool UTF16) {
+  int64_t Offset = Window.object().ArrayBaseOffset + Index * (UTF16 ? 2 : 1);
+  Value *Lo = Window.read(Offset, 8);
+  if (!Lo || !UTF16)
     return Lo;
-  Value *Hi = readPrimitiveCell(ID, Offset + 1, 8);
+  Value *Hi = Window.read(Offset + 1, 8);
   auto *L = dyn_cast_or_null<ConstantInt>(Lo);
   auto *H = dyn_cast_or_null<ConstantInt>(Hi);
   if (!L || !H)
@@ -8209,7 +8303,7 @@ Value *Analyzer::readStringElement(jeandle::ObjectID ID, int64_t Index,
 }
 
 // jeandle.memcmp compares two payload addresses and returns exactly 0 or 1.
-// The frontend has already performed the Java null and length checks.
+// Only a validated call site promises that both complete windows are readable.
 bool Analyzer::foldMemCmp(CallBase *CB) {
   using namespace jeandle;
   using namespace jeandle::pea;
@@ -8276,16 +8370,36 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
         *Start > *End - Count)
       return false;
     Offsets[Side] = *Start;
-    for (unsigned I = 0; I < Count; ++I)
-      if (!readPrimitiveCell(*IDs[Side], *Start + I, 8, nullptr,
-                             /*ValidateOnly=*/true))
-        return false;
   }
   if (!IDs[0] && !IDs[1])
     return false;
   unsigned VirtualSide = IDs[0] ? 0 : 1;
   ObjectID Owner = *IDs[VirtualSide];
-  if (IDs[0] && IDs[1] && *IDs[0] != *IDs[1])
+  bool Both = IDs[0] && IDs[1];
+  bool Checked =
+      CB->getAttributes().hasFnAttr(jeandle::Attribute::ValidatedMemCmp);
+
+  // Match the kernel's unaligned first and last words. For two virtual
+  // operands keep individual byte comparisons to mask poison in later cells.
+  unsigned Width = Both || !Count ? 1 : llvm::bit_floor(std::min(Count, 8u));
+  std::optional<PrimitiveWindow> Windows[2];
+  SmallVector<PrimitiveWindow::Fragment, 16> Parts[2];
+  SmallVector<unsigned, 16> Ends;
+  for (unsigned Side : {0u, 1u}) {
+    if (!Count || !IDs[Side])
+      continue;
+    PrimitiveWindow &Window = Side && IDs[0] == IDs[1]
+                                  ? *Windows[0]
+                                  : Windows[Side].emplace(*this, *IDs[Side]);
+    for (unsigned I = 0; I < Count; I += Width) {
+      int64_t Start = Offsets[Side] + std::min(I, Count - Width);
+      if (!Window.planRange(Start, Start + Width, Parts[Side]))
+        return false;
+      if (!Both)
+        Ends.push_back(Parts[Side].size());
+    }
+  }
+  if (Both && *IDs[0] != *IDs[1])
     MemoryFoldVirtualSources.emplace_back(*IDs[1], Owner);
 
   IRBuilder<ConstantFolder, IRBuilderCallbackInserter> B(
@@ -8293,49 +8407,52 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
       IRBuilderCallbackInserter(
           [&](Instruction *I) { placeScalarInstruction(I, CB); }));
   Value *Same = B.getTrue();
-  auto Read = [&](unsigned Side, unsigned I) {
-    return readPrimitiveCell(*IDs[Side], Offsets[Side] + I, 8, CB);
-  };
-  if (IDs[0] && IDs[1]) {
-    for (unsigned I = 0; I < Count; ++I) {
-      Value *L = Read(0, I), *R = Read(1, I);
+  SmallVector<Value *, 16> Matches;
+  if (Both) {
+    for (auto [Left, Right] : zip(Parts[0], Parts[1])) {
+      Value *L = Left.Window->emit(Left.Read, CB);
+      Value *R = Right.Window->emit(Right.Read, CB);
       if (L != R)
-        Same = B.CreateLogicalAnd(Same, B.CreateICmpEQ(L, R));
+        Matches.push_back(B.CreateICmpEQ(L, R));
     }
   } else if (Count) {
-    // Mirror the kernel's unaligned first and last loads: whole words from
-    // the start of the window and, when the length is not a whole number of
-    // words, a last word ending at its end.
     Value *Real = CB->getArgOperand(1 - VirtualSide);
-    unsigned Width = llvm::bit_floor(std::min(Count, 8u));
     Type *WordTy = B.getIntNTy(Width * 8);
-    auto CompareWord = [&](unsigned Start, Value *Addr) {
-      Value *Word = ConstantInt::get(WordTy, 0);
-      for (unsigned J = 0; J < Width; ++J) {
-        unsigned Lane = DL.isLittleEndian() ? J : Width - J - 1;
-        Value *Byte = B.CreateZExt(Read(VirtualSide, Start + J), WordTy);
-        Word = B.CreateOr(Word, B.CreateShl(Byte, Lane * 8));
-      }
-      return B.CreateICmpEQ(Word, B.CreateAlignedLoad(WordTy, Addr, Align(1)));
-    };
-    SmallVector<unsigned, 16> Starts;
-    for (unsigned Start = 0; Start + Width <= Count; Start += Width)
-      Starts.push_back(Start);
-    if (Count % Width)
-      Starts.push_back(Count - Width);
-    for (const auto &[I, Start] : enumerate(Starts)) {
+    unsigned First = 0;
+    for (auto [I, End] : enumerate(Ends)) {
+      unsigned Start = std::min<unsigned>(I * Width, Count - Width);
       Value *Addr = Real;
-      if (I) {
-        Value *WordAddr = B.CreateGEP(B.getInt8Ty(), Real, B.getInt64(Start));
-        // The kernel reads a later word only after an earlier match. Reuse
-        // the first address otherwise, so no additional range is dereferenced.
-        Addr = B.CreateSelect(Same, WordAddr, Real);
-        Same = B.CreateLogicalAnd(Same, CompareWord(Start, Addr));
-      } else {
-        Same = CompareWord(Start, Addr);
+      if (Start) {
+        Addr = B.CreateGEP(B.getInt8Ty(), Real, B.getInt64(Start));
+        // An unvalidated kernel may stop after any mismatch. Re-read the
+        // first word in that case, keeping every later address in bounds.
+        if (!Checked)
+          Addr = B.CreateSelect(Same, Addr, Real);
       }
+      auto Fragments = ArrayRef(Parts[VirtualSide]).slice(First, End - First);
+      Value *Word = PrimitiveWindow::pack(Fragments, Width * 8, B, CB,
+                                          /*FreezeParts=*/false);
+      First = End;
+      Value *Match =
+          B.CreateICmpEQ(Word, B.CreateAlignedLoad(WordTy, Addr, Align(1)));
+      if (Checked)
+        Matches.push_back(Match);
+      else
+        Same = B.CreateLogicalAnd(Same, Match);
     }
   }
+  // Pair adjacent ranges in order. Logical AND masks a possibly poison
+  // suffix after the first mismatch, even when all loads are independent.
+  while (Matches.size() > 1) {
+    unsigned Out = 0;
+    for (unsigned I = 0; I < Matches.size(); I += 2)
+      Matches[Out++] = I + 1 == Matches.size()
+                           ? Matches[I]
+                           : B.CreateLogicalAnd(Matches[I], Matches[I + 1]);
+    Matches.resize(Out);
+  }
+  if (!Matches.empty())
+    Same = Matches.front();
   for (auto ID : IDs)
     if (ID && Count)
       observeFieldDefinitions(*ID, FieldDefinitions);
@@ -8366,6 +8483,18 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
   if (!Left || !Right)
     return false;
 
+  if (Op->isConversion()) {
+    bool Inflate = Op->Kind == StringIntrinsicKind::Inflate;
+    bool Compress = Op->Kind == StringIntrinsicKind::Compress;
+    return foldArrayConversion(
+        CB, *Left, *Right, !Inflate, !Inflate && !Op->Layout, !Compress,
+        !Compress && (Inflate ? !Op->Layout : Op->Layout),
+        Compress ? std::optional<unsigned>(255) : std::nullopt, false);
+  }
+
+  PrimitiveWindow LHS(*this, *Left);
+  std::optional<PrimitiveWindow> Other;
+  PrimitiveWindow &RHS = *Right == *Left ? LHS : Other.emplace(*this, *Right);
   auto Difference = [](Value *L, Value *R) -> std::optional<int32_t> {
     if (!L || !R)
       return std::nullopt;
@@ -8412,8 +8541,8 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
       return false;
     bool Unknown = false;
     for (int64_t I = 0; I < Count; ++I) {
-      auto D = Difference(readStringElement(*Left, I, LU),
-                          readStringElement(*Right, I, RU));
+      auto D = Difference(readStringElement(LHS, I, LU),
+                          readStringElement(RHS, I, RU));
       if (!D) {
         if (!Eq)
           return false;
@@ -8431,7 +8560,7 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
       return false;
     for (int64_t I = *N(2); I < *N(3); ++I) {
       auto *C = dyn_cast_or_null<ConstantInt>(
-          readStringElement(*Left, I, Op->leftUTF16()));
+          readStringElement(LHS, I, Op->leftUTF16()));
       if (!C)
         return false;
       if (C->getZExtValue() ==
@@ -8451,8 +8580,8 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
     for (int64_t I = *N(4); I <= *N(1) - *N(3); ++I) {
       bool Same = true;
       for (int64_t J = 0; J < *N(3); ++J) {
-        auto D = Difference(readStringElement(*Left, I + J, Op->leftUTF16()),
-                            readStringElement(*Right, J, Op->rightUTF16()));
+        auto D = Difference(readStringElement(LHS, I + J, Op->leftUTF16()),
+                            readStringElement(RHS, J, Op->rightUTF16()));
         if (!D)
           return false;
         if (*D) {
@@ -8466,12 +8595,7 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
     return Finish(-1, *Left);
   }
 
-  bool Inflate = Op->Kind == StringIntrinsicKind::Inflate;
-  bool Compress = Op->Kind == StringIntrinsicKind::Compress;
-  return foldArrayConversion(
-      CB, *Left, *Right, !Inflate, !Inflate && !Op->Layout, !Compress,
-      !Compress && (Inflate ? !Op->Layout : Op->Layout),
-      Compress ? std::optional<unsigned>(255) : std::nullopt, false);
+  return false;
 }
 
 bool Analyzer::foldArrayConversion(CallBase *CB,
@@ -8515,6 +8639,9 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
     bool BytePair;
   };
   SmallVector<CellRead, 32> Reads;
+  std::optional<PrimitiveWindow> Source;
+  if (Left)
+    Source.emplace(*this, *Left);
   int64_t WriteCount = *N(4);
   unsigned SrcBits = SrcUTF16 ? 16 : 8;
   bool MayFail = false;
@@ -8527,13 +8654,13 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
     }
     bool BytePair = false;
     std::optional<unsigned> ConstantChar;
-    Value *Cell = readPrimitiveCell(*Left, Offset, SrcBits, nullptr,
-                                    /*ValidateOnly=*/true);
+    Value *Cell = Source->read(Offset, SrcBits, nullptr,
+                               /*ValidateOnly=*/true);
     if (!Cell) {
       if (!SrcUTF16 || SrcChar)
         return false;
-      Value *First = readPrimitiveCell(*Left, Offset, 8, nullptr, true);
-      Value *Second = readPrimitiveCell(*Left, Offset + 1, 8, nullptr, true);
+      Value *First = Source->read(Offset, 8, nullptr, true);
+      Value *Second = Source->read(Offset + 1, 8, nullptr, true);
       if (!First || !Second)
         return false;
       auto *L = dyn_cast<ConstantInt>(DL.isLittleEndian() ? First : Second);
@@ -8663,12 +8790,12 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
       C = getOrCreateCopyElementSemanticLoad(
           CB, CB->getArgOperand(0), B.getIntNTy(SrcBits), Read.Offset, 0);
     } else if (!Read.BytePair) {
-      C = readPrimitiveCell(*Left, Read.Offset, SrcBits, CB);
+      C = Source->read(Read.Offset, SrcBits, CB);
     } else {
       // Match byte stores used to initialize UTF16 arrays so ordinary GVN
       // can forward their values even when the source itself is concrete.
       auto Byte = [&](int64_t Offset) {
-        return Left ? readPrimitiveCell(*Left, Offset, 8, CB)
+        return Left ? Source->read(Offset, 8, CB)
                     : getOrCreateCopyElementSemanticLoad(
                           CB, CB->getArgOperand(0), B.getInt8Ty(), Offset, 0);
       };
@@ -8811,10 +8938,11 @@ bool Analyzer::foldCharacterIntrinsic(CallBase *CB) {
   if (!Offset || !Count || *Count > CharacterScalarLimit ||
       !stringArrayRange(*Left, *Offset, *Count, false, false))
     return false;
+  PrimitiveWindow LHS(*this, *Left);
   int32_t Prefix = 0;
   for (; Prefix < *Count; ++Prefix) {
     auto *C = dyn_cast_or_null<ConstantInt>(
-        readStringElement(*Left, *Offset + Prefix, false));
+        readStringElement(LHS, *Offset + Prefix, false));
     if (!C)
       return false;
     if (C->isNegative())
@@ -8938,8 +9066,9 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   };
   SmallVector<CellRead, 16> Reads;
   const int64_t ElementScale = Ly == Layout::Utf16Pairs ? 2 : Scale;
+  PrimitiveWindow Window(*this, *ID);
   auto CanRead = [&](int64_t Offset, unsigned Bits) {
-    return readPrimitiveCell(*ID, Offset, Bits, nullptr, /*ValidateOnly=*/true);
+    return Window.read(Offset, Bits, nullptr, /*ValidateOnly=*/true);
   };
   for (int64_t I = 0; I < *Length; ++I) {
     auto Offset =
@@ -8982,13 +9111,13 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   for (const CellRead &Read : Reads) {
     if (!Read.BytePair) {
       unsigned Bits = Ly == Layout::Utf16Pairs ? 16 : CellBits;
-      Value *V = readPrimitiveCell(*ID, Read.Offset, Bits, CB);
+      Value *V = Window.read(Read.Offset, Bits, CB);
       assert(V && "prevalidated hash cell must be readable");
       Cells.push_back(V);
       continue;
     }
-    Value *First = readPrimitiveCell(*ID, Read.Offset, 8, CB);
-    Value *Second = readPrimitiveCell(*ID, Read.Offset + 1, 8, CB);
+    Value *First = Window.read(Read.Offset, 8, CB);
+    Value *Second = Window.read(Read.Offset + 1, 8, CB);
     assert(First && Second && "prevalidated UTF16 pair must be readable");
     Value *Low = Widen(DL.isLittleEndian() ? First : Second);
     Value *High = Widen(DL.isLittleEndian() ? Second : First);
@@ -9371,10 +9500,15 @@ bool Analyzer::planVirtualPrimitiveCopy(
   if (!SrcHi || !DestHi)
     return false;
   auto SourceFields = activeFields(Src, FieldStates[SrcID], DL);
-  auto DestFields = activeFields(Dest, FieldStates[DestID], DL);
-  if (!isCompleteGroupWindow(SourceFields, *SrcLo, *SrcHi) ||
-      !isCompleteGroupWindow(DestFields, *DestLo, *DestHi))
+  if (!isCompleteGroupWindow(SourceFields, *SrcLo, *SrcHi))
     return false;
+  if (SrcID == DestID) {
+    if (!isCompleteGroupWindow(SourceFields, *DestLo, *DestHi))
+      return false;
+  } else if (!isCompleteGroupWindow(activeFields(Dest, FieldStates[DestID], DL),
+                                    *DestLo, *DestHi)) {
+    return false;
+  }
   // Snapshot before writing so overlapping self-copies see pre-copy values.
   // Missing source cells are Java defaults and remain absent after the entire
   // destination window has been cleared. A copied group replaces the previous
@@ -9425,16 +9559,18 @@ bool Analyzer::foldCopyToConcrete(CallBase *CB) {
 
   int64_t SrcLo = Src.ArrayBaseOffset + *SrcPos * Src.ArrayIndexScale;
   unsigned Bits = Src.ArrayIndexScale * 8;
-  for (int64_t I = 0; I < *Len; ++I)
-    if (!readPrimitiveCell(*SrcID, SrcLo + I * Src.ArrayIndexScale, Bits,
-                           nullptr,
-                           /*ValidateOnly=*/true))
+  PrimitiveWindow Source(*this, *SrcID);
+  SmallVector<PrimitiveWindow::Cell, 8> Reads;
+  for (int64_t I = 0; I < *Len; ++I) {
+    auto Cell = Source.plan(SrcLo + I * Src.ArrayIndexScale, Bits);
+    if (!Cell)
       return false;
-
+    Reads.push_back(*Cell);
+  }
   SmallVector<WeakTrackingVH, 0> Elements;
-  for (int64_t I = 0; I < *Len; ++I)
-    Elements.emplace_back(
-        readPrimitiveCell(*SrcID, SrcLo + I * Src.ArrayIndexScale, Bits, CB));
+  Elements.reserve(Reads.size());
+  for (auto Cell : Reads)
+    Elements.emplace_back(Source.emit(Cell, CB));
   auto &E = emitReplaceCall(CB, nullptr, *SrcID);
   E.CopyDestOffset = Src.ArrayBaseOffset + *DestPos * Src.ArrayIndexScale;
   E.CopyElements = std::move(Elements);
@@ -9495,17 +9631,22 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
     return false;
 
   // Write complete destination groups, retaining any bytes outside the copy.
-  // A single source span can supply the whole group directly. Split groups
-  // use byte reads, which also handles different primitive element widths.
   struct Group {
     int64_t Offset;
     Type *Storage;
-    bool Whole;
+    unsigned FirstPart;
+    unsigned NumParts;
   };
   SmallVector<Group, 8> Groups;
-  auto Fields = activeFields(Dest, FieldStates[*DestID], DL);
-  // A gap can be represented by the default native element containing it
-  // only when no other active span covers part of that element.
+  SmallVector<PrimitiveWindow::Fragment, 16> Parts;
+  PrimitiveWindow Source(*this, *SrcID);
+  std::optional<PrimitiveWindow> Other;
+  PrimitiveWindow &Target =
+      *SrcID == *DestID ? Source : Other.emplace(*this, *DestID);
+  // A gap denotes a default element only when all groups are aligned to
+  // complete elements. Walk the destination independently of source reads
+  // so an overlapping self-copy also advances both cursors monotonically.
+  auto Fields = Target.fields();
   int64_t PreviousEnd = Dest.ArrayBaseOffset;
   for (const auto &FD : Fields) {
     if (FD.Offset < PreviousEnd ||
@@ -9518,26 +9659,22 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
   for (int64_t Off = *DestLo; Off < DestHi;) {
     Type *Storage = Dest.ArrayElementType;
     int64_t Start = Off - (Off - Dest.ArrayBaseOffset) % Dest.ArrayIndexScale;
-    for (const auto &FD : Fields)
-      if (FD.Offset <= Off && Off < FD.Offset + FD.ByteSize) {
-        Start = FD.Offset;
-        Storage = FD.LLVMType;
-        break;
-      }
-    unsigned Bytes = DL.getTypeStoreSize(Storage).getFixedValue();
-    int64_t End = Start + Bytes;
-    bool Whole = *DestLo <= Start && End <= DestHi &&
-                 readPrimitiveCell(*SrcID, *SrcLo + (Start - *DestLo),
-                                   Bytes * 8, nullptr, /*ValidateOnly=*/true);
-    if (!Whole)
-      for (int64_t P = Start; P < End; ++P) {
-        bool Copied = *DestLo <= P && P < DestHi;
-        if (!readPrimitiveCell(Copied ? *SrcID : *DestID,
-                               Copied ? *SrcLo + (P - *DestLo) : P, 8, nullptr,
-                               /*ValidateOnly=*/true))
-          return false;
-      }
-    Groups.push_back({Start, Storage, Whole});
+    while (!Fields.empty() &&
+           Fields.front().Offset + Fields.front().ByteSize <= Off)
+      Fields = Fields.drop_front();
+    if (!Fields.empty() && Fields.front().Offset <= Off) {
+      Start = Fields.front().Offset;
+      Storage = Fields.front().LLVMType;
+    }
+    int64_t End = Start + DL.getTypeStoreSize(Storage).getFixedValue();
+    int64_t CopyEnd = std::min(End, DestHi);
+    unsigned First = Parts.size();
+    if (!Target.planRange(Start, Off, Parts) ||
+        !Source.planRange(*SrcLo + (Off - *DestLo),
+                          *SrcLo + (CopyEnd - *DestLo), Parts) ||
+        !Target.planRange(CopyEnd, End, Parts))
+      return false;
+    Groups.push_back({Start, Storage, First, unsigned(Parts.size()) - First});
     Off = End;
   }
 
@@ -9548,28 +9685,10 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
           [&](Instruction *I) { placeScalarInstruction(I, CB); }));
   SmallVector<Value *, 8> Values;
   for (const Group &G : Groups) {
-    unsigned Bytes = DL.getTypeStoreSize(G.Storage).getFixedValue();
-    Type *Bits = B.getIntNTy(Bytes * 8);
-    Value *V;
-    if (G.Whole) {
-      V = readPrimitiveCell(*SrcID, *SrcLo + (G.Offset - *DestLo), Bytes * 8,
-                            CB);
-    } else {
-      V = ConstantInt::get(Bits, 0);
-      for (unsigned I = 0; I < Bytes; ++I) {
-        int64_t P = G.Offset + I;
-        bool Copied = *DestLo <= P && P < DestHi;
-        Value *Byte =
-            readPrimitiveCell(Copied ? *SrcID : *DestID,
-                              Copied ? *SrcLo + (P - *DestLo) : P, 8, CB);
-        // A possibly poison byte from one input must not poison defined
-        // bytes from another when they are packed into one SSA value.
-        if (!isa<ConstantInt>(Byte))
-          Byte = B.CreateFreeze(Byte);
-        unsigned Shift = (DL.isLittleEndian() ? I : Bytes - 1 - I) * 8;
-        V = B.CreateOr(V, B.CreateShl(B.CreateZExtOrTrunc(Byte, Bits), Shift));
-      }
-    }
+    auto Fragments = ArrayRef(Parts).slice(G.FirstPart, G.NumParts);
+    unsigned Bits = DL.getTypeSizeInBits(G.Storage).getFixedValue();
+    Value *V =
+        PrimitiveWindow::pack(Fragments, Bits, B, CB, /*FreezeParts=*/true);
     Values.push_back(B.CreateBitCast(V, G.Storage));
   }
   for (auto [G, V] : llvm::zip(Groups, Values)) {
@@ -9577,10 +9696,12 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
       FieldStates[*DestID].erase(G.Offset);
     else
       FieldStates[*DestID][G.Offset] = FieldValue::scalar(V);
-    clearCopyFoldReachingDefs(
-        *DestID, G.Offset,
-        G.Offset + DL.getTypeStoreSize(G.Storage).getFixedValue());
   }
+  if (!Groups.empty())
+    clearCopyFoldReachingDefs(
+        *DestID, Groups.front().Offset,
+        Groups.back().Offset +
+            DL.getTypeStoreSize(Groups.back().Storage).getFixedValue());
   MemoryFoldVirtualSources.emplace_back(*SrcID, *DestID);
   HasFoldedScalarArrayComputation = true;
   emitReplaceCall(CB, nullptr, *DestID);
@@ -9898,7 +10019,8 @@ bool Analyzer::processCopyCall(CallBase *CB) {
   // (replay is FieldStates-keyed, and a bail here materializes the
   // destination immediately).
   const bool PrimitiveDest = hasPrimitiveArrayGroups(Dest);
-  if (PrimitiveDest) {
+  // A virtual source validates both windows in planVirtualPrimitiveCopy.
+  if (PrimitiveDest && !SrcVirtual) {
     auto Lo = checkedArrayElementOffset(Dest.ArrayBaseOffset, *DestPos,
                                         Dest.ArrayIndexScale);
     auto Bytes =
@@ -9912,8 +10034,7 @@ bool Analyzer::processCopyCall(CallBase *CB) {
   const bool Reverse = SameVO && *DestPos > *SrcPos;
   SmallVector<std::pair<int64_t, int64_t>, 16> Offsets;
   SmallVector<std::pair<int64_t, jeandle::FieldValue>, 16> PackedValues;
-  const bool PrimitiveVirtual =
-      SrcVirtual && !Dest.ArrayElementType->isPointerTy();
+  const bool PrimitiveVirtual = SrcVirtual && PrimitiveDest;
   if (PrimitiveVirtual) {
     if (!planVirtualPrimitiveCopy(SrcIdentity.getObjectID(), *Src, DestID, Dest,
                                   *SrcPos, *DestPos, *Len, PackedValues))
