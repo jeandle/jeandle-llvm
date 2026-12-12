@@ -99,10 +99,12 @@ MODULE_PASS("inliner-ml-advisor-release",
 MODULE_PASS("inliner-wrapper", ModuleInlinerWrapperPass())
 MODULE_PASS("inliner-wrapper-no-mandatory-first",
             ModuleInlinerWrapperPass(getInlineParams(), false))
+MODULE_PASS("jeandle-oop-comparisons", OopComparisons())
 MODULE_PASS("expand-narrow-oop-cast", ExpandNarrowOopCast())
+MODULE_PASS("verify-jeandle-oop-casts", VerifyJeandleOopCasts())
 MODULE_PASS("jeandle-inline-driver", JeandleInlineDriver())
 MODULE_PASS("jeandle-inliner", JeandleInliner())
-MODULE_PASS("java-operation-deletion", JavaOperationDeletion())
+
 MODULE_PASS("insert-gcov-profiling", GCOVProfilerPass())
 MODULE_PASS("instrprof", InstrProfilingLoweringPass())
 MODULE_PASS("ctx-instr-lower", PGOCtxProfLoweringPass())
@@ -240,6 +242,10 @@ MODULE_PASS_WITH_PARAMS(
     "ipsccp", "IPSCCPPass", [](IPSCCPOptions Opts) { return IPSCCPPass(Opts); },
     parseIPSCCPOptions, "no-func-spec;func-spec")
 MODULE_PASS_WITH_PARAMS(
+    "java-operation-deletion", "JavaOperationDeletion",
+    [](JavaOperationDeletion::Stage S) { return JavaOperationDeletion(S); },
+    parseJavaOperationDeletionOptions, "before-inline;after-inline;before-o3")
+MODULE_PASS_WITH_PARAMS(
     "java-operation-lower", "JavaOperationLower",
     [](int Phase) { return JavaOperationLower(Phase); },
     parseJavaOperationLowerOptions, "phase=0")
@@ -317,6 +323,7 @@ MODULE_PASS_WITH_PARAMS(
 MODULE_PASS_WITH_PARAMS(
     "jeandle", "", [&](JeandlePipelineParams P) {
       setupOptionsForPipelineAlias(PTO, P.Level);
+      SaveAndRestore<bool> DisableCGProfile(PTO.CallGraphProfile, false);
       return jeandle::Pipeline::buildJeandlePipeline(*this, P.Level, P.Mode);
     },
     parseJeandlePipelineParams, "O0;O1;O2;O3;Os;Oz;method;stub")
@@ -483,6 +490,21 @@ FUNCTION_PASS("indirectbr-expand", IndirectBrExpandPass(*TM))
 FUNCTION_PASS("infer-address-spaces", InferAddressSpacesPass())
 FUNCTION_PASS("jeandle-narrow-oop-marker", JeandleNarrowOopMarker())
 FUNCTION_PASS("java-op-length-folding", JavaOpLengthFolding())
+FUNCTION_PASS("jeandle-affine-check-versioning", AffineCheckVersioning())
+FUNCTION_PASS("jeandle-array-length-optimization", ArrayLengthOptimization())
+FUNCTION_PASS("jeandle-initialized-array-loads", InitializedArrayLoads())
+FUNCTION_PASS("jeandle-check-preparation", CheckPreparation())
+FUNCTION_PASS("jeandle-check-optimization", CheckOptimization())
+FUNCTION_PASS("jeandle-late-check-optimization", CheckOptimization(true))
+FUNCTION_PASS("jeandle-check-loop-unroll-policy", CheckLoopUnrollPolicy())
+FUNCTION_PASS("jeandle-check-readiness", CheckReadiness())
+FUNCTION_PASS("jeandle-invariant-type-checks", InvariantTypeCheckOptimization())
+FUNCTION_PASS("jeandle-constrained-main-checks", ConstrainedMainChecks())
+FUNCTION_PASS("jeandle-loop-check-anchor-maintenance", LoopCheckAnchorMaintenance())
+FUNCTION_PASS("jeandle-loop-check-anchor-absorption", LoopCheckAnchorAbsorption())
+FUNCTION_PASS("jeandle-loop-check-anchor-length-points", LoopCheckAnchorAbsorption(nullptr, true))
+FUNCTION_PASS("jeandle-lower-loop-check-anchors", LowerLoopCheckAnchors())
+FUNCTION_PASS("jeandle-null-check-elimination", NullCheckElimination())
 FUNCTION_PASS("libm-identity-folding", LibmIdentityFolding())
 FUNCTION_PASS("numeric-intrinsic-folding", NumericIntrinsicFoldingPass())
 FUNCTION_PASS("infer-alignment", InferAlignmentPass())
@@ -507,8 +529,10 @@ FUNCTION_PASS("loop-data-prefetch", LoopDataPrefetchPass())
 FUNCTION_PASS("loop-distribute", LoopDistributePass())
 FUNCTION_PASS("loop-fusion", LoopFusePass())
 FUNCTION_PASS("loop-load-elim", LoopLoadEliminationPass())
+FUNCTION_PASS("jeandle-long-counted-loop", LongCountedLoop())
 FUNCTION_PASS("loop-simplify", LoopSimplifyPass())
 FUNCTION_PASS("loop-sink", LoopSinkPass())
+FUNCTION_PASS("safepoint-loop-limit-versioning", SafepointLoopLimitVersioning())
 FUNCTION_PASS("loop-versioning", LoopVersioningPass())
 FUNCTION_PASS("lower-atomic", LowerAtomicPass())
 FUNCTION_PASS("lower-constant-intrinsics", LowerConstantIntrinsicsPass())
@@ -533,6 +557,7 @@ FUNCTION_PASS("objc-arc-expand", ObjCARCExpandPass())
 FUNCTION_PASS("pa-eval", PAEvalPass())
 FUNCTION_PASS("partial-escape-iterative", PartialEscapeIterative())
 FUNCTION_PASS("pre-pea-allocation-unroll-hints", jeandle::PrePEAAllocationUnrollHints())
+FUNCTION_PASS("pre-pea-full-unroll", jeandle::PrePEAFullUnroll())
 FUNCTION_PASS("partial-escape-transform", PartialEscapeTransform())
 FUNCTION_PASS("partially-inline-libcalls", PartiallyInlineLibCallsPass())
 FUNCTION_PASS("recover-type-info", RecoverTypeInfo())
@@ -602,7 +627,10 @@ FUNCTION_PASS("verify", VerifierPass())
 FUNCTION_PASS("verify<cycles>", CycleInfoVerifierPass())
 FUNCTION_PASS("verify<domtree>", DominatorTreeVerifierPass())
 FUNCTION_PASS("verify<jeandle-safepoint-coverage>", SafepointCoverageVerifier())
+FUNCTION_PASS("verify<jeandle-lowered-safepoint-coverage>",
+              SafepointCoverageVerifier(/*AfterLowering=*/true))
 FUNCTION_PASS("safepoint-poll-normalization", SafepointPollNormalization())
+FUNCTION_PASS("safepoint-budget-strip-mining", SafepointBudgetStripMining())
 FUNCTION_PASS("verify<loops>", LoopVerifierPass())
 FUNCTION_PASS("verify<memoryssa>", MemorySSAVerifierPass())
 FUNCTION_PASS("verify<regions>", RegionInfoVerifierPass())
@@ -831,6 +859,7 @@ LOOP_PASS("extra-simple-loop-unswitch-passes",
           ExtraLoopPassManager<ShouldRunExtraSimpleLoopUnswitch>())
 LOOP_PASS("indvars", IndVarSimplifyPass())
 LOOP_PASS("invalidate<all>", InvalidateAllAnalysesPass())
+LOOP_PASS("jeandle-unswitch-deopt-exit", UnswitchDeoptExit())
 LOOP_PASS("loop-bound-split", LoopBoundSplitPass())
 LOOP_PASS("loop-deletion", LoopDeletionPass())
 LOOP_PASS("loop-idiom", LoopIdiomRecognizePass())

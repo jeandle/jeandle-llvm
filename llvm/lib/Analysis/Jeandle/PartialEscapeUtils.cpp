@@ -1503,7 +1503,12 @@ private:
       References.push_back({*Target, Pos});
       recordCell(DeoptSemanticCellRole::ScopeValue, Pos, true);
     } else {
-      if (!isValidScalarValue(Encoding.BasicType, Inputs[Pos]))
+      Value *V = Inputs[Pos];
+      bool Valid = Encoding.BasicType == T_NARROWOOP
+                       ? isNarrowOopType(V->getType()) &&
+                             (!isa<Constant>(V) || isa<ConstantPointerNull>(V))
+                       : isValidScalarValue(Encoding.BasicType, V);
+      if (!Valid)
         return failBool(DeoptBundleParseErrorCode::InvalidSemanticValue, Pos);
       recordCell(DeoptSemanticCellRole::ScopeValue, Pos,
                  Encoding.BasicType == T_ILLEGAL);

@@ -9,101 +9,130 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/JavaOperationDeletion.h"
-#include "llvm/IR/Constants.h"
-#include "llvm/IR/Jeandle/Attributes.h"
-#include "llvm/IR/Module.h"
-#include "llvm/Support/Debug.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
 
-#define DEBUG_TYPE "java-operation-deletion"
-
-namespace {
-
-// Strip \p F from the @llvm.used global array so it can be erased without
-// leaving a dangling Constant reference that would trip the verifier.
-static void removeFunctionFromLLVMUsed(Module &M, Function &F) {
-  GlobalVariable *UsedArray = M.getGlobalVariable("llvm.used");
-  if (!UsedArray)
-    return;
-
-  ConstantArray *InitArray = cast<ConstantArray>(UsedArray->getInitializer());
-  if (!InitArray) {
-    UsedArray->eraseFromParent();
-    return;
+void JavaOperationDeletion::printPipeline(
+    raw_ostream &OS, function_ref<StringRef(StringRef)> MapClassName2PassName) {
+  PassInfoMixin::printPipeline(OS, MapClassName2PassName);
+  switch (S) {
+  case BeforeInline:
+    OS << "<before-inline>";
+    break;
+  case AfterInline:
+    OS << "<after-inline>";
+    break;
+  case BeforeO3:
+    OS << "<before-o3>";
+    break;
+  case Final:
+    break;
   }
-
-  std::vector<Constant *> NewElements;
-  bool found = false;
-
-  // Find all elements to be preserved.
-  for (unsigned i = 0; i < InitArray->getNumOperands(); i++) {
-    Constant *Element = InitArray->getOperand(i);
-    if (Function *Func = dyn_cast<Function>(Element)) {
-      if (Func == &F) {
-        found = true;
-        continue;
-      }
-    }
-    NewElements.push_back(Element);
-  }
-
-  if (!found)
-    return;
-
-  UsedArray->eraseFromParent();
-
-  // Erase the empty llvm.used directly.
-  if (NewElements.empty())
-    return;
-
-  // Create a new llvm.used with the preserved elements.
-  auto *NewArrayTy = ArrayType::get(InitArray->getType()->getElementType(),
-                                    NewElements.size());
-
-  auto *NewUsedArray = new GlobalVariable(
-      M, NewArrayTy, false, GlobalValue::AppendingLinkage,
-      ConstantArray::get(NewArrayTy, NewElements), "llvm.used");
-  NewUsedArray->setSection("llvm.metadata");
 }
 
-} // end anonymous namespace
+static bool mayParseInlinee(Module &M) {
+  Function *Root = jeandle::getRootJavaMethodFunction(M);
+  if (!Root)
+    return false;
+  for (Instruction &I : instructions(Root)) {
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+      continue;
+    Function *F = CB->getCalledFunction();
+    if (!F || jeandle::isJeandleJavaMethod(*F) ||
+        CB->hasFnAttr(jeandle::Attribute::MhIntrinsicName) ||
+        CB->hasFnAttr(jeandle::Attribute::Bytecode) ||
+        CB->hasFnAttr(jeandle::Attribute::MonomorphicTarget))
+      return true;
+  }
+  return false;
+}
 
 PreservedAnalyses JavaOperationDeletion::run(Module &M,
                                              ModuleAnalysisManager &MAM) {
+  // Parsing or replaying a new inlinee resolves template operations by name.
+  bool KeepParserEntries = S == BeforeInline && mayParseInlinee(M);
+
+  SmallPtrSet<Function *, 32> Candidates;
+  SmallPtrSet<Function *, 32> Lowered;
+  for (Function &F : M) {
+    auto Attr = F.getFnAttribute(jeandle::Attribute::LowerPhase);
+    unsigned Phase;
+    if ((KeepParserEntries && !F.hasFnAttribute("jeandle.template-helper")) ||
+        F.isDeclaration() || !Attr.isStringAttribute() ||
+        Attr.getValueAsString().getAsInteger(10, Phase))
+      continue;
+    if (S == Final || Phase <= (S == BeforeO3 ? 1u : 0u)) {
+      Candidates.insert(&F);
+      Lowered.insert(&F);
+    } else if (F.hasLocalLinkage()) {
+      // High-tier passes can synthesize calls to exported templates. A
+      // private entry point needed by name must be rooted in llvm.used.
+      Candidates.insert(&F);
+    }
+  }
+
   bool Changed = false;
-  FunctionAnalysisManager &FAM =
-      MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-
-  for (Function &F : make_early_inc_range(M)) {
-    if (!F.hasFnAttribute(jeandle::Attribute::LowerPhase))
-      continue;
-    // JavaOps are definitions; a declaration with a lower-phase attribute would
-    // be malformed input. Skip defensively rather than risk erasing a prototype
-    // that may still be referenced.
-    if (F.isDeclaration())
-      continue;
-
-    // Strip @llvm.used first: a lowered JavaOp that no longer has any caller is
-    // still referenced by the @llvm.used global, so user_empty() is false until
-    // that reference is removed.
-    removeFunctionFromLLVMUsed(M, F);
-    F.removeDeadConstantUsers();
-
-    assert(F.user_empty() && "All JavaOps should have no users");
-
-    LLVM_DEBUG(dbgs() << "erase lowered JavaOp: " << F.getName() << "\n");
-
-    FAM.clear(F, F.getName());
-    M.getFunctionList().erase(F);
+  SmallVector<GlobalValue *> Used;
+  collectUsedGlobalVariables(M, Used, false);
+  collectUsedGlobalVariables(M, Used, true);
+  if (any_of(Used, [&](GlobalValue *GV) {
+        return Lowered.contains(dyn_cast<Function>(GV));
+      })) {
+    removeFromUsedLists(M, [&](Constant *C) {
+      return Lowered.contains(dyn_cast<Function>(C));
+    });
     Changed = true;
   }
 
+  // Mark callers outside the candidate set as roots. Propagate over template
+  // calls before erasing, including chains in arbitrary definition order.
+  DenseMap<Function *, SmallVector<Function *, 4>> Dependencies;
+  SmallVector<Function *, 32> Live;
+  for (Function *F : Candidates) {
+    bool HasRoot = false;
+    for (User *U : F->users()) {
+      auto *I = dyn_cast<Instruction>(U);
+      if (I && Candidates.contains(I->getFunction()))
+        Dependencies[I->getFunction()].push_back(F);
+      else if (auto *C = dyn_cast<Constant>(U))
+        HasRoot |= isa<GlobalValue>(C) || C->isConstantUsed();
+      else
+        HasRoot = true;
+    }
+    if (HasRoot)
+      Live.push_back(F);
+  }
+  while (!Live.empty()) {
+    Function *F = Live.pop_back_val();
+    if (Candidates.erase(F))
+      append_range(Live, Dependencies[F]);
+  }
+  if (!Candidates.empty()) {
+    auto &FAM =
+        MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    for (Function *F : Candidates) {
+      FAM.clear(*F, F->getName());
+      F->dropAllReferences();
+    }
+    for (Function *F : Candidates) {
+      F->removeDeadConstantUsers();
+      F->eraseFromParent();
+    }
+    Changed = true;
+  }
   if (!Changed)
     return PreservedAnalyses::all();
-
   PreservedAnalyses PA;
   PA.preserve<FunctionAnalysisManagerModuleProxy>();
-  PA.preserveSet<AllAnalysesOn<Function>>();
+  // Erasing callers and llvm.used entries can change a surviving function's
+  // use count. Its blocks and edges remain intact.
+  PA.preserveSet<CFGAnalyses>();
   return PA;
 }

@@ -8,14 +8,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This pass erases JavaOp functions (those carrying the "lower-phase" function
-// attribute) once they have been fully lowered by JavaOperationLower and no
-// longer have any users. Deletion is split out of JavaOperationLower so that
-// JavaOp definitions remain alive in the module across the inline driver and
-// the O3 pipeline, which can still resolve JavaOps referenced by replayed
-// inline-callee bodies by name. This pass runs once, late, after the final
-// JavaOperationLower phase.
-//
+// Drop template definitions as soon as their last IR or name-based use is
+// past. The inline parser and the late GC lowering can introduce new uses.
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_JEANDLE_JAVA_OP_DELETION_H
@@ -27,8 +21,17 @@ namespace llvm {
 
 class JavaOperationDeletion : public PassInfoMixin<JavaOperationDeletion> {
 public:
-  JavaOperationDeletion() {}
+  enum Stage { BeforeInline, AfterInline, BeforeO3, Final };
+
+  explicit JavaOperationDeletion(Stage S = Final) : S(S) {}
+
+  void printPipeline(raw_ostream &OS,
+                     function_ref<StringRef(StringRef)> MapClassName2PassName);
+
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
+
+private:
+  Stage S;
 };
 
 } // namespace llvm

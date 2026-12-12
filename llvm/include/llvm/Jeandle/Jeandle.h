@@ -18,7 +18,7 @@
 namespace llvm::jeandle {
 
 // Use the code generation target machine, which must outlive optimization.
-void optimize(Module &M, TargetMachine *TM,
+bool optimize(Module &M, TargetMachine *TM, std::string &Diagnostic,
               OptimizationLevel Level = OptimizationLevel::O3,
               PipelineMode Mode = PipelineMode::MethodCompilation);
 

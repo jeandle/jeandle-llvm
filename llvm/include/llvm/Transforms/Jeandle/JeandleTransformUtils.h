@@ -35,6 +35,10 @@ namespace llvm {
 class LoopInfo;
 class BatchAAResults;
 
+/// Give loop-local alias scopes fresh identities in a cloned region.
+/// Declarations outside the clone continue to describe the original scopes.
+void remapClonedLoopScopes(ArrayRef<BasicBlock *> Blocks, StringRef Suffix);
+
 /// Profitability query for bounded element expansion. Local allocations and
 /// oop-handle loads can expose scalar replacement or stable-content folding;
 /// this query itself proves neither identity nor stable contents.
@@ -45,6 +49,15 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
 /// facts are conditional on the queried oop being non-null.
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
                       const DataLayout &DL, LazyValueInfo &LVI);
+
+/// Whether Pointer addresses Ref with a constant displacement small enough
+/// for a faulting null check.
+bool addressesOopReference(const Value *Pointer, const Value *Ref,
+                           const DataLayout &DL);
+
+/// Return true if widening a check could require encoding a conditional
+/// virtual identity in its deopt state, including inconclusive searches.
+bool hasConditionalVirtualState(const CallBase &Deopt);
 
 /// Append a PEA virtual-object (VO) descriptor for a never-escaping instance
 /// object into \p Args, the operand list of a "deopt" operand bundle. This is

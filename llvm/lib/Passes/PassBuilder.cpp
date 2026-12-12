@@ -198,6 +198,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Regex.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/AggressiveInstCombine/AggressiveInstCombine.h"
 #include "llvm/Transforms/CFGuard.h"
@@ -268,28 +269,37 @@
 #include "llvm/Transforms/Instrumentation/SanitizerCoverage.h"
 #include "llvm/Transforms/Instrumentation/ThreadSanitizer.h"
 #include "llvm/Transforms/Instrumentation/TypeSanitizer.h"
+#include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
+#include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
 #include "llvm/Transforms/Jeandle/BitShuffleFolding.h"
 #include "llvm/Transforms/Jeandle/CHADevirtualization.h"
 #include "llvm/Transforms/Jeandle/CharacterIntrinsicSpecialization.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
+#include "llvm/Transforms/Jeandle/CheckReadiness.h"
 #include "llvm/Transforms/Jeandle/ConstantFieldFolding.h"
+#include "llvm/Transforms/Jeandle/ConstrainedMainChecks.h"
 #include "llvm/Transforms/Jeandle/CopySignStoreLowering.h"
 #include "llvm/Transforms/Jeandle/CopySpecialization.h"
 #include "llvm/Transforms/Jeandle/ExpandNarrowOopCast.h"
 #include "llvm/Transforms/Jeandle/InsertGCBarriers.h"
+#include "llvm/Transforms/Jeandle/InvariantTypeCheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JavaOpLengthFolding.h"
 #include "llvm/Transforms/Jeandle/JavaOperationDeletion.h"
 #include "llvm/Transforms/Jeandle/JavaOperationLower.h"
 #include "llvm/Transforms/Jeandle/JeandleInliner.h"
 #include "llvm/Transforms/Jeandle/JeandleNarrowOopMarker.h"
 #include "llvm/Transforms/Jeandle/LibmIdentityFolding.h"
+#include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
 #include "llvm/Transforms/Jeandle/NumericIntrinsicFolding.h"
+#include "llvm/Transforms/Jeandle/OopComparisons.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeTransform.h"
 #include "llvm/Transforms/Jeandle/PrePEAAllocationUnrollHints.h"
 #include "llvm/Transforms/Jeandle/ProfileDevirtualization.h"
 #include "llvm/Transforms/Jeandle/RecoverTypeInfo.h"
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
+#include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
 #include "llvm/Transforms/Jeandle/SafepointPollNormalization.h"
@@ -1809,6 +1819,20 @@ Expected<JeandlePipelineParams> parseJeandlePipelineParams(StringRef Params) {
         "missing optimization level for jeandle pipeline",
         inconvertibleErrorCode());
   return Result;
+}
+
+Expected<JavaOperationDeletion::Stage>
+parseJavaOperationDeletionOptions(StringRef Params) {
+  if (Params.empty())
+    return JavaOperationDeletion::Final;
+  if (Params == "before-inline")
+    return JavaOperationDeletion::BeforeInline;
+  if (Params == "after-inline")
+    return JavaOperationDeletion::AfterInline;
+  if (Params == "before-o3")
+    return JavaOperationDeletion::BeforeO3;
+  return make_error<StringError>("unknown JavaOp deletion stage: " + Params,
+                                 inconvertibleErrorCode());
 }
 
 Expected<int> parseJavaOperationLowerOptions(StringRef Params) {

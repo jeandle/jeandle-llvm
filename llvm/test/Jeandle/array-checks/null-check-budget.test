@@ -1,0 +1,6 @@
+; RUN: %python %S/Inputs/null-check-budget.py | opt -passes=jeandle-null-check-elimination -verify-each -S | FileCheck %s
+; CHECK-LABEL: @guard_after_0(
+; CHECK: br i1 true, label %ok, label %absent
+; CHECK-LABEL: @guard_after_128(
+; CHECK: call void @observe(i1 %test127)
+; CHECK: br i1 true, label %ok, label %absent

@@ -1,12 +1,7 @@
 ; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
 ; RUN:   -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s 2>&1 | FileCheck %s
 
-; All loops satisfy the coverage invariant after elimination. The first two are
-; int counted loops: with strip mining off they lose their polls (counted loops
-; are poll-free, C2 counted_loop), but stay covered — the verifier accepts a
-; counted loop as having a finite time-to-safepoint (the IV terminates within
-; its type range). The multi-latch loop is not counted and keeps a poll on each
-; backedge. The verifier must stay silent.
+; A counted int controller or a poll cut across all backedges proves coverage.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

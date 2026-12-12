@@ -1,0 +1,5 @@
+; REQUIRES: x86-registered-target
+; RUN: opt -mtriple=x86_64-unknown-linux-gnu -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -pass-remarks=jeandle-affine-check-versioning -verify-each -disable-output %S/affine-short-cost.ll 2>&1 | FileCheck %s
+; A very cold side exit still leaves eight visits after rounding. On x86
+; the entry guard costs exactly as much as the checks saved on those visits.
+; CHECK: short affine guard entry cost 8 amortized over 8 trips with estimated savings 8

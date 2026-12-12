@@ -1,9 +1,6 @@
 ; RUN: opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
 
-; Both the inner and outer loops are int counted, so with strip mining off both
-; lose their polls (C2 counted_loop applies to every int counted loop, not only
-; the innermost): each terminates within its IV's type range, so each has a
-; finite time-to-safepoint on its own.
+; Both int loops are independently counted, including the outer loop.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -35,4 +32,38 @@ exit:
 !java-method-compilation = !{}
 
 ; CHECK-LABEL: @nested_outer(
+; CHECK:       inner.header:
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; CHECK:       outer.latch:
+; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+
+; If the uncounted grandparent can repeat, the descendant poll is its only
+; coverage even though both intervening counted loops are themselves exempt.
+define void @grandparent_needs_inner_poll(i32 %n, i1 %again) "java-method" {
+entry:
+  br label %outer
+outer:
+  br label %middle
+middle:
+  %i = phi i32 [ 0, %outer ], [ %i.next, %middle.latch ]
+  br label %inner
+inner:
+  %j = phi i32 [ 0, %middle ], [ %j.next, %inner ]
+  call hotspotcc void @jeandle.safepoint_poll()
+  %j.next = add i32 %j, 1
+  %inner.again = icmp slt i32 %j.next, %n
+  br i1 %inner.again, label %inner, label %middle.latch
+middle.latch:
+  %i.next = add i32 %i, 1
+  %middle.again = icmp slt i32 %i.next, %n
+  br i1 %middle.again, label %middle, label %outer.latch
+outer.latch:
+  br i1 %again, label %outer, label %exit
+exit:
+  ret void
+}
+; CHECK-LABEL: @grandparent_needs_inner_poll(
+; CHECK: inner:
+; CHECK-NEXT: %j = phi
+; CHECK-NEXT: call hotspotcc void @jeandle.safepoint_poll()
+; CHECK: ret void

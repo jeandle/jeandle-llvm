@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
@@ -25,13 +26,23 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include <limits>
 #include <string>
 
 namespace llvm {
+
+void remapClonedLoopScopes(ArrayRef<BasicBlock *> Blocks, StringRef Suffix) {
+  SmallVector<MDNode *, 4> Scopes;
+  identifyNoAliasScopesToClone(Blocks, Scopes);
+  if (!Scopes.empty())
+    cloneAndAdaptNoAliasScopes(Scopes, Blocks, Blocks.front()->getContext(),
+                               Suffix);
+}
 
 // This is a profitability query, not an identity or stable-content proof.
 // The existing PEA and VM callback consumers still authorize those folds.
@@ -71,6 +82,59 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
     }
   }
   return false;
+}
+
+bool addressesOopReference(const Value *Pointer, const Value *Ref,
+                           const DataLayout &DL) {
+  if (Pointer == Ref)
+    return true;
+  auto *GEP = dyn_cast<GEPOperator>(Pointer);
+  if (!GEP || GEP->getPointerOperand() != Ref)
+    return false;
+  APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+  return GEP->accumulateConstantOffset(DL, Offset) && Offset.isSignedIntN(13) &&
+         Offset.getSExtValue() > -4096;
+}
+
+// The object pool represents direct virtual identities, but cannot select a
+// virtual identity conditionally. Do not introduce synthetic failures whose
+// frame state would force such an identity to materialize before PEA.
+static bool hasConditionalAllocation(const Value *V) {
+  V = getUnderlyingObject(V);
+  if (!isa<PHINode, SelectInst>(V))
+    return false;
+  SmallVector<const Value *, 8> Worklist{V};
+  SmallPtrSet<const Value *, 32> Visited;
+  constexpr unsigned Budget = 32;
+  while (!Worklist.empty()) {
+    const Value *Object = getUnderlyingObject(Worklist.pop_back_val());
+    if (!Visited.insert(Object).second)
+      continue;
+    if (Visited.size() > Budget)
+      return true;
+    if (auto *CB = dyn_cast<CallBase>(Object)) {
+      if (jeandle::pea::isJeandleAllocation(CB))
+        return true;
+    } else if (auto *SI = dyn_cast<SelectInst>(Object)) {
+      Worklist.push_back(SI->getTrueValue());
+      Worklist.push_back(SI->getFalseValue());
+    } else if (auto *PN = dyn_cast<PHINode>(Object)) {
+      if (PN->getNumIncomingValues() > Budget)
+        return true;
+      append_range(Worklist, PN->incoming_values());
+    }
+  }
+  return false;
+}
+
+bool hasConditionalVirtualState(const CallBase &Deopt) {
+  auto Bundle = Deopt.getOperandBundle(LLVMContext::OB_deopt);
+  if (!Bundle)
+    return false;
+  return any_of(Bundle->Inputs, [](const Use &U) {
+    return jeandle::isWideOopType(U->getType()) &&
+           hasConditionalAllocation(U.get());
+  });
 }
 
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
@@ -478,7 +542,9 @@ LoadInst *createConstOopLoad(Module &M, IRBuilder<> &Builder, int OopId) {
   GlobalVariable *GV = cast<GlobalVariable>(M.getOrInsertGlobal(Name, OopTy));
   GV->setDSOLocal(true);
   LoadInst *LI = Builder.CreateLoad(OopTy, GV, "folded.oop");
-  LI->setMetadata(LLVMContext::MD_nonnull, MDNode::get(Ctx, {}));
+  auto *Empty = MDNode::get(Ctx, {});
+  LI->setMetadata(LLVMContext::MD_nonnull, Empty);
+  LI->setMetadata(LLVMContext::MD_noundef, Empty);
   return LI;
 }
 

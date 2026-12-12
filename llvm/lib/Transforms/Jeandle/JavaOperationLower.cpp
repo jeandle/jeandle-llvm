@@ -12,14 +12,19 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/InlineAdvisor.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
+#include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
@@ -28,8 +33,33 @@ using namespace llvm;
 
 namespace {
 
+static bool isLateOopHelper(const Function &F) {
+  return F.getName() == "jeandle.encode_heap_oop" ||
+         F.getName() == "jeandle.decode_heap_oop" ||
+         F.getName() == "jeandle.g1_pre_barrier_loaded_narrow";
+}
+
+static InlineResult checkJavaOpDefinition(Function &F) {
+  if (F.isDeclaration())
+    return InlineResult::failure("declaration without a definition");
+  if (F.isPresplitCoroutine())
+    return InlineResult::failure("presplit coroutine");
+  return isInlineViable(F);
+}
+
+static void reportOopInlineFailure(Function &Caller, Function &Callee,
+                                   InlineResult Failure, std::string *Diagnostic) {
+  std::string Message = ("@" + Caller.getName() + ": cannot inline @" +
+                         Callee.getName() + ": " + Failure.getFailureReason()).str();
+  if (Diagnostic)
+    *Diagnostic = std::move(Message);
+  else
+    Caller.getContext().emitError(Message);
+}
+
 static bool
-runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
+runImpl(Module &M, int Phase, std::string *Diagnostic,
+        FunctionAnalysisManager *FAM,
         function_ref<AAResults &(Function &)> GetAAR, ProfileSummaryInfo &PSI,
         function_ref<AssumptionCache &(Function &)> GetAssumptionCache) {
   bool Changed = false;
@@ -70,6 +100,12 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
         F.getName() == jeandle::ReplayPublicationBarrierName ||
         !F.hasFnAttribute(jeandle::Attribute::LowerPhase))
       return false;
+    // Ordinary oop conversions and the narrow SATB helper belong after GC
+    // relocation. Let the checked expansion boundary diagnose an incompatible
+    // conversion in a replay, even when the template requests earlier lowering.
+    if (isLateOopHelper(F))
+      return Phase == 9 &&
+             F.getFnAttribute(jeandle::Attribute::LowerPhase).getValueAsString() == "9";
     int V = 0;
     bool Failed = F.getFnAttribute(jeandle::Attribute::LowerPhase)
                       .getValueAsString()
@@ -82,26 +118,43 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
     if (!shouldInline(F))
       continue;
 
-    // Already lowered by a prior JavaOperationLower run: it has no remaining
-    // call sites to inline. Skip it so repeated in-driver invocations do not
-    // re-iterate already-lowered JavaOps. The JavaOp definition itself is left
-    // in the module for a later JavaOperationDeletion pass to erase.
-    if (F.user_empty())
-      continue;
-
-    assert(!F.isPresplitCoroutine() &&
-           "A presplit coroutine function should not be a JavaOp");
-    assert(!F.isDeclaration() &&
-           "A function declaration should not be a JavaOp");
-    assert(isInlineViable(F).isSuccess() &&
-           "Function should be viable for inlining");
-
     Calls.clear();
     for (User *U : F.users())
-      if (auto *CB = dyn_cast<CallBase>(U)) {
+      if (auto *CB = dyn_cast<CallBase>(U))
         if (CB->getCalledFunction() == &F)
           Calls.insert(CB);
+
+    // llvm.used can retain an optional helper declaration even when the
+    // method has no calls to lower.
+    if (Calls.empty())
+      continue;
+    bool CheckedOop = Phase == 9 && isLateOopHelper(F);
+    if (CheckedOop) {
+      InlineResult Viable = checkJavaOpDefinition(F);
+      if (!Viable.isSuccess()) {
+        reportOopInlineFailure(*Calls.front()->getCaller(), F, Viable, Diagnostic);
+        return Changed;
       }
+    } else {
+      assert(checkJavaOpDefinition(F).isSuccess() &&
+             "JavaOp definition must be viable for inlining");
+    }
+
+    // Leaf JavaOps can introduce native loops after Java backedge polls have
+    // been processed. The verifier proves their trip bounds after inlining,
+    // where the maximum intrinsic input length is visible.
+    if (Phase == 1 && FAM &&
+        jeandle::shouldVerifyLoweredSafepoints() &&
+        !jeandle::isStripMiningEnabled() &&
+        F.hasFnAttribute("gc-leaf-function")) {
+      for (Loop *L : FAM->getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
+        if (L->isInnermost() &&
+            !getIntLoopAttribute(L, jeandle::Metadata::LeafIntrinsicLoop)) {
+          addStringMetadataToLoop(L, jeandle::Metadata::LeafIntrinsicLoop, 1);
+          Changed = true;
+        }
+      }
+    }
 
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();
@@ -109,6 +162,10 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
       InlineResult Res = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                         &GetAAR(F), /*InsertLifetime=*/true);
       if (!Res.isSuccess()) {
+        if (CheckedOop) {
+          reportOopInlineFailure(*Caller, F, Res, Diagnostic);
+          return Changed;
+        }
         LLVM_DEBUG(dbgs() << "failed to inline: " << Caller->getName()
                           << " in lower phase: " << Phase << "\n");
         continue;
@@ -139,7 +196,7 @@ PreservedAnalyses JavaOperationLower::run(Module &M,
   };
   auto &PSI = MAM.getResult<ProfileSummaryAnalysis>(M);
 
-  if (!runImpl(M, Phase, &FAM, GetAAR, PSI, GetAssumptionCache))
+  if (!runImpl(M, Phase, Diagnostic, &FAM, GetAAR, PSI, GetAssumptionCache))
     return PreservedAnalyses::all();
 
   PreservedAnalyses PA;
