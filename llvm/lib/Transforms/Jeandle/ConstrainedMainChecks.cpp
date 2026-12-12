@@ -25,6 +25,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Utils/LoopConstrainer.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
@@ -192,7 +193,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   unsigned AddedIR =
       3 * Instructions + 8 * HeaderPhis + 4 * ExitPhis + 4 * OutsideUses + 64;
   if (Checks.empty() || !canPeel(&L) || AddedIR > 512 ||
-      F.getInstructionCount() + AddedIR > 10000)
+      F.getInstructionCount() + AddedIR >
+          jeandle::CheckGrowthBudget::MaxInstructions)
     return false;
   // SCEV may flatten an available invariant minimum and expand it again.
   // Reserve the complete expansion before normalizing or peeling the loop.
@@ -205,16 +207,9 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   if (!ExpansionIR)
     return false;
   AddedIR += *ExpansionIR;
-  if (AddedIR > 512 || F.getInstructionCount() + AddedIR > 10000)
+  if (AddedIR > 512 ||
+      !jeandle::CheckGrowthBudget(F).fits(AddedIR, 3 * StateOperands))
     return false;
-  uint64_t MethodState = 0;
-  for (BasicBlock &BB : F)
-    for (Instruction &I : BB)
-      if (auto *CB = dyn_cast<CallBase>(&I)) {
-        MethodState += CB->getNumTotalBundleOperands();
-        if (MethodState + 3 * StateOperands > 16384)
-          return false;
-      }
 
   // Unit increments from a signed start below the bound reach it without
   // signed wrapping. Express that entry proof in the parser's ordered form.
@@ -310,7 +305,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
 PreservedAnalyses ConstrainedMainChecks::run(Function &F,
                                              FunctionAnalysisManager &FAM) {
   if (!EnableConstrainedMainChecks || F.isDeclaration() ||
-      F.getInstructionCount() > 10000 ||
+      F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();

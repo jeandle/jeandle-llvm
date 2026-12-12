@@ -23,6 +23,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/ValueHandle.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Scalar/GuardWidening.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
@@ -341,11 +342,16 @@ bool stateValid(const Anchor &A, Instruction &Insert, DominatorTree &DT) {
   return true;
 }
 
-bool addLengthPoints(Function &F, ArrayRef<Anchor> Anchors, Regions &R,
-                     LoopInfo &LI, DominatorTree &DT) {
+unsigned addLengthPoints(Function &F, ArrayRef<Anchor> Anchors, Regions &R,
+                         LoopInfo &LI, DominatorTree &DT) {
+  SmallVector<std::pair<Instruction *, const Anchor *>, 8> Points;
+  jeandle::CheckGrowthBudget Growth(F);
   // One point after the last length in each loop preheader. Existing points
   // on the entry chain make repeated absorption calls idempotent.
   for (Loop *L : LI.getLoopsInPreorder()) {
+    if (Points.size() + Anchors.size() >= MaxAnchors ||
+        !Growth.fits(2 * (Points.size() + 1), 0))
+      break;
     BasicBlock *PH = L->getLoopPreheader();
     if (!PH)
       continue;
@@ -385,16 +391,22 @@ bool addLengthPoints(Function &F, ArrayRef<Anchor> Anchors, Regions &R,
       remark(F, "no-recovery-anchor", Last);
       continue;
     }
+    Points.emplace_back(Insert, Best);
+  }
+  // Preheaders are distinct, and each new edge ends in a PHI-free deopt.
+  // No new path reaches another insertion point. Finish all dominance and
+  // state queries before the first split, then rebuild regions once.
+  for (auto [Insert, Best] : Points) {
+    BasicBlock *PH = Insert->getParent();
     BasicBlock *Tail = SplitBlock(PH, Insert);
     PH->getTerminator()->eraseFromParent();
     IRBuilder<> B(PH);
     auto *CI = B.CreateCall(Best->Condition->getCalledFunction());
-    auto *BI = B.CreateCondBr(CI, Tail, Fail);
+    auto *BI = B.CreateCondBr(CI, Tail, Best->Branch->getSuccessor(1));
     BI->setMetadata(AnchorMD, Best->Branch->getMetadata(AnchorMD));
     BI->setMetadata(PointMD, MDNode::get(F.getContext(), {}));
-    return true;
   }
-  return false;
+  return Points.size();
 }
 } // namespace
 
@@ -520,29 +532,25 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       return GuardWideningPass().run(F, AM);
     return PreservedAnalyses::all();
   }
-  bool Changed = false;
-  if (AddLengthPoints) {
-    // A split adds one point. Bound the number of region rebuilds even
-    // when inlining brings in more loops than the frontend limit.
-    unsigned MaxPoints = std::min<unsigned>(
-        MaxAnchors - Anchors.size(),
-        AM.getResult<LoopAnalysis>(F).getLoopsInPreorder().size());
-    for (unsigned Added = 0; Added != MaxPoints; ++Added) {
-      auto &LI = AM.getResult<LoopAnalysis>(F);
-      auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-      Regions R(F, Anchors, LI, DT);
-      if (!addLengthPoints(F, Anchors, R, LI, DT))
-        break;
-      Changed = true;
+  auto &LI = AM.getResult<LoopAnalysis>(F);
+  auto &InitialDT = AM.getResult<DominatorTreeAnalysis>(F);
+  Regions R(F, Anchors, LI, InitialDT);
+  unsigned Added = 0;
+  if (AddLengthPoints && Anchors.size() < MaxAnchors) {
+    Added = addLengthPoints(F, Anchors, R, LI, InitialDT);
+    if (Added) {
       AM.invalidate(F, PreservedAnalyses::none());
       Anchors.clear();
-      if (!collectAnchors(F, Anchors))
-        break;
+      if (!collectAnchors(F, Anchors)) {
+        lower(F);
+        return PreservedAnalyses::none();
+      }
     }
   }
-  auto &LI = AM.getResult<LoopAnalysis>(F);
+  bool Changed = Added != 0;
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-  Regions R(F, Anchors, LI, DT);
+  if (Added)
+    R = Regions(F, Anchors, AM.getResult<LoopAnalysis>(F), DT);
   llvm::stable_sort(Anchors, [&](const Anchor &A, const Anchor &B) {
     auto *AN = DT.getNode(A.Branch->getParent());
     auto *BN = DT.getNode(B.Branch->getParent());
@@ -556,7 +564,7 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
   });
   BlockFrequencyInfo *BFI =
       Profiled ? &AM.getResult<BlockFrequencyAnalysis>(F) : nullptr;
-  unsigned LocalRuns = 0;
+  unsigned LocalRuns = 0, WideningRuns = 0, FoldedGuards = 0;
   unsigned &Runs = RegionalRuns ? *RegionalRuns : LocalRuns;
   SmallPtrSet<BasicBlock *, 16> Processed;
   for (Anchor &Root : Anchors) {
@@ -576,11 +584,21 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
     auto Visible = [&](BasicBlock *BB) {
       return R.Blocks[Root.Group].contains(BB) && !R.blocked(BB, Root);
     };
-    bool HasGuard = any_of(R.Blocks[Root.Group], [&](BasicBlock *BB) {
-      return isGuardAsWidenableBranch(BB->getTerminator()) &&
-             !R.blocked(BB, Root);
-    });
-    if (!HasGuard)
+    auto Profitable = [&](BasicBlock *BB) {
+      return !BFI || BFI->getBlockFreq(BB) >=
+                         BFI->getBlockFreq(Root.Branch->getParent());
+    };
+    SmallVector<BranchInst *, 8> Candidates;
+    for (BasicBlock *BB : R.Blocks[Root.Group]) {
+      auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+      if (!BI || !isGuardAsWidenableBranch(BI) || R.blocked(BB, Root))
+        continue;
+      if (Profitable(BB))
+        Candidates.push_back(BI);
+      else
+        remark(F, "profitability", BI);
+    }
+    if (Candidates.empty())
       continue;
     SmallVector<std::pair<BranchInst *, WeakTrackingVH>, 16> Hidden;
     for (BasicBlock &BB : F) {
@@ -589,13 +607,8 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       BasicBlock *Pass, *Fail;
       if (!BI || !parseWidenableBranch(BI, Cond, WC, Pass, Fail))
         continue;
-      bool Profitable = !BFI || BFI->getBlockFreq(&BB) >=
-                                    BFI->getBlockFreq(Root.Branch->getParent());
-      if (Visible(&BB)) {
-        if (Profitable)
-          continue;
-        remark(F, "profitability", BI);
-      }
+      if (Visible(&BB) && Profitable(&BB))
+        continue;
       Hidden.push_back({BI, BI->getCondition()});
       BI->setCondition(Cond);
     }
@@ -620,7 +633,11 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
                                 A.Condition->getCalledFunction()});
       A.Condition->setCalledFunction(WCDecl);
     }
+    ++WideningRuns;
     auto PA = GuardWideningPass().run(F, AM);
+    for (BranchInst *BI : Candidates)
+      FoldedGuards +=
+          BI->getCondition() == ConstantInt::getTrue(F.getContext());
     auto *MSSAResult = AM.getCachedResult<MemorySSAAnalysis>(F);
     std::unique_ptr<MemorySSAUpdater> MSSAU;
     if (MSSAResult)
@@ -645,6 +662,16 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
     AM.invalidate(F, PA);
     Changed |= !PA.areAllPreserved();
   }
+  OptimizationRemarkEmitter ORE(&F);
+  ORE.emit([&] {
+    return OptimizationRemarkAnalysis("jeandle-loop-check-anchors", "Regions",
+                                      &F)
+           << "anchors=" << ore::NV("Anchors", Anchors.size() - Added)
+           << ", points=" << ore::NV("Points", Added)
+           << ", region-rebuilds=" << ore::NV("Rebuilds", unsigned(Added != 0))
+           << ", widening-runs=" << ore::NV("WideningRuns", WideningRuns)
+           << ", folded-guards=" << ore::NV("FoldedGuards", FoldedGuards);
+  });
   if (RunLegacyGW) {
     auto PA = GuardWideningPass().run(F, AM);
     AM.invalidate(F, PA);

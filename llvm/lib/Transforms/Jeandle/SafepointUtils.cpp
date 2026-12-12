@@ -39,7 +39,8 @@ static constexpr uint64_t DefaultPollInterval = 1000;
 static cl::opt<uint64_t> LoopStripMiningIter(
     "jeandle-loop-strip-mining-iter", cl::init(DefaultPollInterval),
     cl::desc("Short-loop poll-elimination budget and strip-mining batch size. "
-             "0 exempts int counted loops without a trip-count budget."));
+             "0 disables fixed intervals but permits int counted loop poll "
+             "elimination and long counted loop splitting."));
 
 static cl::opt<bool> EnableInclusiveLoopVersioning(
     "jeandle-enable-inclusive-loop-versioning", cl::init(true),

@@ -145,8 +145,10 @@ bool canPropagateCoverage(
 }
 
 bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
-                            const TargetTransformInfo &TTI, bool NonLoopOnly) {
-  jeandle::SafepointWorkBudget Work;
+                            const TargetTransformInfo &TTI, bool NonLoopOnly,
+                            jeandle::SafepointWorkBudget &Work) {
+  if (Work.exhausted())
+    return false;
   SmallPtrSet<BasicBlock *, 16> ProfiledSources;
   DenseMap<BasicBlock *, bool> CallsAtExit;
   SmallPtrSet<CallInst *, 16> CallCovered;
@@ -255,15 +257,12 @@ static bool deleteLoopPolls(Loop &L, LoopInfo &LI,
 
 struct EmptyLoopExitValueCheck {
   PHINode *Phi;
-  Value *OriginalValue;
   const SCEV *ExitValue;
 };
 
 struct EmptyLoopPollRemovalPlan {
   Loop *L;
   BasicBlock *Preheader;
-  BasicBlock *ExitingBlock;
-  BasicBlock *ExitBlock;
   SmallVector<CallInst *, 2> Polls;
   SmallVector<EmptyLoopExitValueCheck, 2> ExitValues;
   // Exit phis whose incoming value is computed in the loop but is used only by
@@ -271,39 +270,38 @@ struct EmptyLoopPollRemovalPlan {
   // their incoming value is poisoned on apply so deleting the loop leaves no
   // dangling use.
   SmallVector<PHINode *, 2> DeadExitPhis;
-
-  /// Pre-condition re-check before applying: this plan still matches the
-  /// IR (the loop nest has the same preheader, exiting, exit, LCSSA,
-  /// dedicated-exit shape; the recorded polls are still inside the nest and
-  /// alive; each exit value's LCSSA phi still carries its original incoming
-  /// value). Sibling-plan application can invalidate a queued plan, so each
-  /// plan validates itself before it applies (C2's two-phase analyze-then-
-  /// mutate pattern, guarded here against interference).
-  bool stillStructurallyValid(LoopInfo &LI, DominatorTree &DT) const;
 };
 
-bool hasOnlyDeoptStateUses(Value *V, Loop &L, SmallPtrSetImpl<Value *> &Visited,
+bool hasOnlyDeoptStateUses(PHINode &Phi, Loop &L,
+                           jeandle::SafepointWorkBudget &Work,
                            bool &ReachesSafepoint) {
-  if (!Visited.insert(V).second)
-    return true;
-  for (Use &U : V->uses()) {
-    auto *I = dyn_cast<Instruction>(U.getUser());
-    if (!I)
-      return false;
-    if (jeandle::isSafepoint(*I)) {
-      auto *CB = dyn_cast<CallBase>(I);
-      if (!CB || !CB->isBundleOperand(&U) ||
-          !CB->isOperandBundleOfType(LLVMContext::OB_deopt, U.getOperandNo()))
+  SmallVector<PHINode *, 8> Pending{&Phi};
+  SmallPtrSet<PHINode *, 8> Visited;
+  while (!Pending.empty()) {
+    auto *Current = Pending.pop_back_val();
+    if (!Visited.insert(Current).second)
+      continue;
+    for (Use &U : Current->uses()) {
+      if (!Work.spend())
         return false;
-      ReachesSafepoint = true;
-      continue;
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I)
+        return false;
+      if (jeandle::isSafepoint(*I)) {
+        auto *CB = dyn_cast<CallBase>(I);
+        if (!CB || !CB->isBundleOperand(&U) ||
+            !CB->isOperandBundleOfType(LLVMContext::OB_deopt, U.getOperandNo()))
+          return false;
+        ReachesSafepoint = true;
+        continue;
+      }
+      if (I->isDebugOrPseudoInst())
+        continue;
+      auto *Next = dyn_cast<PHINode>(I);
+      if (!Next || L.contains(Next))
+        return false;
+      Pending.push_back(Next);
     }
-    if (I->isDebugOrPseudoInst())
-      continue;
-    auto *Phi = dyn_cast<PHINode>(I);
-    if (!Phi || L.contains(Phi) ||
-        !hasOnlyDeoptStateUses(Phi, L, Visited, ReachesSafepoint))
-      return false;
   }
   return true;
 }
@@ -312,8 +310,7 @@ bool hasOnlyDeoptStateUses(Value *V, Loop &L, SmallPtrSetImpl<Value *> &Visited,
 // computation plus direct Jeandle polls. Memory accesses and other calls stay
 // out of scope even when LLVM could otherwise prove them dead.
 std::optional<EmptyLoopPollRemovalPlan>
-buildEmptyLoopPollRemovalPlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
-                              ScalarEvolution &SE,
+buildEmptyLoopPollRemovalPlan(Loop *L, DominatorTree &DT, ScalarEvolution &SE,
                               jeandle::SafepointLoopAnalysis &A) {
   if (!A.checkLoop(*L) || !L->isLCSSAForm(DT) || !L->hasDedicatedExits())
     return std::nullopt;
@@ -374,9 +371,8 @@ buildEmptyLoopPollRemovalPlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
     if (!IncomingInst || !L->contains(IncomingInst))
       continue;
 
-    SmallPtrSet<Value *, 8> Visited;
     bool ReachesSafepoint = false;
-    if (!hasOnlyDeoptStateUses(&Phi, *L, Visited, ReachesSafepoint))
+    if (!hasOnlyDeoptStateUses(Phi, *L, A.Work, ReachesSafepoint))
       return std::nullopt;
     if (!ReachesSafepoint) {
       // The phi is dead state (unused, or feeds only dead LCSSA phi chains),
@@ -393,39 +389,11 @@ buildEmptyLoopPollRemovalPlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
         !SE.isLoopInvariant(ExitValue, L) ||
         !Rewriter.isSafeToExpandAt(ExitValue, Preheader->getTerminator()))
       return std::nullopt;
-    ExitValues.push_back({&Phi, Incoming, ExitValue});
+    ExitValues.push_back({&Phi, ExitValue});
   }
-  return EmptyLoopPollRemovalPlan{L,
-                                  Preheader,
-                                  ExitingBlock,
-                                  ExitBlock,
-                                  std::move(Polls),
+  return EmptyLoopPollRemovalPlan{L, Preheader, std::move(Polls),
                                   std::move(ExitValues),
                                   std::move(DeadExitPhis)};
-}
-
-bool EmptyLoopPollRemovalPlan::stillStructurallyValid(LoopInfo &LI,
-                                                      DominatorTree &DT) const {
-  if (LI.getLoopFor(L->getHeader()) != L ||
-      L->getLoopPreheader() != Preheader ||
-      L->getExitingBlock() != ExitingBlock ||
-      L->getUniqueExitBlock() != ExitBlock || !L->isLCSSAForm(DT) ||
-      !L->hasDedicatedExits() ||
-      ExitBlock->getSinglePredecessor() != ExitingBlock)
-    return false;
-  for (CallInst *P : Polls)
-    if (!P->getParent() || !L->contains(P) || !isSafepointPoll(*P))
-      return false;
-  for (const EmptyLoopExitValueCheck &ExitValue : ExitValues)
-    if (ExitValue.Phi->getNumIncomingValues() != 1 ||
-        ExitValue.Phi->getIncomingBlock(0) != ExitingBlock ||
-        ExitValue.Phi->getIncomingValue(0) != ExitValue.OriginalValue)
-      return false;
-  for (PHINode *Phi : DeadExitPhis)
-    if (Phi->getNumIncomingValues() != 1 ||
-        Phi->getIncomingBlock(0) != ExitingBlock)
-      return false;
-  return true;
 }
 
 void applyEmptyLoopPollRemovalPlan(const EmptyLoopPollRemovalPlan &Plan,
@@ -452,8 +420,8 @@ void applyEmptyLoopPollRemovalPlan(const EmptyLoopPollRemovalPlan &Plan,
 static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
                                      ScalarEvolution &SE,
                                      SafepointPollEliminationMode Mode,
-                                     bool DeferEmptyLoopDeletion) {
-  jeandle::SafepointWorkBudget Work;
+                                     bool DeferEmptyLoopDeletion,
+                                     jeandle::SafepointWorkBudget &Work) {
   jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
   SmallVector<Loop *, 8> Loops(LI.getLoopsInPreorder());
   SmallPtrSet<Loop *, 8> DeferredEmptyLoops;
@@ -461,7 +429,7 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
     for (Loop *L : Loops) {
       if (DeferredEmptyLoops.contains(L))
         continue;
-      if (!buildEmptyLoopPollRemovalPlan(L, LI, DT, SE, A))
+      if (!buildEmptyLoopPollRemovalPlan(L, DT, SE, A))
         continue;
       for (Loop *Nested : L->getLoopsInPreorder())
         DeferredEmptyLoops.insert(Nested);
@@ -501,8 +469,7 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
 bool jeandle::SafepointLoopAnalysis::isEmptyLoopCandidate(Loop &L) {
   auto [It, Inserted] = EmptyCache.try_emplace(&L);
   if (Inserted)
-    It->second =
-        buildEmptyLoopPollRemovalPlan(&L, LI, DT, SE, *this).has_value();
+    It->second = buildEmptyLoopPollRemovalPlan(&L, DT, SE, *this).has_value();
   return It->second;
 }
 
@@ -546,45 +513,28 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
     return PreservedAnalyses::all();
   }
 
+  jeandle::SafepointWorkBudget Work;
   if (Mode == SafepointPollEliminationMode::LoopDeletionPrep) {
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    // Deleting one empty region can expose another empty region in its parent.
-    // Iterate to a fixpoint; each application strictly removes a loop nest.
-    jeandle::SafepointWorkBudget Work;
     bool Changed = false;
-    bool LocalChanged = true;
-    while (LocalChanged) {
-      LocalChanged = false;
+    while (!Work.exhausted()) {
       jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
-      SmallVector<Loop *, 8> Loops(LI.getLoopsInPreorder());
-      SmallVector<EmptyLoopPollRemovalPlan, 4> Plans;
-      SmallPtrSet<Loop *, 8> PlannedLoops;
-      for (Loop *L : Loops) {
-        if (PlannedLoops.contains(L))
-          continue;
-        if (auto Plan = buildEmptyLoopPollRemovalPlan(L, LI, DT, SE, A)) {
-          for (Loop *Nested : L->getLoopsInPreorder())
-            PlannedLoops.insert(Nested);
-          Plans.push_back(std::move(*Plan));
-        }
+      std::optional<EmptyLoopPollRemovalPlan> Plan;
+      for (Loop *L : LI.getLoopsInPreorder()) {
+        Plan = buildEmptyLoopPollRemovalPlan(L, DT, SE, A);
+        if (Plan || Work.exhausted())
+          break;
       }
-
-      if (Work.exhausted())
+      if (!Plan || Work.exhausted())
         break;
-      for (EmptyLoopPollRemovalPlan &Plan : Plans) {
-        if (!Plan.stillStructurallyValid(LI, DT))
-          continue;
-        applyEmptyLoopPollRemovalPlan(Plan, LI, DT, SE);
-        Changed = LocalChanged = true;
-        // Ancestor coverage may depend on a sibling's polls. Rebuild the
-        // analysis and plans after each committed deletion before consuming
-        // another proof made against the previous CFG.
-        break;
-      }
+      // An ancestor may depend on a sibling's poll. Commit one proof and
+      // recompute coverage on the new CFG before considering the next nest.
+      applyEmptyLoopPollRemovalPlan(*Plan, LI, DT, SE);
+      Changed = true;
     }
-    Changed |= collapseRedundantPolls(F, LI, DT,
-                                      AM.getResult<TargetIRAnalysis>(F), false);
+    Changed |= collapseRedundantPolls(
+        F, LI, DT, AM.getResult<TargetIRAnalysis>(F), false, Work);
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
 
@@ -599,11 +549,11 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
     PA.abandon<ScalarEvolutionAnalysis>();
     AM.invalidate(F, PA);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    Changed |=
-        completeLoopPollDeletion(LI, DT, SE, Mode, DeferEmptyLoopDeletion);
+    Changed |= completeLoopPollDeletion(LI, DT, SE, Mode,
+                                        DeferEmptyLoopDeletion, Work);
   }
 
   Changed |= collapseRedundantPolls(
-      F, LI, DT, AM.getResult<TargetIRAnalysis>(F), NonLoopOnly);
+      F, LI, DT, AM.getResult<TargetIRAnalysis>(F), NonLoopOnly, Work);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

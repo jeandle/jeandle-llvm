@@ -413,8 +413,11 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
     auto &NewLI = AM.getResult<LoopAnalysis>(F);
     for (Loop *Top : NewLI)
       formLCSSARecursively(*Top, NewDT, &NewLI, nullptr);
-    // LCSSA may have inserted PHIs and changed operand-bundle uses.
-    AM.invalidate(F, PreservedAnalyses::none());
+    // LCSSA only inserts PHIs and rewrites uses. Keep the freshly rebuilt
+    // dominator tree and loop forest for the next candidate.
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    AM.invalidate(F, PA);
   }
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

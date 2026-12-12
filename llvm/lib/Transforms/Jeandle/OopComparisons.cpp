@@ -804,12 +804,21 @@ public:
       Cast->deleteValue();
   }
 
-  // Whether the function holds a comparison or a compared merge to rewrite.
-  static bool hasWork(const Function &F) {
+  static bool hasWork(const Function &F, bool ZeroBased) {
     for (const Instruction &I : instructions(F)) {
       if (isa<PHINode, SelectInst>(I)) {
-        if (isWideOopType(I.getType()) &&
-            any_of(I.users(), [](const User *U) { return isa<ICmpInst>(U); }))
+        if (!isWideOopType(I.getType()))
+          continue;
+        if (any_of(I.users(), [](const User *U) { return isa<ICmpInst>(U); }))
+          return true;
+        // A non-zero heap base also makes a guarded PHI profitable when
+        // its inputs are already compared in narrow form. Leave the proof
+        // of the guards and retirement of the decodes to narrowMerge.
+        if (!ZeroBased && isa<PHINode>(I) &&
+            any_of(I.operand_values(), [](const Value *V) {
+              auto *Cast = dyn_cast<AddrSpaceCastInst>(V);
+              return Cast && isOopCast(Cast->getSrcTy(), Cast->getDestTy());
+            }))
           return true;
         continue;
       }
@@ -933,7 +942,7 @@ PreservedAnalyses OopComparisons::run(Module &M, ModuleAnalysisManager &MAM) {
   auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
   bool Changed = false;
   for (Function &F : M) {
-    if (F.isDeclaration() || !OopComparisonFolder::hasWork(F))
+    if (F.isDeclaration() || !OopComparisonFolder::hasWork(F, ZeroBased))
       continue;
     OopComparisonFolder Folder(F, FAM.getResult<DominatorTreeAnalysis>(F),
                                FAM.getResult<LoopAnalysis>(F), ZeroBased);

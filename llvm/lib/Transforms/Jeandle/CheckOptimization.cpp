@@ -27,6 +27,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
@@ -81,6 +82,23 @@ static cl::opt<bool> CheckUnrollPolicy(
 static cl::opt<bool> LateCheckOptimization(
     "jeandle-late-check-optimization", cl::init(true), cl::Hidden,
     cl::desc("Revisit array checks after counted safepoint polls are removed"));
+
+jeandle::CheckGrowthBudget::CheckGrowthBudget(Function &F)
+    : F(F), Instructions(F.getInstructionCount()) {}
+
+bool jeandle::CheckGrowthBudget::fits(uint64_t AddedIR, uint64_t AddedState) {
+  if (Instructions + AddedIR > MaxInstructions)
+    return false;
+  if (!AddedState)
+    return true;
+  if (!State) {
+    State = 0;
+    for (Instruction &I : instructions(F))
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        *State += CB->getNumTotalBundleOperands();
+  }
+  return *State + AddedState <= MaxStateOperands;
+}
 
 bool llvm::isJavaCheckBranch(const BranchInst &BI) {
   if (!BI.isConditional() || isa<Constant>(BI.getCondition()))
@@ -142,7 +160,7 @@ bool llvm::foldProfiledLoopRangeChecks(Function &F,
                                        FunctionAnalysisManager &FAM,
                                        unsigned MaxTripCount) {
   if (!OptimizeChecks || !F.hasProfileData() ||
-      F.getInstructionCount() > 10000 ||
+      F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return false;
@@ -187,12 +205,13 @@ bool llvm::foldProfiledLoopRangeChecks(Function &F,
 PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
                                              FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || !CheckUnrollPolicy || F.isDeclaration() ||
-      F.getInstructionCount() > 10000 ||
+      F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
   auto &LI = FAM.getResult<LoopAnalysis>(F);
   ScalarEvolution *SE = nullptr;
+  jeandle::CheckGrowthBudget Growth(F);
   unsigned Visited = 0;
   for (Loop *L : LI.getLoopsInPreorder()) {
     if (++Visited > 128)
@@ -214,6 +233,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
       continue;
     bool ArrayAccess = false, LeafTraversal = true;
     unsigned Instructions = 0;
+    uint64_t StateOperands = 0;
     for (BasicBlock *BB : L->blocks())
       for (Instruction &I : *BB) {
         ++Instructions;
@@ -221,6 +241,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
         if (auto *Load = dyn_cast<LoadInst>(&I)) {
           LeafTraversal &= Load->isUnordered();
         } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+          StateOperands += CB->getNumTotalBundleOperands();
           auto *Callee = CB->getCalledFunction();
           LeafTraversal &= isa<CallInst>(CB) && Callee &&
                            Callee->getName() == "jeandle.safepoint_poll";
@@ -250,6 +271,9 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
       MDs.push_back(
           MDNode::get(C, MDString::get(C, "llvm.loop.unroll.runtime.disable")));
     } else {
+      if (!Growth.fits(Instructions, StateOperands))
+        continue;
+      Growth.charge(Instructions, StateOperands);
       Metadata *Count[] = {
           MDString::get(C, "llvm.loop.unroll.count"),
           ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), 2))};
@@ -454,7 +478,8 @@ void llvm::collectJavaCheckConditions(Function &F,
 
 PreservedAnalyses NullCheckElimination::run(Function &F,
                                             FunctionAnalysisManager &FAM) {
-  if (!OptimizeChecks || F.isDeclaration() || F.getInstructionCount() > 10000 ||
+  if (!OptimizeChecks || F.isDeclaration() ||
+      F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
@@ -979,6 +1004,7 @@ struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
     auto &AC = FAM.getResult<AssumptionAnalysis>(F);
     unsigned Budget = 128;
+    jeandle::CheckGrowthBudget Growth(F);
     bool Changed = false;
     for (Loop *L : LI.getLoopsInPreorder()) {
       if (!L->isInnermost() || !L->getParentLoop() ||
@@ -986,7 +1012,7 @@ struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
         continue;
       unsigned PeelCount = 0;
       bool Safe = true;
-      unsigned Cost = 0;
+      uint64_t Instructions = 0, StateOperands = 0;
       for (BasicBlock *BB : L->blocks()) {
         if (BB->isEHPad() || BB->hasAddressTaken() ||
             isa<IndirectBrInst, CallBrInst>(BB->getTerminator())) {
@@ -994,9 +1020,9 @@ struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
           break;
         }
         for (Instruction &I : *BB) {
-          ++Cost;
+          ++Instructions;
           if (auto *CB = dyn_cast<CallBase>(&I)) {
-            Cost += CB->getNumTotalBundleOperands();
+            StateOperands += CB->getNumTotalBundleOperands();
             Function *Callee = CB->getCalledFunction();
             if (Callee && Callee->getName() == "jeandle.arraylength" &&
                 CB->arg_size() == 1 && DT.dominates(BB, L->getLoopLatch())) {
@@ -1017,12 +1043,15 @@ struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
           Safe &= !I.mayWriteToMemory() && !I.getType()->isTokenTy();
         }
       }
-      if (!Safe || !PeelCount || Cost > Budget / PeelCount || !canPeel(L))
+      uint64_t Cost = Instructions + StateOperands;
+      if (!Safe || !PeelCount || Cost > Budget / PeelCount || !canPeel(L) ||
+          !Growth.fits(Instructions * PeelCount, StateOperands * PeelCount))
         continue;
       ValueToValueMapTy PeeledValues;
       if (peelLoop(L, PeelCount, false, &LI, &SE, DT, &AC, true,
                    PeeledValues)) {
         Budget -= Cost * PeelCount;
+        Growth.charge(Instructions * PeelCount, StateOperands * PeelCount);
         Changed = true;
       }
     }
@@ -1037,7 +1066,7 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     return PreservedAnalyses::all();
   if (Late) {
     if (!OptimizeChecks || !LateCheckOptimization ||
-        F.getInstructionCount() > 10000)
+        F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions)
       return PreservedAnalyses::all();
     bool HasArrayEvidence = any_of(F, [&](BasicBlock &BB) {
       auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
@@ -1055,19 +1084,30 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     if (!HasArrayEvidence)
       return PreservedAnalyses::all();
     auto &LI = FAM.getResult<LoopAnalysis>(F);
+    // Without an entry profile (including OSR), keep the canonicalization
+    // of batch bounds that exposes the inner trip count to the unroller.
+    bool Profiled = F.hasProfileData();
     bool HasLoopWork = false;
     for (BasicBlock &BB : F) {
       Loop *L = LI.getLoopFor(&BB);
       if (!L)
         continue;
       auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
-      HasLoopWork |=
-          !BI || (BI->isConditional() && (&BB != L->getLoopLatch() ||
-                                          !isa<ICmpInst>(BI->getCondition()) ||
-                                          isJavaCheckBranch(*BI)));
+      if (!BI) {
+        HasLoopWork = true;
+        break;
+      }
+      if (BI->isConditional()) {
+        bool LoopControl =
+            &BB == L->getLoopLatch() ||
+            (Profiled && &BB == L->getHeader() && L->getExitingBlock() == &BB);
+        HasLoopWork = !LoopControl || !isa<ICmpInst>(BI->getCondition()) ||
+                      isJavaCheckBranch(*BI);
+      }
       for (Instruction &I : BB)
         if (auto *CB = dyn_cast<CallBase>(&I)) {
-          if (isa<AssumeInst>(CB))
+          if (isa<AssumeInst>(CB) ||
+              (Profiled && isa<MinMaxIntrinsic, SaturatingInst>(CB)))
             continue;
           Function *Callee = CB->getCalledFunction();
           HasLoopWork |=
@@ -1076,9 +1116,9 @@ PreservedAnalyses CheckOptimization::run(Function &F,
       if (HasLoopWork)
         break;
     }
-    // An unchecked main with only a direct latch comparison needs no second
-    // check pipeline. Retain candidates with side exits, compound latches or
-    // other calls: poll removal can expose index as well as receiver facts.
+    // Strip mining adds a header exit and arithmetic to clamp the batch.
+    // Skip a second check pipeline for a profiled, unchecked main.
+    // Revisit side exits, compound tests and calls after poll removal.
     if (!HasLoopWork)
       return PreservedAnalyses::all();
   }
@@ -1142,7 +1182,8 @@ PreservedAnalyses CheckOptimization::run(Function &F,
   // scalar cleanup; LLVM's own loop profitability limits apply within this
   // additional method-size and guard-count budget.
   bool WithinBudget =
-      Guards <= 256 && F.getInstructionCount() - AnchorScaffolding <= 10000;
+      Guards <= 256 && F.getInstructionCount() - AnchorScaffolding <=
+                           jeandle::CheckGrowthBudget::MaxInstructions;
   if (OptimizeChecks && !WithinBudget) {
     FAM.getResult<OptimizationRemarkEmitterAnalysis>(F).emit([&]() {
       return OptimizationRemarkMissed("jeandle-check-optimization", "Budget",
@@ -1214,7 +1255,8 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     addCleanup(PM);
   }
   if (OptimizeChecks && HasLoops &&
-      F.getInstructionCount() - AnchorScaffolding <= 10000) {
+      F.getInstructionCount() - AnchorScaffolding <=
+          jeandle::CheckGrowthBudget::MaxInstructions) {
     PM.addPass(LoopSimplifyPass());
     PM.addPass(LCSSAPass());
     // Lowering and unswitching expose non-null loop entries that were still

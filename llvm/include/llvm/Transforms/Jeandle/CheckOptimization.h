@@ -14,8 +14,32 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/IR/PassManager.h"
+#include <optional>
 
 namespace llvm {
+
+namespace jeandle {
+/// Size limits shared by the Java check transforms. Start from the current
+/// function at each pass boundary so earlier clones and simplifications
+/// count toward the next decision. Charge bundle operands separately.
+class CheckGrowthBudget {
+  Function &F;
+  uint64_t Instructions;
+  std::optional<uint64_t> State;
+
+public:
+  static constexpr unsigned MaxInstructions = 10000;
+  static constexpr unsigned MaxStateOperands = 16384;
+
+  explicit CheckGrowthBudget(Function &F);
+  bool fits(uint64_t AddedIR, uint64_t AddedState);
+  void charge(uint64_t AddedIR, uint64_t AddedState) {
+    Instructions += AddedIR;
+    if (State)
+      *State += AddedState;
+  }
+};
+} // namespace jeandle
 
 class BranchInst;
 class Value;

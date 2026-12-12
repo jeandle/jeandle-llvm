@@ -30,10 +30,12 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
@@ -87,6 +89,7 @@ struct VersionPlan {
   ICmpInst::Predicate Predicate;
   bool UsesTripCount;
   unsigned CloneCost;
+  unsigned StateOperands;
   SmallVector<RangeCheck, 4> Checks;
   SmallVector<CheckCondition, 4> Conditions;
   SmallVector<BasicBlock *, 8> Exits;
@@ -644,12 +647,12 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   if (L->getLoopLatch()->getTerminator()->getMetadata(
           "loop_constrainer.loop.clone"))
     return std::nullopt;
-  unsigned Size = 0;
+  unsigned Size = 0, StateOperands = 0;
   for (BasicBlock *BB : L->blocks()) {
     if (BB->isEHPad() || BB->hasAddressTaken())
       return std::nullopt;
     for (Instruction &I : *BB) {
-      if (++Size > 200 || isa<IndirectBrInst, CallBrInst>(I) ||
+      if (++Size + StateOperands > 200 || isa<IndirectBrInst, CallBrInst>(I) ||
           I.getType()->isTokenTy())
         return Miss("LoopBudget",
                     "loop size or instruction shape prevents versioning");
@@ -657,8 +660,9 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
         if (CB->cannotDuplicate() || CB->isConvergent())
           return std::nullopt;
         // Frame-state operands are copied and remapped along with the call.
-        if (auto Deopt = CB->getOperandBundle(LLVMContext::OB_deopt))
-          Size += Deopt->Inputs.size();
+        StateOperands += CB->getNumTotalBundleOperands();
+        if (StateOperands > 200 - Size)
+          return Miss("LoopBudget", "loop state exceeds the clone budget");
       }
     }
   }
@@ -719,8 +723,18 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
       !L->isLoopInvariant(Limit) || Init->getType() != Limit->getType() ||
       !isDefinedAt(Init, At, AC, DT) || !isDefinedAt(Limit, At, AC, DT))
     return std::nullopt;
-  VersionPlan Plan{L,    IV, Init, Limit, *Step, Pred, UsesTripCount,
-                   Size, {}, {},   {}};
+  VersionPlan Plan{L,
+                   IV,
+                   Init,
+                   Limit,
+                   *Step,
+                   Pred,
+                   UsesTripCount,
+                   Size + StateOperands,
+                   StateOperands,
+                   {},
+                   {},
+                   {}};
   SCEVExpander Expander(SE, "affine");
   for (BasicBlock *BB : L->blocks()) {
     auto *Check = dyn_cast<BranchInst>(BB->getTerminator());
@@ -833,16 +847,65 @@ void removeProvedConditions(const VersionPlan &Plan) {
 
 constexpr unsigned UnprofiledGuardTrips = 10;
 
-// Side exits can make an exact trip count unavailable. Even a hot latch
-// estimate cannot amortize the guard beyond the proven maximum trip count.
-unsigned estimateGuardTrips(Loop *L, ScalarEvolution &SE, unsigned Fallback) {
-  auto Estimate = getLoopEstimatedTripCount(L);
-  if (!Estimate)
+struct GuardProfile {
+  const BlockFrequencyInfo *BFI = nullptr;
+  uint64_t Entries = 0;
+  // Probability of leaving via a check per loop invocation, not per visit.
+  BranchProbability Failure = BranchProbability::getZero();
+
+  unsigned trips(Loop *L, ScalarEvolution &SE, unsigned Fallback) const {
     if (unsigned Exact = SE.getSmallConstantTripCount(L))
-      Estimate = Exact;
-  unsigned Trips = Estimate.value_or(Fallback);
-  unsigned Max = SE.getSmallConstantMaxTripCount(L);
-  return Max ? std::min(Trips, Max) : Trips;
+      return Exact;
+    unsigned Trips = getLoopEstimatedTripCount(L).value_or(Fallback);
+    if (Entries) {
+      uint64_t Header = BFI->getBlockFreq(L->getHeader()).getFrequency();
+      Trips = std::clamp<uint64_t>(divideNearest(Header, Entries), 1, UINT_MAX);
+    }
+    unsigned Max = SE.getSmallConstantMaxTripCount(L);
+    return Max ? std::min(Trips, Max) : Trips;
+  }
+};
+
+GuardProfile getGuardProfile(const VersionPlan &Plan, DominatorTree &DT,
+                             FunctionAnalysisManager &FAM) {
+  Loop *L = Plan.L;
+  BasicBlock *Latch = L->getLoopLatch();
+  SmallVector<BasicBlock *, 4> Exiting;
+  L->getExitingBlocks(Exiting);
+  // Without weights for every exit, BFI can assign a heuristic probability
+  // to an unprofiled handler. Keep the latch estimate in that case.
+  bool Profiled = all_of(Exiting, [](BasicBlock *BB) {
+    uint64_t T, F;
+    auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
+    return BI && BI->isConditional() && extractBranchWeights(*BI, T, F) &&
+           (T || F);
+  });
+  bool Conditional = any_of(Plan.Conditions, [&](const CheckCondition &C) {
+    return !DT.dominates(C.Branch->getParent(), Latch);
+  });
+  GuardProfile Profile;
+  if (!Profiled && !Conditional)
+    return Profile;
+  auto &BFI = FAM.getResult<BlockFrequencyAnalysis>(*Latch->getParent());
+  Profile.BFI = &BFI;
+  if (!Profiled)
+    return Profile;
+  Profile.Entries = BFI.getBlockFreq(L->getLoopPreheader()).getFrequency();
+  if (!Profile.Entries)
+    return Profile;
+  // The failure edges are mutually exclusive within an invocation. Weight
+  // each by how often its check executes, including conditional checks.
+  for (const CheckCondition &C : Plan.Conditions) {
+    uint64_t T, F;
+    if (!extractBranchWeights(*C.Branch, T, F))
+      continue;
+    auto Exit = BranchProbability::getBranchProbability(
+        L->contains(C.Branch->getSuccessor(0)) ? F : T, T + F);
+    uint64_t Visits = BFI.getBlockFreq(C.Branch->getParent()).getFrequency();
+    Profile.Failure += BranchProbability::getBranchProbability(
+        std::min(Exit.scale(Visits), Profile.Entries), Profile.Entries);
+  }
+  return Profile;
 }
 
 // A checked exception handler can be a frequent exit. For a unit controller
@@ -850,13 +913,13 @@ unsigned estimateGuardTrips(Loop *L, ScalarEvolution &SE, unsigned Fallback) {
 // complete trip range would fail. The post loop resumes all original PHIs.
 bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
                            DominatorTree &DT, LoopInfo &LI,
-                           unsigned &CloneBudget) {
+                           const GuardProfile &Profile,
+                           TargetTransformInfo &TTI, unsigned &CloneBudget) {
   Loop *L = Plan.L;
   if (Plan.UsesTripCount || !Plan.IV->getType()->isIntegerTy(32) ||
       !match(Plan.Init, m_Zero()) || !Plan.Step.isOne() ||
       (Plan.Predicate != ICmpInst::ICMP_SLT &&
        Plan.Predicate != ICmpInst::ICMP_ULT) ||
-      Plan.CloneCost > CloneBudget ||
       Plan.IV->getIncomingValueForBlock(L->getLoopPreheader()) != Plan.Init ||
       !SE.isLoopEntryGuardedByCond(L, Plan.Predicate, SE.getSCEV(Plan.Init),
                                    SE.getSCEV(Plan.Limit)))
@@ -883,9 +946,26 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
   // form this prefix with trip-count evidence. Full-loop versioning can still
   // price its division-free endpoint guard using the conservative estimate.
   unsigned Fallback = isa<ConstantInt>(Scale) ? UnprofiledGuardTrips : 0;
-  unsigned Trips = estimateGuardTrips(L, SE, Fallback);
+  unsigned Trips = Profile.trips(L, SE, Fallback);
   if (!Trips || Trips < MinVersionedTripCount)
     return false;
+
+  // When the whole range normally succeeds, prefer division-free endpoint
+  // guards. The prefix can additionally save checks on failing invocations.
+  if (!isa<ConstantInt>(Scale) && Profile.Entries) {
+    constexpr auto Kind = TargetTransformInfo::TCK_RecipThroughput;
+    auto Division =
+        TTI.getArithmeticInstrCost(Instruction::UDiv, Scale->getType(), Kind);
+    InstructionCost ExtraSavings = 0;
+    for (const CheckCondition &C : Plan.Conditions)
+      ExtraSavings += TTI.getInstructionCost(C.Branch, Kind);
+    for (const RangeCheck &Check : Plan.Checks)
+      ExtraSavings += TTI.getInstructionCost(Check.Condition, Kind);
+    ExtraSavings *= Profile.Failure.scale(Trips);
+    if (!Division.isValid() || !ExtraSavings.isValid() ||
+        ExtraSavings <= Division)
+      return false;
+  }
 
   unsigned MaxOffset = 0;
   for (const RangeCheck &Check : Plan.Checks) {
@@ -986,8 +1066,8 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
 
 bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
                   LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
-                  OptimizationRemarkEmitter &ORE, const BlockFrequencyInfo *BFI,
-                  unsigned &CloneBudget) {
+                  OptimizationRemarkEmitter &ORE, const GuardProfile &Profile,
+                  bool CanClone, unsigned &CloneBudget) {
   Loop *L = Plan.L;
   BasicBlock *CheckBB = L->getLoopPreheader();
   Instruction *At = CheckBB->getTerminator();
@@ -1150,12 +1230,12 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     removeProvedConditions(Plan);
     return true;
   }
-  if (Plan.CloneCost > CloneBudget) {
+  if (!CanClone) {
     emitMissed(ORE, L, "CloneBudget", "function clone budget exceeded");
     return false;
   }
   {
-    unsigned TripCount = estimateGuardTrips(L, SE, UnprofiledGuardTrips);
+    unsigned TripCount = Profile.trips(L, SE, UnprofiledGuardTrips);
     constexpr auto Kind = TargetTransformInfo::TCK_RecipThroughput;
     InstructionCost EntryCost = TTI.getCFInstrCost(Instruction::Br, Kind);
     SmallPtrSet<Instruction *, 32> EntryNodes;
@@ -1198,7 +1278,15 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     InstructionCost Savings = 0;
     auto CountSaving = [&](Instruction *I) {
       uint64_t Visits = TripCount;
-      if (BFI) {
+      const auto *BFI = Profile.BFI;
+      if (Profile.Entries) {
+        uint64_t Frequency = BFI->getBlockFreq(I->getParent()).getFrequency();
+        // A failed endpoint guard executes the original checked loop. Apply
+        // the discount before rounding so a rare failure does not cost an
+        // entire iteration of a short loop.
+        uint64_t Fast = Profile.Failure.getCompl().scale(Frequency);
+        Visits = std::min(Visits, divideNearest(Fast, Profile.Entries));
+      } else if (BFI) {
         auto Frequency = BFI->getBlockFreq(I->getParent()).getFrequency();
         auto Header = BFI->getBlockFreq(L->getHeader()).getFrequency();
         Visits = Header ? BranchProbability::getBranchProbability(
@@ -1302,7 +1390,7 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
 PreservedAnalyses AffineCheckVersioning::run(Function &F,
                                              FunctionAnalysisManager &FAM) {
   if (!EnableAffineVersioning || F.isDeclaration() ||
-      F.getInstructionCount() > 10000 ||
+      F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
@@ -1326,18 +1414,22 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
     auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
     auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
     bool Versioned = false;
+    jeandle::CheckGrowthBudget Growth(F);
     SmallVector<Loop *, 8> Loops = LI.getLoopsInPreorder();
     for (Loop *L : reverse(Loops)) {
       auto Plan = planVersion(L, SE, DT, AC, ORE, CloneBudget);
       if (!Plan)
         continue;
-      const BlockFrequencyInfo *BFI = nullptr;
-      if (any_of(Plan->Conditions, [&](const CheckCondition &C) {
-            return !DT.dominates(C.Branch->getParent(), L->getLoopLatch());
-          }))
-        BFI = &FAM.getResult<BlockFrequencyAnalysis>(F);
-      if (!constrainAffinePrefix(*Plan, SE, DT, LI, CloneBudget) &&
-          !applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE, BFI, CloneBudget))
+      // Reserve the body and exit PHIs plus entry and dispatch plumbing.
+      // Still let a constant endpoint proof remove checks without cloning.
+      bool CanClone = Plan->CloneCost <= CloneBudget &&
+                      Growth.fits(Plan->CloneCost - Plan->StateOperands + 64,
+                                  Plan->StateOperands);
+      GuardProfile Profile = getGuardProfile(*Plan, DT, FAM);
+      if ((!CanClone || !constrainAffinePrefix(*Plan, SE, DT, LI, Profile, TTI,
+                                               CloneBudget)) &&
+          !applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE, Profile, CanClone,
+                        CloneBudget))
         continue;
       // All loop/SCEV/MemorySSA caches must be refreshed before planning a
       // different source loop. No analysis from this iteration is read again.

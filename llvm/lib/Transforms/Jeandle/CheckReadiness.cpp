@@ -23,6 +23,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -286,6 +287,13 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
   if (Condition && isJavaCheckBranch(*BI))
     return {"Fail", isa<ICmpInst>(Condition) ? "in-loop-check"
                                              : "latch-check-conjunction"};
+  // A rebuilt latch can lose its branch marker while the comparison
+  // survives. Proving the current access safe says nothing about a check
+  // on the next iteration, even if recovery obscures the failure edge.
+  if (auto *Cmp = dyn_cast_or_null<ICmpInst>(Condition))
+    if (Cmp->getMetadata(jeandle::Metadata::RangeCheck) ||
+        Cmp->getMetadata(jeandle::Metadata::NullCheck))
+      return {"Unknown", "check-provenance-unknown"};
   // Length-dependent control can be either a Java business condition or a
   // surviving check. A dependency alone does not identify an exception edge.
   if (Condition && !isa<ICmpInst>(Condition))

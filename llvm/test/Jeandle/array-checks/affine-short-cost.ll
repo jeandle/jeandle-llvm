@@ -22,7 +22,7 @@ loop:
   %i = phi i32 [ 0, %preheader ], [ %next, %body ]
   %index = add i32 %i, %offset
   %ok = icmp ult i32 %index, %length
-  br i1 %ok, label %body, label %fail
+  br i1 %ok, label %body, label %fail, !prof !2
 body:
   %observed = sext i32 %index to i64
   call void @effect(i64 %observed)
@@ -94,6 +94,8 @@ exit:
 
 !0 = !{!"branch_weights", i32 7, i32 1}
 !1 = !{!"branch_weights", i32 1, i32 1}
+; An almost never taken check exit must not round eight visits down twice.
+!2 = !{!"branch_weights", i32 1048575, i32 1}
 !java-method-compilation = !{}
 
 ; The SCEV upper bound of two trips applies even without a latch profile.
