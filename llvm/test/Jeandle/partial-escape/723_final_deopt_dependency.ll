@@ -1,25 +1,23 @@
 ; RUN: opt -S -verify-each \
 ; RUN:   -passes="require<partial-escape-analysis>,partial-escape-transform" \
-; RUN:   -jeandle-vm-callback-log=%S/Inputs/231_value_based_check_value_based.cblog \
 ; RUN:   %s | FileCheck %s
 ; RUN: opt -disable-output \
 ; RUN:   -passes="require<partial-escape-analysis>" -jeandle-trace-pea \
 ; RUN:   -jeandle-dump-pea-stats \
-; RUN:   -jeandle-vm-callback-log=%S/Inputs/231_value_based_check_value_based.cblog \
 ; RUN:   %s 2>&1 | FileCheck %s --check-prefix=ATTEMPT \
 ; RUN:     --implicit-check-not='PEA stats @final_deopt_dependency: NeverEscapes=1 PartiallyEscapes=0 AlwaysEscapes=1' \
 ; RUN:     --implicit-check-not='PEA stats @final_deopt_ssa_shapes: NeverEscapes=1 PartiallyEscapes=0 AlwaysEscapes=1'
 
 ; The equality initially folds to false and hides both allocation operands
-; behind a scalar alias.  The later value-based check makes %a ineligible, so
+; behind a scalar alias.  The unmatched monitorexit makes %a ineligible, so
 ; commit drops the equality replacement owned by %a.  The surviving deopt root
 ; therefore depends on %b, whose allocation must not be eliminated.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1
-    @jeandle.check_if_value_based(ptr addrspace(1))
+@held_monitor = external global ptr addrspace(1)
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @safepoint()
-declare void @observe(i1)
 declare ptr addrspace(1)
     @llvm.launder.invariant.group.p1(ptr addrspace(1))
 declare i32 @__gxx_personality_v0(...)
@@ -42,9 +40,10 @@ body:
   %same = icmp eq ptr addrspace(1) %a, %b
   call void @safepoint()
       [ "deopt"(i32 99, i32 99, i64 10, i1 %same) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %a)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
   ret void
 
 unwind:
@@ -120,9 +119,10 @@ merge:
   call void @safepoint()
       [ "deopt"(i32 99, i32 99, i64 12,
                   ptr addrspace(1) %with.constant.expr) ]
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %a)
-  call void @observe(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
   ret void
 
 unwind:

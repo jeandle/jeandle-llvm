@@ -690,9 +690,16 @@ public:
   // a module-level GlobalVariable during analysis, so it defers to the
   // transform. -1 means "use Replacement as-is" (the normal path).
   int OopHandleId = -1;
-  // Defer the Klass-only subtype call until transform; analysis must not add
-  // IR uses to the module. The target check supplies the dynamic super Klass.
-  uintptr_t KlassSubtype = 0;
+  // Build a leaf predicate with (constant Klass, original operand) at the
+  // original check. Keep analysis from introducing speculative IR uses.
+  Function *KlassPredicate = nullptr;
+  uintptr_t ConstantKlass = 0;
+  unsigned DynamicOperand = 0;
+  // A validated arraycopy publishes these element-sized stores to real memory
+  // only when the source-owned replacement survives commit.
+  bool CopyDestIsPrivate = false;
+  int64_t CopyDestOffset = 0;
+  SmallVector<WeakTrackingVH, 0> CopyElements;
 
   Kind getKind() const override { return Kind::ReplaceCall; }
   static bool classof(const Effect *E) {

@@ -1,17 +1,11 @@
 ; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/231_value_based_check_value_based.cblog %s | FileCheck %s
 
-; Virtual receiver of jeandle.check_if_value_based whose exact klass
-; (7777) IS a value-based class. foldCheckIfValueBased queries
-; IsValueBased(7777) = true and forces materialization — Eligible[ID]=false
-; discards every PEA effect for the virtual, so the original allocation and
-; the runtime check call survive in IR (the check operates on a real oop,
-; preserving HotSpot's DiagnoseSyncOnValueBasedClasses warning semantics).
-; Note: the @sink prevents trivial DCE of the check result so the call
-; itself remains visible to FileCheck after PEA.
+; Querying the diagnostic bit does not by itself require an oop.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
 declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
 declare void @sink(i1)
+declare void @diagnose(ptr addrspace(1))
 
 declare i32 @__gxx_personality_v0(...)
 
@@ -29,11 +23,29 @@ u:
   resume i64 %lp
 }
 
-; The virtual is force-materialized: both the alloc and the check survive,
-; and the check operates on the materialized oop (not folded to a constant).
 ; CHECK-LABEL: define void @test_value_based_is_vb
-; CHECK: %[[O:[A-Za-z0-9._]+]] = invoke hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 7777 to ptr), i32 16, i1 false)
-; CHECK: %[[R:[A-Za-z0-9._]+]] = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %[[O]])
-; CHECK: call void @sink(i1 %[[R]])
+; CHECK-NOT: jeandle.new_instance
+; CHECK-NOT: jeandle.check_if_value_based
+; CHECK: call void @sink(i1 true)
+
+define void @diagnostic_receiver(i32 %x) gc "hotspotgc" {
+entry:
+  %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 7777 to ptr), i32 24, i1 false)
+  %field = getelementptr i8, ptr addrspace(1) %o, i64 16
+  store atomic i32 %x, ptr addrspace(1) %field unordered, align 4
+  %check = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %o)
+  br i1 %check, label %slow, label %end
+slow:
+  call void @diagnose(ptr addrspace(1) %o)
+  br label %end
+end:
+  ret void
+}
+
+; CHECK-LABEL: define void @diagnostic_receiver
+; CHECK: %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance
+; CHECK-NOT: jeandle.check_if_value_based
+; CHECK: store atomic i32 %x
+; CHECK: call void @diagnose(ptr addrspace(1) %o)
 
 !java-method-compilation = !{}

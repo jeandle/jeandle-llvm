@@ -1,7 +1,7 @@
 ; RUN: opt -S -passes=java-op-length-folding -verify-each %s | FileCheck %s
 
-; No fold: loop-carried phi where the back-edge allocation has a different
-; length, and cycles containing an opaque source (function argument, load).
+; A different known backedge length can be carried by a scalar PHI.
+; Cycles with an opaque source (argument or load) retain the query.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc i32 @jeandle.arraylength(ptr addrspace(1) readonly)
@@ -73,7 +73,8 @@ u:
 }
 
 ; CHECK-LABEL: define i32 @test_loop_phi_diff_length
-; CHECK: %len = call hotspotcc i32 @jeandle.arraylength
+; CHECK: %[[LEN:.*]] = phi i32 [ 10, %preheader ], [ 20, %latch2 ]
+; CHECK: ret i32 %[[LEN]]
 
 ; CHECK-LABEL: define i32 @test_cycle_with_argument
 ; CHECK: %len = call hotspotcc i32 @jeandle.arraylength

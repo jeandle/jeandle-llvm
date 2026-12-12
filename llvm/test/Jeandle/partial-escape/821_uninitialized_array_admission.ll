@@ -92,8 +92,26 @@ unwind:
 
 ; CHECK-LABEL: define i32 @initialized_by_copy(
 ; CHECK: %dest = {{(call|invoke)}} hotspotcc ptr addrspace(1) @jeandle.new_array({{.*}}i1 true, i1 false)
-; CHECK: %src = {{(call|invoke)}} hotspotcc ptr addrspace(1) @jeandle.new_array({{.*}}i1 false, i1 false)
-; CHECK: {{(call|invoke)}} void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dest, i64 0, i64 8
+; The virtual source is zero initialized. Every destination element must
+; receive its zero before the observer can read the retained uninitialized array.
+; CHECK-NOT: @jeandle.new_array
+; CHECK-NOT: @jeandle.copy
+; CHECK: %[[P0:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 16
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P0]] unordered, align 4
+; CHECK: %[[P1:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 20
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P1]] unordered, align 4
+; CHECK: %[[P2:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 24
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P2]] unordered, align 4
+; CHECK: %[[P3:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 28
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P3]] unordered, align 4
+; CHECK: %[[P4:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 32
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P4]] unordered, align 4
+; CHECK: %[[P5:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 36
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P5]] unordered, align 4
+; CHECK: %[[P6:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 40
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P6]] unordered, align 4
+; CHECK: %[[P7:.*]] = getelementptr inbounds{{( nuw)?}} i8, ptr addrspace(1) %dest, i64 44
+; CHECK-NEXT: store atomic i32 0, ptr addrspace(1) %[[P7]] unordered, align 4
 ; CHECK: call i32 @observe(ptr addrspace(1) %dest)
 define i32 @initialized_by_copy() gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:

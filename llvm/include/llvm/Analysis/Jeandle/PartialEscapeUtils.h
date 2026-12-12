@@ -344,6 +344,9 @@ bool copyParsedDeoptBundleInputs(const ParsedDeoptBundle &Bundle,
 // CallInst, InvokeInst, and any subclass of CallBase. Returns false on inline
 // asm, indirect calls, or NULL Function.
 bool isJeandleCallNamed(const CallBase *CB, StringRef Name);
+/// The pointer forwarded unchanged by an identity JavaOp or LLVM intrinsic.
+Value *getIdentityCallOperand(const CallBase *CB);
+
 bool isJeandleNewInstance(const CallBase *CB);
 bool isJeandleNewArray(const CallBase *CB);
 bool isJeandleAllocation(const CallBase *CB); // either of the above

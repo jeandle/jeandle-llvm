@@ -4,8 +4,8 @@
 ; RUN:   %s | FileCheck %s
 
 ; A concrete-source copy fold overwrites a previously folded destination
-; store, and the destination later turns ineligible (the value-based-class
-; check on its klass must observe a real oop). The pre-copy store is DEAD
+; store, and the destination later turns ineligible at a mixed PHI carrying
+; a variable-offset address into the destination. The pre-copy store is DEAD
 ; under the revived copy — the restored call rewrites the whole window — so
 ; the fold must clear the store's reaching-def entry when it takes over the
 ; slot. Otherwise markIneligible observes the stale definition and commit
@@ -16,7 +16,6 @@
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
 declare void @sink_i1(i1)
 declare void @sink(ptr addrspace(1))
 declare void @jeandle.copy(ptr addrspace(1), i64, ptr addrspace(1), i64, i64, ptr, ptr, i64, i64)
@@ -25,7 +24,7 @@ declare i32 @__gxx_personality_v0(...)
 @instanceOopDesc.base_offset_in_bytes = constant i64 16
 
 define i32 @copy_fold_drop_dead_reaching_def(
-    ptr addrspace(1) "java-klass"="12345" %src)
+    ptr addrspace(1) "java-klass"="12345" %src, i64 %index)
     gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %dest = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(
@@ -39,12 +38,16 @@ do_copy:
   call void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dest, i64 0, i64 2,
                           ptr null, ptr null, i64 2, i64 2)
       #0 [ "deopt"(i32 99, i32 99, i64 12, ptr addrspace(1) null) ]
-  br label %value_based
-value_based:
-  ; The destination's klass is value-based: the runtime warning must observe
-  ; a real oop, so the destination drops to ineligible and the copy fold is
-  ; revived.
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dest)
+  br label %address_choice
+address_choice:
+  %odd = icmp ne i64 %index, 0
+  br i1 %odd, label %derived, label %merge
+derived:
+  %derived_ptr = getelementptr i8, ptr addrspace(1) %dest, i64 %index
+  br label %merge
+merge:
+  %address = phi ptr addrspace(1) [null, %address_choice], [%derived_ptr, %derived]
+  %vb = icmp eq ptr addrspace(1) %address, null
   call void @sink_i1(i1 %vb)
   br label %read
 read:
@@ -60,13 +63,13 @@ u:
   resume i64 %lp
 }
 
-; The virtual-to-virtual instance-clone variant of the same drop: the value
-; based check on the CLONE destination invalidates the fold, the surviving
+; The virtual-to-virtual instance-clone variant of the same drop: the derived
+; address PHI on the clone destination invalidates the fold, the surviving
 ; use audit retires the source allocation, and the retried attempt re-folds
 ; the copy through the concrete-source path. The stale pre-clone store must
 ; stay dead in the retry as well: the re-fold clears its reaching-def entry
 ; again, so no attempt ever revives it.
-define i32 @v2v_drop_dead_reaching_def() gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i32 @v2v_drop_dead_reaching_def(i64 %index) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %other = invoke hotspotcc ptr addrspace(1) @jeandle.new_instance(
             ptr inttoptr (i64 30002 to ptr), i32 16, i1 false)
@@ -93,9 +96,16 @@ do_clone:
   call void @jeandle.copy(ptr addrspace(1) %src, i64 16, ptr addrspace(1) %dst, i64 16,
                           i64 2, ptr null, ptr null, i64 32, i64 32)
       #1 [ "deopt"(i32 99, i32 99, i64 12, ptr addrspace(1) null) ]
-  br label %value_based
-value_based:
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dst)
+  br label %address_choice
+address_choice:
+  %odd = icmp ne i64 %index, 0
+  br i1 %odd, label %derived, label %merge
+derived:
+  %derived_ptr = getelementptr i8, ptr addrspace(1) %dst, i64 %index
+  br label %merge
+merge:
+  %address = phi ptr addrspace(1) [null, %address_choice], [%derived_ptr, %derived]
+  %vb = icmp eq ptr addrspace(1) %address, null
   call void @sink_i1(i1 %vb)
   br label %read
 read:
@@ -112,7 +122,7 @@ u:
 
 
 ; The destination went ineligible: the allocation and the copy call stay
-; real, and the value-based check operates on the real object.
+; real, and the escaping address remains available.
 ; CHECK-LABEL: define i32 @copy_fold_drop_dead_reaching_def
 ; CHECK: %dest = invoke hotspotcc ptr addrspace(1) @jeandle.new_array
 ; The pre-copy store is dead under the revived copy and must not come back:
@@ -120,7 +130,7 @@ u:
 ; eliminated instead of restoring a keep-real survivor.
 ; CHECK-NOT: store atomic
 ; CHECK: call void @jeandle.copy
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dest)
+; CHECK: %address = phi
 ; The post-drop reads are real loads of the revived copy's output.
 ; CHECK: load atomic i32, ptr addrspace(1)
 ; CHECK: load atomic i32, ptr addrspace(1)
@@ -137,14 +147,14 @@ u:
 ; CHECK: %dst = invoke hotspotcc ptr addrspace(1) @jeandle.new_instance
 ; CHECK-NOT: store atomic i32 99
 ; CHECK: call void @jeandle.copy
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dst)
+; CHECK: %address = phi
 ; CHECK: ret i32
 
 ; A same-array overlapping copy whose array later turns ineligible: the
 ; revived call READS the pre-copy values of the source window, so the
 ; intersection's stores must come back (only the destination-only slot's
 ; store stays dead).
-define i32 @selfoverlap_drop_reaching_defs() gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i32 @selfoverlap_drop_reaching_defs(i64 %index) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %a = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(
             ptr inttoptr (i64 12345 to ptr), i32 4, i32 32, i32 16, i32 1048576, i1 false, i1 false)
@@ -165,9 +175,16 @@ do_copy:
   invoke void @jeandle.copy(ptr addrspace(1) %a, i64 1, ptr addrspace(1) %a, i64 0, i64 3,
                             ptr null, ptr null, i64 4, i64 4)
       #0 [ "deopt"(i32 99, i32 99, i64 12, ptr addrspace(1) null) ]
-      to label %value_based unwind label %u
-value_based:
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %a)
+      to label %address_choice unwind label %u
+address_choice:
+  %odd = icmp ne i64 %index, 0
+  br i1 %odd, label %derived, label %merge
+derived:
+  %derived_ptr = getelementptr i8, ptr addrspace(1) %a, i64 %index
+  br label %merge
+merge:
+  %address = phi ptr addrspace(1) [null, %address_choice], [%derived_ptr, %derived]
+  %vb = icmp eq ptr addrspace(1) %address, null
   call void @sink_i1(i1 %vb)
   br label %read
 read:
@@ -188,7 +205,7 @@ u:
 ; call reads the source's memory before the source's later materialization
 ; replays it, so the fold must keep the source's stores restorable at their
 ; original positions.
-define i32 @v2v_late_src_escape_drop() gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i32 @v2v_late_src_escape_drop(i64 %index) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %src = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(
             ptr inttoptr (i64 12345 to ptr), i32 2, i32 24, i32 16, i32 1048576, i1 false, i1 false)
@@ -203,10 +220,17 @@ do_copy:
   invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dst, i64 0, i64 2,
                             ptr null, ptr null, i64 2, i64 2)
       #0 [ "deopt"(i32 99, i32 99, i64 12, ptr addrspace(1) null) ]
-      to label %value_based unwind label %u
-value_based:
+      to label %address_choice unwind label %u
+address_choice:
   ; The destination turns ineligible: the copy call revives and reads %src.
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dst)
+  %odd = icmp ne i64 %index, 0
+  br i1 %odd, label %derived, label %merge
+derived:
+  %derived_ptr = getelementptr i8, ptr addrspace(1) %dst, i64 %index
+  br label %merge
+merge:
+  %address = phi ptr addrspace(1) [null, %address_choice], [%derived_ptr, %derived]
+  %vb = icmp eq ptr addrspace(1) %address, null
   call void @sink_i1(i1 %vb)
   br label %late_escape
 late_escape:
@@ -228,7 +252,7 @@ u:
 ; fold (before the kill), so when the drop keeps the source real BOTH
 ; stores come back at their original positions and the revived call reads
 ; the pre-copy value.
-define i32 @v2v_postcopy_store_drop() gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i32 @v2v_postcopy_store_drop(i64 %index) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %src = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(
             ptr inttoptr (i64 12345 to ptr), i32 2, i32 24, i32 16, i32 1048576, i1 false, i1 false)
@@ -247,9 +271,16 @@ do_copy:
 post_store:
   %sx2 = getelementptr inbounds i8, ptr addrspace(1) %src, i64 16
   store atomic i32 42, ptr addrspace(1) %sx2 unordered, align 4
-  br label %value_based
-value_based:
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dst)
+  br label %address_choice
+address_choice:
+  %odd = icmp ne i64 %index, 0
+  br i1 %odd, label %derived, label %merge
+derived:
+  %derived_ptr = getelementptr i8, ptr addrspace(1) %dst, i64 %index
+  br label %merge
+merge:
+  %address = phi ptr addrspace(1) [null, %address_choice], [%derived_ptr, %derived]
+  %vb = icmp eq ptr addrspace(1) %address, null
   call void @sink_i1(i1 %vb)
   br label %read
 read:
@@ -265,7 +296,7 @@ u:
 ; intersection slot kills the kept entry. The fold observed the source
 ; window before the kill, so the intersection store survives alongside the
 ; killing store.
-define i32 @selfoverlap_postcopy_store_drop() gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i32 @selfoverlap_postcopy_store_drop(i64 %index) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
   %a = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(
             ptr inttoptr (i64 12345 to ptr), i32 4, i32 32, i32 16, i32 1048576, i1 false, i1 false)
@@ -287,9 +318,16 @@ do_copy:
       to label %post_store unwind label %u
 post_store:
   store atomic i32 9, ptr addrspace(1) %p2 unordered, align 4
-  br label %value_based
-value_based:
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %a)
+  br label %address_choice
+address_choice:
+  %odd = icmp ne i64 %index, 0
+  br i1 %odd, label %derived, label %merge
+derived:
+  %derived_ptr = getelementptr i8, ptr addrspace(1) %a, i64 %index
+  br label %merge
+merge:
+  %address = phi ptr addrspace(1) [null, %address_choice], [%derived_ptr, %derived]
+  %vb = icmp eq ptr addrspace(1) %address, null
   call void @sink_i1(i1 %vb)
   br label %read
 read:
@@ -315,7 +353,7 @@ attributes #1 = { "jeandle.copy.kind"="clone-instance" "jeandle.copy.tightly-cou
 ; CHECK: store atomic i32 3, ptr addrspace(1)
 ; CHECK: store atomic i32 4, ptr addrspace(1)
 ; CHECK: invoke void @jeandle.copy(ptr addrspace(1) %a, i64 1, ptr addrspace(1) %a, i64 0, i64 3
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %a)
+; CHECK: %address = phi
 ; CHECK: ret i32
 
 ; The source's store 7 is restored at its original position (before the
@@ -326,7 +364,7 @@ attributes #1 = { "jeandle.copy.kind"="clone-instance" "jeandle.copy.tightly-cou
 ; CHECK: store atomic i32 7, ptr addrspace(1) %sx
 ; CHECK: %dst = invoke hotspotcc ptr addrspace(1) @jeandle.new_array
 ; CHECK: invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dst, i64 0, i64 2
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dst)
+; CHECK: %address = phi
 ; CHECK: call void @sink(ptr addrspace(1) %src)
 ; CHECK: ret i32
 
@@ -338,7 +376,7 @@ attributes #1 = { "jeandle.copy.kind"="clone-instance" "jeandle.copy.tightly-cou
 ; CHECK: store atomic i32 7, ptr addrspace(1)
 ; CHECK: invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dst, i64 0, i64 2
 ; CHECK: store atomic i32 42, ptr addrspace(1)
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %dst)
+; CHECK: %address = phi
 ; CHECK: ret i32
 
 ; The intersection store 2 survives the killing store 9; the

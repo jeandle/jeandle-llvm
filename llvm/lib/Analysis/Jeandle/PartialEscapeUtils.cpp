@@ -165,6 +165,30 @@ bool isJeandleCallNamed(const CallBase *CB, StringRef Name) {
   return F->getName() == Name;
 }
 
+Value *getIdentityCallOperand(const CallBase *CB) {
+  if (const auto *II = dyn_cast_or_null<IntrinsicInst>(CB)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::launder_invariant_group:
+    case Intrinsic::strip_invariant_group:
+    case Intrinsic::ptr_annotation:
+      return II->getArgOperand(0);
+    default:
+      return nullptr;
+    }
+  }
+
+  if (!isJeandleCallNamed(CB, "jeandle.assume_java_type") ||
+      !isa<CallInst>(CB) || CB->isMustTailCall() || CB->hasOperandBundles() ||
+      CB->getCallingConv() != CallingConv::Hotspot_JIT ||
+      CB->getCalledFunction()->getCallingConv() != CB->getCallingConv() ||
+      CB->getCalledFunction()->getFunctionType() != CB->getFunctionType() ||
+      CB->getFunctionType()->isVarArg() || CB->arg_size() != 1 ||
+      !isWideOopType(CB->getType()) ||
+      CB->getType() != CB->getArgOperand(0)->getType())
+    return nullptr;
+  return CB->getArgOperand(0);
+}
+
 bool isJeandleNewInstance(const CallBase *CB) {
   return isJeandleCallNamed(CB, "jeandle.new_instance");
 }
@@ -562,19 +586,9 @@ Value *stripPointerCastsAndOffsets(Value *Ptr, const DataLayout &DL,
       V = FI->getOperand(0);
       continue;
     }
-    // llvm.launder/strip.invariant.group and llvm.ptr.annotation are
-    // pointer-identity-preserving.
-    // resolveVirtualRef sees them through the alias map (processIntrinsic
-    // installs it); offset resolution must peel them too, so a wrapped GEP
-    // keeps its accumulated byte offset.
-    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
-      Intrinsic::ID ID = II->getIntrinsicID();
-      if (ID == Intrinsic::launder_invariant_group ||
-          ID == Intrinsic::strip_invariant_group ||
-          ID == Intrinsic::ptr_annotation) {
-        V = II->getArgOperand(0);
-        continue;
-      }
+    if (Value *Inner = getIdentityCallOperand(dyn_cast<CallBase>(V))) {
+      V = Inner;
+      continue;
     }
     // inttoptr(ptrtoint(x)) same-width round-trip (legal laundering): peel to
     // x so any GEP inside the round-trip contributes its offset. A non-round-
@@ -949,18 +963,12 @@ static bool isProvablyDistinctFromVirtualImpl(
                         IdentityScratch, Depth + 1);
   }
 
-  if (auto *II = dyn_cast<IntrinsicInst>(V)) {
-    switch (II->getIntrinsicID()) {
-    case Intrinsic::launder_invariant_group:
-    case Intrinsic::strip_invariant_group:
-    case Intrinsic::ptr_annotation:
-      return isProvablyDistinctFromVirtualImpl(II->getArgOperand(0), TargetID,
-                                               State, Aliases, DL, Visited,
-                                               IdentityScratch, Depth + 1);
-    default:
-      return false;
-    }
-  }
+  if (Value *Inner = getIdentityCallOperand(dyn_cast<CallBase>(V)))
+    return isProvablyDistinctFromVirtualImpl(Inner, TargetID, State, Aliases,
+                                             DL, Visited, IdentityScratch,
+                                             Depth + 1);
+  if (isa<IntrinsicInst>(V))
+    return false;
 
   if (isa<ConstantPointerNull>(V) || isa<GlobalValue>(V))
     return true;
@@ -1023,13 +1031,8 @@ bool hasUnremovedSemanticUses(Value *Root,
       bool IsCarrier = I && (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
                              isa<AddrSpaceCastInst>(I) || isa<FreezeInst>(I) ||
                              isa<PHINode>(I) || isa<SelectInst>(I));
-      if (auto *II = dyn_cast_or_null<IntrinsicInst>(I)) {
-        Intrinsic::ID ID = II->getIntrinsicID();
-        IsCarrier = U.getOperandNo() == 0 &&
-                    (ID == Intrinsic::launder_invariant_group ||
-                     ID == Intrinsic::strip_invariant_group ||
-                     ID == Intrinsic::ptr_annotation);
-      }
+      if (auto *CB = dyn_cast_or_null<CallBase>(I))
+        IsCarrier = U.getOperandNo() == 0 && getIdentityCallOperand(CB);
       if (IsCarrier) {
         Worklist.push_back(I);
         continue;

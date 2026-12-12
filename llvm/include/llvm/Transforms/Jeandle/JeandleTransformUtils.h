@@ -41,6 +41,21 @@ class BatchAAResults;
 bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
                                BatchAAResults &AA);
 
+/// Project an allocation operand through the merge graph of fresh objects:
+/// PHIs and selects whose incoming values are allocations or other merges of
+/// the receiver, including loop-carried cycles. Values supplied by GetProperty
+/// must be available at their allocation. Returns nullptr unless every leaf
+/// is an allocation and every merge denotes a property. A cycle containing
+/// selects must have one common external property. Each component counts
+/// once toward the maximum depth of 32 on a path to an allocation. The walk is
+/// bounded to 256 distinct nodes and 1024 input edges. StripWrapper may
+/// identify whole-object inputs when all leaves share a single property.
+/// The result is available wherever the receiver is.
+Value *projectAllocationProperty(
+    Value *Receiver, Type *PropertyTy,
+    function_ref<Value *(CallBase *)> GetProperty,
+    function_ref<Value *(Value *)> StripWrapper = nullptr);
+
 /// Prove non-nullness at a use without inferring it from JavaType, whose
 /// facts are conditional on the queried oop being non-null.
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,

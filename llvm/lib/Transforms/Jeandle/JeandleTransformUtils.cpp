@@ -9,7 +9,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SCCIterator.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
@@ -28,6 +32,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
+#include <deque>
 #include <limits>
 #include <string>
 
@@ -71,6 +76,150 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
     }
   }
   return false;
+}
+
+namespace {
+
+// Bound both the size of the analysis and the amount of IR it can create.
+constexpr unsigned MaxAllocationPropertyDepth = 32;
+constexpr unsigned MaxAllocationPropertyNodes = 256;
+constexpr unsigned MaxAllocationPropertyEdges = 1024;
+
+struct PropertyNode {
+  Value *Input;
+  SmallVector<PropertyNode *, 2> Inputs;
+  // A leaf starts at depth zero. For a classified merge a null property
+  // means that a new PHI or select is needed.
+  unsigned Depth = 0;
+  Value *Property = nullptr;
+
+  explicit PropertyNode(Value *V) : Input(V) {}
+};
+
+struct PropertyGraph {
+  using NodeRef = PropertyNode *;
+  using ChildIteratorType = SmallVectorImpl<NodeRef>::iterator;
+  static NodeRef getEntryNode(NodeRef N) { return N; }
+  static ChildIteratorType child_begin(NodeRef N) { return N->Inputs.begin(); }
+  static ChildIteratorType child_end(NodeRef N) { return N->Inputs.end(); }
+};
+
+} // namespace
+
+Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
+                                 function_ref<Value *(CallBase *)> GetProperty,
+                                 function_ref<Value *(Value *)> StripWrapper) {
+  Value *Base = StripWrapper ? StripWrapper(Receiver) : Receiver;
+  if (!Base || !isa<PHINode, SelectInst>(Base))
+    return nullptr;
+
+  // The queue owns the nodes and keeps references stable as it grows.
+  std::deque<PropertyNode> Nodes;
+  DenseMap<Value *, PropertyNode *> Known;
+  auto Intern = [&](Value *V) {
+    auto &N = Known[V];
+    if (!N)
+      N = &Nodes.emplace_back(V);
+    return N;
+  };
+  PropertyNode *Root = Intern(Base);
+  unsigned EdgesLeft = MaxAllocationPropertyEdges;
+  bool SawWrapper = Base != Receiver;
+  for (unsigned I = 0; I != Nodes.size(); ++I) {
+    PropertyNode &N = Nodes[I];
+    if (auto *Alloc = dyn_cast<CallBase>(N.Input)) {
+      if (!jeandle::pea::isJeandleAllocation(Alloc))
+        return nullptr;
+      N.Property = GetProperty(Alloc);
+      if (!N.Property || N.Property->getType() != PropertyTy)
+        return nullptr;
+      continue;
+    }
+    auto *PN = dyn_cast<PHINode>(N.Input);
+    auto *SI = dyn_cast<SelectInst>(N.Input);
+    if ((!PN && !SI) || (PN && PN->getParent()->isEHPad()))
+      return nullptr;
+    unsigned Count = PN ? PN->getNumIncomingValues() : 2;
+    if (!Count || Count > EdgesLeft)
+      return nullptr;
+    EdgesLeft -= Count;
+    for (unsigned J = 0; J != Count; ++J) {
+      Value *V = PN ? PN->getIncomingValue(J) : SI->getOperand(J + 1);
+      if (StripWrapper) {
+        Value *Base = StripWrapper(V);
+        if (!Base)
+          return nullptr;
+        SawWrapper |= Base != V;
+        V = Base;
+      }
+      N.Inputs.push_back(Intern(V));
+      if (Nodes.size() > MaxAllocationPropertyNodes)
+        return nullptr;
+    }
+  }
+
+  // Tarjan visits dependencies first. A PHI component denotes the union
+  // of its external inputs and contributes one level to the longest path.
+  // No IR is created until all components, including cycles, are valid.
+  SmallVector<PropertyNode *, 8> ToBuild;
+  using SCC = scc_iterator<PropertyNode *, PropertyGraph>;
+  for (auto It = SCC::begin(Root); !It.isAtEnd(); ++It) {
+    if (It->front()->Property)
+      continue; // Allocation.
+    unsigned Depth = 0;
+    Value *Single = nullptr;
+    bool Multiple = false;
+    bool HasSelect = false;
+    for (PropertyNode *N : *It) {
+      HasSelect |= isa<SelectInst>(N->Input);
+      for (PropertyNode *Child : N->Inputs) {
+        if (!Child->Depth && !Child->Property)
+          continue; // Internal edge.
+        Depth = std::max(Depth, Child->Depth + 1);
+        if (!Child->Property || (Single && Single != Child->Property))
+          Multiple = true;
+        else
+          Single = Child->Property;
+      }
+    }
+    if (!Depth || Depth > MaxAllocationPropertyDepth)
+      return nullptr;
+    // A uniform component reuses its external value, even through selects.
+    // Only PHIs can be built with their cyclic inputs filled in later.
+    if (Multiple && HasSelect && It.hasCycle())
+      return nullptr;
+    for (PropertyNode *N : *It) {
+      N->Depth = Depth;
+      if (Multiple)
+        ToBuild.push_back(N);
+      else
+        N->Property = Single;
+    }
+  }
+
+  // The wrapper proof only supports a common property. Do not project
+  // distinct values through a cast or freeze.
+  if (SawWrapper && !Root->Property)
+    return nullptr;
+
+  for (PropertyNode *N : ToBuild) {
+    if (auto *PN = dyn_cast<PHINode>(N->Input)) {
+      N->Property = PHINode::Create(PropertyTy, PN->getNumIncomingValues(),
+                                    "allocation.property",
+                                    PN->getParent()->getFirstNonPHIIt());
+    } else {
+      auto *SI = cast<SelectInst>(N->Input);
+      N->Property = IRBuilder<>(SI).CreateSelect(
+          SI->getCondition(), N->Inputs[0]->Property, N->Inputs[1]->Property,
+          "allocation.property");
+    }
+  }
+  // All members of a cycle now have a projected PHI.
+  for (PropertyNode *N : ToBuild)
+    if (auto *PN = dyn_cast<PHINode>(N->Input))
+      for (auto [Child, Block] : zip(N->Inputs, PN->blocks()))
+        cast<PHINode>(N->Property)->addIncoming(Child->Property, Block);
+  return Root->Property;
 }
 
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,

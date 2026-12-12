@@ -6,4 +6,3 @@ ElementBasicTypeOfArrayKlass 12346 = 8
 ElementBasicTypeOfArrayKlass 12347 = 1
 HasFinalizer 23457 = false
 CanVirtualize 23457 = true
-IsValueBased 23457 = true

@@ -78,6 +78,10 @@ public:
   static constexpr const char *ProfileDevirtualizationMiss =
       "profile-devirtualization-miss";
 
+  /// At this jeandle.memcmp call both Java array payloads are readable
+  /// for the full byte count, even when an earlier comparison fails.
+  static constexpr const char *ValidatedMemCmp = "jeandle.memcmp.validated";
+
   /// Classification attributes attached to jeandle.copy call sites.
   static constexpr const char *CopyKind = "jeandle.copy.kind";
 

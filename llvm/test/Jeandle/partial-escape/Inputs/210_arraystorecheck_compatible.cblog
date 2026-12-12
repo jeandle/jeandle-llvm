@@ -11,3 +11,4 @@ IsBoxed 5555 = 9
 # foldArrayStoreCheck queries.
 ArrayElementKlass 8888 = 4444
 IsSubtype 5555 4444 = true
+IsObjectKlass 4444 = false
