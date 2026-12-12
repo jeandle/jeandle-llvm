@@ -19,12 +19,11 @@ using namespace llvm::jeandle;
 
 bool NarrowOopDeoptSlots::contains(const Use &U) {
   const auto *CB = dyn_cast<CallBase>(U.getUser());
-  // Only a wide reference in a local or expression-stack slot has a narrow
-  // encoding. Monitor owners, virtual-object references and scalar values
-  // keep their location and payload.
+  // OopComparisons checks the compilation's compressed mode once. Only a
+  // wide reference in a local or expression-stack slot has a narrow encoding.
+  // Monitor owners, virtual-object references and scalar values stay intact.
   if (!CB || !isWideOopType(U.get()->getType()) ||
-      !CB->isOperandBundleOfType(LLVMContext::OB_deopt, U.getOperandNo()) ||
-      !CB->getFunction()->hasFnAttribute(jeandle::Attribute::UseCompressedOops))
+      !CB->isOperandBundleOfType(LLVMContext::OB_deopt, U.getOperandNo()))
     return false;
 
   if (ParsedCalls.insert(CB).second) {

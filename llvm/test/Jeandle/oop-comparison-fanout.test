@@ -1,0 +1,31 @@
+# RUN: %python %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s
+#
+# Exercise a shared decode with many comparisons, both when every other
+# operand must stay wide and when each comparison can retire its own decode.
+# CHECK-LABEL: @keep_wide(
+# CHECK-COUNT-512: icmp eq ptr addrspace(1) %shared, %w
+# CHECK: ret void
+# CHECK-LABEL: @fold(
+# CHECK: call void @sink(ptr addrspace(1) %shared)
+# CHECK-COUNT-512: icmp eq ptr addrspace(3) %input, %n
+# CHECK: ret void
+
+print('''target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
+declare void @sink(ptr addrspace(1))
+declare void @observe(i1)
+!java-method-compilation = !{!0}
+!0 = !{i1 true}
+''')
+
+for name in ("keep_wide", "fold"):
+    print(f'''define void @{name}(ptr addrspace(1) %slot, ptr addrspace(3) %input) "java-method"="0" {{
+  %shared = addrspacecast ptr addrspace(3) %input to ptr addrspace(1)
+  call void @sink(ptr addrspace(1) %shared)''')
+    for i in range(512):
+        print(f"  %n{i} = load atomic ptr addrspace(3), ptr addrspace(1) %slot unordered, align 4")
+        print(f"  %w{i} = addrspacecast ptr addrspace(3) %n{i} to ptr addrspace(1)")
+        if name == "keep_wide":
+            print(f"  call void @sink(ptr addrspace(1) %w{i})")
+        print(f"  %cmp{i} = icmp eq ptr addrspace(1) %shared, %w{i}")
+        print(f"  call void @observe(i1 %cmp{i})")
+    print("  ret void\n}")

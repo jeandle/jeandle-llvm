@@ -34,6 +34,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -965,6 +966,7 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
     RecursivelyDeleteTriviallyDeadInstructions(End);
     return false;
   }
+  remapClonedLoopScopes(Post->getBlocks(), "postloop");
   if (PostCheck) {
     for (BasicBlock *BB : Post->blocks()) {
       auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
@@ -1268,6 +1270,7 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   Loop *Slow = cloneLoopWithPreheader(FastPH, CheckBB, L, VMap, ".affine.slow",
                                       &LI, &DT, SlowBlocks);
   remapInstructionsInBlocks(SlowBlocks, VMap);
+  remapClonedLoopScopes(SlowBlocks, "slow");
   for (BasicBlock *Exit : Plan.Exits)
     for (PHINode &Phi : Exit->phis()) {
       unsigned OriginalInputs = Phi.getNumIncomingValues();

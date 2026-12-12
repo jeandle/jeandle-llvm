@@ -52,3 +52,24 @@ exit:
 ; CHECK-NOT: .outer
 ; CHECK: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i64 %next) ]
 !java-method-compilation = !{}
+
+; An invariant SCEV does not make the actual definition available in the
+; preheader. Leave this loop intact until LICM has hoisted the limit.
+; CHECK-LABEL: @in_loop_bound(
+; CHECK: call hotspotcc void @jeandle.safepoint_poll()
+; CHECK: %limit = add i64 %n, 3
+; CHECK: %more = icmp slt i64 %next, %limit
+define i64 @in_loop_bound(i64 noundef %n, ptr %out) "java-method" {
+entry:
+  br label %loop
+loop:
+  %iv = phi i64 [0, %entry], [%next, %loop]
+  store volatile i64 %iv, ptr %out
+  %next = add nsw i64 %iv, 1
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i64 %next) ]
+  %limit = add i64 %n, 3
+  %more = icmp slt i64 %next, %limit
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i64 %next
+}

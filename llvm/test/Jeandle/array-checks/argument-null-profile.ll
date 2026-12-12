@@ -96,3 +96,22 @@ fail:
   ret i32 %r
 }
 !0 = !{!"branch_weights", i32 1, i32 10000}
+
+; Encoding a boolean in a frame-state slot is not a program use.
+define void @encoded_state(ptr addrspace(1) %arg) {
+; CHECK-LABEL: define void @encoded_state(
+; CHECK: %isnull = icmp eq ptr addrspace(1) %arg, null
+; CHECK-NEXT: %slot = zext i1 %isnull to i32
+; CHECK-NEXT: call void @state() [ "deopt"(i32 %slot) ]
+; CHECK-NEXT: ret void
+entry:
+  %ok = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 true)
+  br i1 %ok, label %pass, label %fail
+pass:
+  %isnull = icmp eq ptr addrspace(1) %arg, null
+  %slot = zext i1 %isnull to i32
+  call void @state() ["deopt"(i32 %slot)]
+  ret void
+fail:
+  unreachable
+}

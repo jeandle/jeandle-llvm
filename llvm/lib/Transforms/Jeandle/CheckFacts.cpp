@@ -1066,24 +1066,6 @@ public:
           less(A, X, Strict && !EdgeStrict, Depth + 1))
         return true;
     }
-    if (auto *ACast = dyn_cast<CastInst>(A)) {
-      auto *BCast = dyn_cast<CastInst>(B);
-      if (BCast && ACast->getOpcode() == BCast->getOpcode() &&
-          ACast->getSrcTy() == BCast->getSrcTy()) {
-        Value *AX = ACast->getOperand(0), *BX = BCast->getOperand(0);
-        bool Ordered = ACast->getOpcode() == Instruction::ZExt;
-        if (ACast->getOpcode() == Instruction::SExt)
-          Ordered =
-              range(AX).isAllNonNegative() && range(BX).isAllNonNegative();
-        if (ACast->getOpcode() == Instruction::Trunc) {
-          unsigned Width = A->getType()->getIntegerBitWidth();
-          Ordered = range(AX).getUnsignedMax().getActiveBits() <= Width &&
-                    range(BX).getUnsignedMax().getActiveBits() <= Width;
-        }
-        if (Ordered && less(AX, BX, Strict, Depth + 1))
-          return true;
-      }
-    }
     auto *AB = dyn_cast<BinaryOperator>(A);
     auto *BB = dyn_cast<BinaryOperator>(B);
     auto HalfInput = [](Value *V) -> Value * {

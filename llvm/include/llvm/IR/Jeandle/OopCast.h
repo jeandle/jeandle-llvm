@@ -78,6 +78,15 @@ inline bool moduleUsesCompressedOops(const Module &M) {
   });
 }
 
+/// All functions in a method compilation share its reference encoding.
+/// Runtime stubs have no compilation record and describe their own ABI.
+inline bool functionUsesCompressedOops(const Function &F) {
+  const Module &M = *F.getParent();
+  if (M.getNamedMetadata(Metadata::JavaMethodCompilation))
+    return moduleUsesCompressedOops(M);
+  return F.hasFnAttribute(Attribute::UseCompressedOops);
+}
+
 /// The second flag of the compilation record says whether the heap base is
 /// zero, i.e. whether decoding a reference adds a base register. It is
 /// unknown for compilations that recorded only the compressed encoding.

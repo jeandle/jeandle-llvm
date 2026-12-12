@@ -22,6 +22,7 @@
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -248,8 +249,6 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
     State.push_back({&Phi, Phi.getIncomingValueForBlock(Preheader),
                      Phi.getIncomingValueForBlock(Latch)});
   SmallVector<BasicBlock *, 8> SourceBlocks(L.blocks());
-  SmallVector<MDNode *, 4> NoAliasScopes;
-  identifyNoAliasScopesToClone(SourceBlocks, NoAliasScopes);
 
   // The cloning utility copies its entire preheader. Hoisted loads, stores
   // and calls must stay outside the new outer loop and execute only once.
@@ -261,7 +260,7 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
   cloneLoopWithPreheader(Header, Outer, &L, VMap, ".fast", &LI, &DT,
                          ClonedBlocks);
   remapInstructionsInBlocks(ClonedBlocks, VMap);
-  cloneAndAdaptNoAliasScopes(NoAliasScopes, ClonedBlocks, C, "fast");
+  remapClonedLoopScopes(ClonedBlocks, "fast");
   auto Mapped = [&](Value *V) -> Value * {
     auto It = VMap.find(V);
     return It == VMap.end() ? V : static_cast<Value *>(It->second);

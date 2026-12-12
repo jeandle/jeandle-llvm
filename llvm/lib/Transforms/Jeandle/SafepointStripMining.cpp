@@ -34,6 +34,7 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/ValueMap.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -235,6 +236,10 @@ std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
   } else {
     return std::nullopt;
   }
+  // The outer loop reuses the SSA value itself, not its SCEV. An
+  // invariant expression can still be defined inside the original loop.
+  if (!DT.dominates(ExitCmp->getOperand(LimitIdx), Preheader->getTerminator()))
+    return std::nullopt;
   if (ComparedOnRHS)
     ContinuePred = ICmpInst::getSwappedPredicate(ContinuePred);
 
@@ -843,6 +848,7 @@ bool StripMinePlan::stillStructurallyValid(LoopInfo &LI,
     return false;
   if (ExitCmp->getParent() != Shape.ExitingBB || !ExitCmp->hasOneUse() ||
       ExitCmp->getOperand(Shape.LimitOperandIdx) != Limit ||
+      !DT.dominates(Limit, PreheaderBr) ||
       ExitCmp->getOperand(1 - Shape.LimitOperandIdx) != Shape.ResumeIV ||
       Shape.ExitingBr->getParent() != Shape.ExitingBB ||
       Shape.ExitingBr->getCondition() != ExitCmp ||
@@ -972,6 +978,7 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
       cloneLoopWithPreheader(FastPreheader, CheckBB, FastLoop, VMap,
                              "." + Prefix + ".slow", &LI, &DT, SlowBlocks);
   remapInstructionsInBlocks(SlowBlocks, VMap);
+  remapClonedLoopScopes(SlowBlocks, "slow");
 
   auto *SlowPreheader = cast<BasicBlock>(VMap[FastPreheader]);
   for (const InclusiveExitPhiIncoming &Incoming : Guard.ExitPhiIncomings) {

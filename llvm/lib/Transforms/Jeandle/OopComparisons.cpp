@@ -10,6 +10,7 @@
 
 #include "llvm/Transforms/Jeandle/OopComparisons.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
@@ -155,6 +156,7 @@ class OopComparisonFolder {
   Function &F;
   const DataLayout &DL;
   DominatorTree &DT;
+  const LoopInfo &LI;
   /// A decode without a heap base register is a single shift. The wide form
   /// then costs nothing that the narrow one saves, unless the comparison is
   /// the only use of the decoded reference. A null guard keeps its wide
@@ -164,6 +166,9 @@ class OopComparisonFolder {
   mutable NarrowOopDeoptSlots Slots;
   CmpSet KeepWide;
   CmpSet Folded;
+  // A decode with a required wide use cannot move until only one comparison
+  // remains. Count these operands once, even for a large fan-out of tests.
+  DenseMap<AddrSpaceCastInst *, unsigned> SharedDecodes;
   /// Casts that lost a use and may have become removable.
   SmallPtrSet<AddrSpaceCastInst *, 16> Touched;
   SmallVector<AddrSpaceCastInst *, 16> Queue;
@@ -278,9 +283,9 @@ class OopComparisonFolder {
     }
   }
 
-  // The null successor of the comparison runs at least as often as the
-  // non-null one. A comparison without profile weights does not qualify.
-  static bool nullLikely(const ICmpInst &Cmp, const BasicBlock &NotNull) {
+  // The equal successor runs at least as often as the unequal one.
+  // A comparison without profile weights does not qualify.
+  static bool equalLikely(const ICmpInst &Cmp, const BasicBlock &NotNull) {
     for (const User *U : Cmp.users()) {
       auto *Br = dyn_cast<BranchInst>(U);
       if (!Br || !Br->isConditional() || Br->getCondition() != &Cmp ||
@@ -335,26 +340,48 @@ class OopComparisonFolder {
   }
 
   // The decode disappears with the comparison, or every remaining wide use
-  // lies in the part of the CFG that the comparison proved non-null.
+  // lies behind its unequal edge.
   bool canRetire(AddrSpaceCastInst &Decode, BasicBlock *NotNull,
-                 const ICmpInst &Folding) const {
+                 const ICmpInst &Folding) {
+    if (SharedDecodes.contains(&Decode))
+      return false;
     SmallVector<Use *, 8> Wide;
     unsigned CmpUsers = 0;
     for (Use &U : Decode.uses()) {
-      if (isa<ICmpInst>(U.getUser()))
+      if (isa<ICmpInst>(U.getUser())) {
         ++CmpUsers;
-      if (U.getUser() != &Folding && !isNarrowableUse(U))
+        continue;
+      }
+      if (!isNarrowableUse(U))
         Wide.push_back(&U);
     }
-    if (Wide.empty())
+    // Comparisons may still be waiting on a tentative merge. Cache only
+    // blockers independent of those decisions.
+    if (Wide.empty()) {
+      if (CmpUsers == 1)
+        return true;
+      for (Use &U : Decode.uses()) {
+        auto *Cmp = dyn_cast<ICmpInst>(U.getUser());
+        if (!Cmp || Cmp == &Folding || isNarrowableUse(U))
+          continue;
+        if (!readsPendingMerge(*Cmp))
+          SharedDecodes[&Decode] = CmpUsers;
+        return false;
+      }
       return true;
-    // A second comparison would keep the decode in place.
+    }
+    if (CmpUsers > 1)
+      SharedDecodes[&Decode] = CmpUsers;
     if (CmpUsers != 1 || !NotNull || Decode.getParent() == NotNull)
       return false;
-    // The decode still runs in the non-null block. With a heap base register
-    // its null-safe form is worth removing on every path; a shift is worth
-    // removing only from the path taken more often.
-    if (ZeroBased && !nullLikely(Folding, *NotNull))
+    // Do not repeat an invariant decode on each iteration. Only a null test
+    // can make the decode cheaper on the taken edge with a heap base register.
+    // Otherwise require a profile that favors skipping the decode.
+    if (const Loop *L = LI.getLoopFor(NotNull);
+        L && !L->contains(Decode.getParent()))
+      return false;
+    if ((ZeroBased || !getNullTested(Folding)) &&
+        !equalLikely(Folding, *NotNull))
       return false;
     return all_of(Wide,
                   [&](const Use *U) { return dominatedBy(DT, NotNull, *U); });
@@ -374,6 +401,12 @@ class OopComparisonFolder {
         cast<PointerType>(getOopCast(CastOperand)->getSrcTy()));
     for (unsigned I = 0; I != 2; ++I) {
       auto *Cast = getOopCast(Cmp.getOperand(I));
+      auto It = SharedDecodes.find(Cast);
+      if (It != SharedDecodes.end() && --It->second == 1)
+        SharedDecodes.erase(It);
+      if (Cast && !isDecode(*Cast))
+        if (auto *Decode = dyn_cast<AddrSpaceCastInst>(Cast->getOperand(0)))
+          SharedDecodes.erase(Decode);
       Cmp.setOperand(I, Cast ? Cast->getOperand(0) : Null);
     }
     Cmp.setSameSign(false);
@@ -395,7 +428,11 @@ class OopComparisonFolder {
   }
 
   // Whether the wide value is still needed after the call that reports it.
-  bool liveAcrossCall(const AddrSpaceCastInst &Wide, const CallBase &CB) const {
+  bool liveAcrossCall(AddrSpaceCastInst &Wide, const CallBase &CB) const {
+    // A join or backedge use can be reached even when the call does not
+    // dominate it. Re-entering the decode block starts a new live range.
+    BasicBlock *Def = Wide.getParent();
+    SmallPtrSet<BasicBlock *, 1> Excluded{Def};
     for (const Use &U : Wide.uses()) {
       auto *Usr = cast<Instruction>(U.getUser());
       if (Usr == &CB)
@@ -403,7 +440,13 @@ class OopComparisonFolder {
       const Instruction *Point = Usr;
       if (auto *Phi = dyn_cast<PHINode>(Usr))
         Point = Phi->getIncomingBlock(U)->getTerminator();
-      if (DT.dominates(&CB, Point))
+      if (Point->getParent() == Def) {
+        if (CB.getParent() == Def && (&CB == Point || CB.comesBefore(Point)))
+          return true;
+        continue;
+      }
+      if (CB.getParent() == Def ||
+          isPotentiallyReachable(&CB, Point, &Excluded))
         return true;
     }
     return false;
@@ -715,7 +758,7 @@ class OopComparisonFolder {
 
   // Whether a comparison on the merge takes a decode away: the one of the
   // merge, or one that it reads next to the merge.
-  bool removesDecode(const Merge &M) const {
+  bool removesDecode(const Merge &M) {
     for (const Use &U : M.Decode->uses()) {
       auto *Cmp = dyn_cast<ICmpInst>(U.getUser());
       if (!Cmp || Folded.count(Cmp) || KeepWide.count(Cmp) ||
@@ -753,8 +796,9 @@ class OopComparisonFolder {
   }
 
 public:
-  OopComparisonFolder(Function &F, DominatorTree &DT, bool ZeroBased)
-      : F(F), DL(F.getDataLayout()), DT(DT), ZeroBased(ZeroBased) {}
+  OopComparisonFolder(Function &F, DominatorTree &DT, const LoopInfo &LI,
+                      bool ZeroBased)
+      : F(F), DL(F.getDataLayout()), DT(DT), LI(LI), ZeroBased(ZeroBased) {}
   ~OopComparisonFolder() {
     for (Instruction *Cast : Detached)
       Cast->deleteValue();
@@ -805,35 +849,32 @@ public:
       if (!readsPendingMerge(*Cmp))
         Changed |= fold(*Cmp);
     retireLeftovers();
+    if (!Changed && Merges.empty())
+      return false;
 
     // The merge stays when it takes a decode away. With a heap base
     // register the inputs count as well: the null-safe decodes on the
     // incoming edges are what the decode of the merge replaces. A zero heap
     // base only moves a shift around, which is worth nothing on its own.
     for (Merge &M : Merges) {
+      // A narrow input can only come from an earlier rewrite. Its decision
+      // is final by the time we reach this reader.
+      if (any_of(M.Decodes, [&](AddrSpaceCastInst *Cast) {
+            return isPendingMergeDecode(*Cast);
+          }))
+        continue;
       M.InputsRetired = all_of(M.NarrowInputs, [&](Value *Narrow) {
         return !inputKeepsWideForm(Narrow, M);
       });
       M.Kept = (M.InputsRetired && !ZeroBased) || removesDecode(M);
     }
-    // A merge that stays reads the merges behind its inputs in the narrow
-    // form. One of them that is restored takes its readers with it.
-    bool Readers = true;
-    while (Readers) {
-      Readers = false;
-      for (const Merge &M : Merges) {
-        if (M.Kept)
-          continue;
-        for (Merge &R : Merges)
-          if (R.Kept && is_contained(R.NarrowInputs, M.Narrow)) {
-            R.Kept = false;
-            Readers = true;
-          }
-      }
-    }
+    bool FoldedMore = false;
     for (ICmpInst *Cmp : Cmps)
-      Changed |= fold(*Cmp);
+      FoldedMore |= fold(*Cmp);
+    Changed |= FoldedMore;
     retireLeftovers();
+    if (Merges.empty() && !FoldedMore)
+      return Changed;
 
     // A reader of a restored merge is restored first.
     for (unsigned I = Merges.size(); I-- > 0;)
@@ -858,9 +899,11 @@ public:
       // merge.
       M.Wide->eraseFromParent();
       Changed = true;
-      for (auto *Cast : M.Decodes)
+      for (auto *Cast : M.Decodes) {
+        SharedDecodes.erase(Cast);
         if (!Retired.count(Cast))
           track(Cast);
+      }
       if (!Retired.count(M.Decode))
         track(M.Decode);
     }
@@ -893,7 +936,7 @@ PreservedAnalyses OopComparisons::run(Module &M, ModuleAnalysisManager &MAM) {
     if (F.isDeclaration() || !OopComparisonFolder::hasWork(F))
       continue;
     OopComparisonFolder Folder(F, FAM.getResult<DominatorTreeAnalysis>(F),
-                               ZeroBased);
+                               FAM.getResult<LoopAnalysis>(F), ZeroBased);
     if (!Folder.run())
       continue;
     // The control flow is untouched, so the CFG analyses remain valid.

@@ -35,6 +35,10 @@ namespace llvm {
 class LoopInfo;
 class BatchAAResults;
 
+/// Give loop-local alias scopes fresh identities in a cloned region.
+/// Declarations outside the clone continue to describe the original scopes.
+void remapClonedLoopScopes(ArrayRef<BasicBlock *> Blocks, StringRef Suffix);
+
 /// Profitability query for bounded element expansion. Local allocations and
 /// oop-handle loads can expose scalar replacement or stable-content folding;
 /// this query itself proves neither identity nor stable contents.

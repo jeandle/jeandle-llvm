@@ -352,6 +352,31 @@ static bool isProgressFrom(Value *V, Value *Base, bool Signed, bool Increasing,
   return isProgressFromImpl(V, Base, Signed, Increasing, SE, Work, 0, Cache);
 }
 
+// The limit and the prologue must observe the same batch base. Follow
+// loop-carried integer arithmetic through LCSSA PHIs, checking every seed.
+// Poison propagates to the branch, whereas undef can vary between uses.
+static bool hasStableBatchBase(Value *Base,
+                               jeandle::SafepointWorkBudget &Work) {
+  SmallVector<Value *, 8> Pending{Base};
+  SmallPtrSet<Value *, 16> Seen;
+  while (!Pending.empty()) {
+    Value *V = Pending.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    auto *I = dyn_cast<Instruction>(V);
+    if (I && (isa<PHINode, TruncInst, ZExtInst, SExtInst>(I) ||
+              I->getOpcode() == Instruction::Add ||
+              I->getOpcode() == Instruction::Sub)) {
+      if (!Work.spend(I->getNumOperands()))
+        return false;
+      append_range(Pending, I->operands());
+    } else if (!isGuaranteedNotToBeUndef(V)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
                                       bool Increasing, ScalarEvolution &SE,
                                       jeandle::SafepointWorkBudget &Work) {
@@ -396,6 +421,32 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
   }
   if (Signed)
     return nullptr;
+  // O3 canonicalizes an unsigned select to umin and may widen both
+  // the prologue IV and the comparison. The main loop starts at or past
+  // the same zero-extended base, so saturation can only reduce the gap.
+  using namespace PatternMatch;
+  Value *Base, *Distance;
+  auto *Ext = dyn_cast<ZExtInst>(Limit);
+  if (Increasing && match(Ext ? Ext->getOperand(0) : Limit,
+                          m_c_UMin(m_Intrinsic<Intrinsic::uadd_sat>(
+                                       m_Value(Base), m_Value(Distance)),
+                                   m_Value()))) {
+    if (!hasStableBatchBase(Base, Work))
+      return nullptr;
+    if (Ext) {
+      auto *Phi = dyn_cast<PHINode>(Start);
+      if (!Phi || !Work.spend(Phi->getNumIncomingValues()))
+        return nullptr;
+      auto It = llvm::find_if(Phi->incoming_values(), [&](Value *V) {
+        return match(V, m_ZExt(m_Specific(Base)));
+      });
+      if (It == Phi->incoming_values().end())
+        return nullptr;
+      Base = It->get();
+    }
+    if (isProgressFrom(Start, Base, Signed, Increasing, SE, Work))
+      return Distance;
+  }
   auto *Sel = dyn_cast<SelectInst>(Limit);
   if (!Sel)
     return nullptr;
@@ -812,13 +863,14 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   Value *V = Checked;
   unsigned Bits = 32;
   bool NarrowUnsigned = false;
+  bool ZeroExtended = false;
   if (auto *Cast = dyn_cast<CastInst>(V)) {
     if (isa<TruncInst>(Cast) && CmpTy->isIntegerTy(32))
       V = Cast->getOperand(0);
     else if ((isa<SExtInst>(Cast) || isa<ZExtInst>(Cast)) &&
              Cast->getSrcTy()->getIntegerBitWidth() <= 32 &&
              stripNarrowIntUpdate(Cast, Bits, NarrowUnsigned) == Cast) {
-      NarrowUnsigned = isa<ZExtInst>(Cast);
+      ZeroExtended = isa<ZExtInst>(Cast);
       V = Cast->getOperand(0);
     }
   }
@@ -861,7 +913,10 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   bool Increasing = Step.isStrictlyPositive();
   bool Equality = Pred == ICmpInst::ICMP_NE;
   bool UnsignedCmp = ICmpInst::isUnsigned(Pred) && !Cmp.hasSameSign();
-  bool Unsigned = UnsignedCmp || NarrowUnsigned;
+  // A zero extension of the tested value is independent of how the
+  // backedge reconstructs the IV. In particular, zext(sext(byte)) maps
+  // negative bytes above INT_MAX, even for a signed i64 comparison.
+  bool Unsigned = UnsignedCmp || ZeroExtended || NarrowUnsigned;
   auto Strict = Increasing ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_SGT;
   auto Inclusive = ICmpInst::getNonStrictPredicate(Strict);
   auto SignedPred = ICmpInst::getSignedPredicate(Pred);
@@ -906,8 +961,11 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
 
   // For unsigned i32, stay in the common nonnegative signed/unsigned domain.
   // A narrower zero-extended byte or char may use its entire unsigned range.
+  // When the IV is sign extended, only its nonnegative half preserves
+  // ordering under a subsequent zero extension or unsigned comparison.
   bool UnsignedNarrow =
-      Bits < 32 && (NarrowUnsigned || (VBits == Bits && UnsignedCmp));
+      Bits < 32 && (NarrowUnsigned || (VBits == Bits && ZeroExtended) ||
+                    (CmpTy->isIntegerTy(Bits) && UnsignedCmp));
   int64_t Min = Unsigned ? 0 : -(int64_t(1) << (Bits - 1));
   int64_t Max = (int64_t(1) << (Bits - !UnsignedNarrow)) - 1;
   auto Number = [&](int64_t N) {

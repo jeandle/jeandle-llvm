@@ -25,6 +25,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Utils/LoopConstrainer.h"
 #include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -259,6 +260,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
                               IV->getType(), Ranges);
   if (!Constrainer.run())
     return true;
+  remapClonedLoopScopes(Recovery->getBlocks(), "postloop");
   for (const Check &C : Checks)
     C.Branch->setCondition(ConstantInt::getTrue(F.getContext()));
   addStringMetadataToLoop(&L, "llvm.loop.jeandle.check.versioned", 1);

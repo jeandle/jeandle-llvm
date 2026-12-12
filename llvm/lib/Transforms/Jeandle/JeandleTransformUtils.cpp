@@ -29,11 +29,20 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include <limits>
 #include <string>
 
 namespace llvm {
+
+void remapClonedLoopScopes(ArrayRef<BasicBlock *> Blocks, StringRef Suffix) {
+  SmallVector<MDNode *, 4> Scopes;
+  identifyNoAliasScopesToClone(Blocks, Scopes);
+  if (!Scopes.empty())
+    cloneAndAdaptNoAliasScopes(Scopes, Blocks, Blocks.front()->getContext(),
+                               Suffix);
+}
 
 // This is a profitability query, not an identity or stable-content proof.
 // The existing PEA and VM callback consumers still authorize those folds.

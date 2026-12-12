@@ -459,6 +459,54 @@ define i32 @select_use(ptr addrspace(3) %n) #0 {
   ret i32 %chosen
 }
 
+; Reference inequality leaves the invariant reference nullable. Moving its
+; decode into the loop repeats the work, even with a heap base register.
+define void @invariant_reference(ptr addrspace(3) %n, ptr addrspace(1) %p) #0 {
+; COMMON-LABEL: @invariant_reference(
+; COMMON: entry:
+; COMMON-NEXT: %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+; COMMON: loop:
+; COMMON: %different = icmp ne ptr addrspace(1) %w, %other
+; COMMON: body:
+; COMMON-NEXT: call void @observe(ptr addrspace(1) %w)
+entry:
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  br label %loop
+loop:
+  %m = load atomic ptr addrspace(3), ptr addrspace(1) %p unordered, align 4
+  %other = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
+  call void @observe(ptr addrspace(1) %other)
+  %different = icmp ne ptr addrspace(1) %w, %other
+  br i1 %different, label %body, label %exit, !prof !7
+body:
+  call void @observe(ptr addrspace(1) %w)
+  br label %loop
+exit:
+  ret void
+}
+
+; A comparison that retires its other operand can leave a shared decode
+; with just one comparison. That last comparison can then sink the decode.
+define void @last_comparison(ptr addrspace(3) %n, ptr addrspace(3) %m, ptr %p) #0 {
+; COMMON-LABEL: @last_comparison(
+; COMMON-NEXT: %same = icmp eq ptr addrspace(3) %n, %m
+; COMMON: %live = icmp ne ptr addrspace(3) %n, null
+; COMMON: body:
+; COMMON-NEXT: %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+; COMMON-NEXT: call void @observe(ptr addrspace(1) %w)
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %other = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
+  %same = icmp eq ptr addrspace(1) %w, %other
+  store i1 %same, ptr %p
+  %live = icmp ne ptr addrspace(1) %w, null
+  br i1 %live, label %body, label %exit, !prof !7
+body:
+  call void @observe(ptr addrspace(1) %w)
+  br label %exit
+exit:
+  ret void
+}
+
 attributes #0 = { "java-method"="0" "use-compressed-oops" }
 attributes #1 = { "jeandle-implicit-null-check" }
 ; A record without the heap-base flag, and one with a heap base register.

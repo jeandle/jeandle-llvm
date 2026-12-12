@@ -1,4 +1,5 @@
 ; RUN: opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S %s | FileCheck %s
+; RUN: sed -e '/^attributes /s/ "use-compressed-oops"//' -e 's/^!java-method-compilation = !{}/!java-method-compilation = !{!3}/' %s | opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S | FileCheck %s
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare void @poll()
@@ -9,6 +10,7 @@ declare hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3)) no
 ; root in the outgoing reference.
 define ptr addrspace(1) @before(ptr addrspace(3) noundef %n) #0 gc "hotspotgc" {
 ; CHECK-LABEL: @before(
+; CHECK-SAME: #[[ATTR:[0-9]+]] gc "hotspotgc"
 ; CHECK: @llvm.experimental.gc.statepoint
 ; CHECK-SAME: "gc-live"(ptr addrspace(3) %n)
 ; CHECK-SAME: i64 458768, ptr addrspace(3) %n
@@ -45,6 +47,66 @@ attributes #0 = { "java-method"="0" "use-compressed-oops" }
 !java-method-compilation = !{}
 !1 = !{!"branch_weights", i32 1, i32 9}
 !2 = !{!"branch_weights", i32 9, i32 1}
+!3 = !{i1 true}
+
+; The poll has a bypass. The load at the join keeps the decoded reference
+; live across the poll, so the frame state can share its single root.
+define i32 @poll_on_one_arm(ptr addrspace(3) %n, i1 %stop) #0 gc "hotspotgc" {
+; CHECK-LABEL: @poll_on_one_arm(
+; CHECK: %test = icmp ne ptr addrspace(3) %n, null
+; CHECK: read:
+; CHECK-NEXT: [[W:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %n)
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) [[W]])
+; CHECK-SAME: "gc-live"(ptr addrspace(1) [[W]])
+; CHECK-NEXT: [[R:%.*]] = call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate.p1
+; CHECK: join:
+; CHECK-NEXT: [[P:%.*]] = phi ptr addrspace(1) {{.*}}[[R]]
+; CHECK-NEXT: %v = load i32, ptr addrspace(1) [[P]]
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %test = icmp ne ptr addrspace(1) %w, null
+  br i1 %test, label %read, label %zero, !prof !1
+read:
+  br i1 %stop, label %slow, label %join
+slow:
+  call void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w) ]
+  br label %join
+join:
+  %v = load i32, ptr addrspace(1) %w
+  ret i32 %v
+zero:
+  ret i32 0
+}
+
+; The decode before the loop also feeds the load on the next iteration.
+; Keep that same relocated wide reference in the Java frame-state slot.
+define i32 @poll_backedge(ptr addrspace(3) %n) #0 gc "hotspotgc" {
+; CHECK-LABEL: @poll_backedge(
+; CHECK: %test = icmp ne ptr addrspace(3) %n, null
+; CHECK: read:
+; CHECK-NEXT: [[W:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %n)
+; CHECK: loop:
+; CHECK-NEXT: [[P:%.*]] = phi ptr addrspace(1) [ [[W]], %read ], [ [[R:%.*]], %loop ]
+; CHECK-NEXT: %v = load volatile i32, ptr addrspace(1) [[P]]
+; CHECK-NEXT: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) [[P]])
+; CHECK-SAME: "gc-live"(ptr addrspace(1) [[P]])
+; CHECK-NEXT: [[R]] = call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate.p1
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %test = icmp ne ptr addrspace(1) %w, null
+  br i1 %test, label %read, label %zero, !prof !1
+read:
+  br label %loop
+loop:
+  %v = load volatile i32, ptr addrspace(1) %w
+  call void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w) ]
+  %more = icmp sgt i32 %v, 0
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i32 %v
+zero:
+  ret i32 0
+}
 
 ; The Java slot shares the narrow root that the comparison keeps across the
 ; poll.
@@ -130,3 +192,4 @@ define i32 @walk(ptr addrspace(3) %head) #0 gc "hotspotgc" {
   exit:
     ret i32 %acc
 }
+; CHECK: attributes #[[ATTR]] = { {{.*}}"use-compressed-oops"

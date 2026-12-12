@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -616,9 +617,16 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
       }
       for (Use &U : I.uses()) {
         auto *User = dyn_cast<Instruction>(U.getUser());
-        if (User && User->getParent() == &BB)
+        // A same-block PHI reads the previous iteration on its incoming
+        // edge. Bypassing the header would also bypass that recurrence.
+        if (User && User->getParent() == &BB) {
+          if (isa<PHINode>(User) && User != &I) {
+            Duplicable = false;
+            break;
+          }
           continue;
-        auto *Phi = dyn_cast<PHINode>(User);
+        }
+        auto *Phi = dyn_cast_or_null<PHINode>(User);
         if (!Phi || Phi->getIncomingBlock(U) != &BB ||
             (Phi->getParent() != BI->getSuccessor(0) &&
              Phi->getParent() != BI->getSuccessor(1))) {
@@ -783,6 +791,27 @@ static bool hasLoopCheck(Function &F, LoopInfo &LI) {
   return false;
 }
 
+// Boolean results are often widened to int or selected into a frame-state
+// slot. Such encodings alone do not justify speculation. An inconclusive
+// search simply leaves the original Java null tests in place.
+static bool hasProgramUse(Use &U, unsigned &Budget, unsigned Depth = 0) {
+  if (!Budget || Depth == 8)
+    return false;
+  --Budget;
+  auto *I = cast<Instruction>(U.getUser());
+  if (auto *CB = dyn_cast<CallBase>(I))
+    return !CB->isBundleOperand(&U);
+  if (!isa<CastInst, SelectInst, BinaryOperator, FreezeInst, PHINode>(I))
+    return true;
+  for (Use &Next : I->uses()) {
+    if (!Budget)
+      break;
+    if (hasProgramUse(Next, Budget, Depth + 1))
+      return true;
+  }
+  return false;
+}
+
 // A profile guard may only specialize checks exposed by the caller or an
 // inlined callee. Passing the value to an opaque call cannot use this fact.
 static bool resolveArgumentNullProfiles(Function &F,
@@ -791,36 +820,63 @@ static bool resolveArgumentNullProfiles(Function &F,
       F.getParent()->getFunction("jeandle.argument.null.profile");
   if (!Profile)
     return false;
-  bool Changed = false;
-  for (User *U : make_early_inc_range(Profile->users())) {
+
+  // Index each forwarded argument once. Bound the remaining dominance
+  // queries even if many call sites share many comparisons. Resolve all
+  // markers before creating any new null comparisons of our own.
+  DenseMap<Value *, SmallVector<Use *, 2>> Tests;
+  SmallVector<std::pair<CallInst *, bool>, 8> Decisions;
+  unsigned Budget = 16384;
+  for (User *U : Profile->users()) {
     auto *Marker = dyn_cast<CallInst>(U);
     if (!Marker || Marker->getFunction() != &F)
       continue;
     Value *Arg = Marker->getArgOperand(0);
-    DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
-    bool Consumed = !isa<Constant>(Arg) && any_of(Arg->users(), [&](User *U) {
-      auto *Cmp = dyn_cast<ICmpInst>(U);
-      if (!Cmp || !Cmp->isEquality() ||
-          !isa<ConstantPointerNull>(Cmp->getOperand(1)))
-        return false;
-      return any_of(Cmp->uses(), [&](Use &UseOfTest) {
-        auto *Call = dyn_cast<CallBase>(UseOfTest.getUser());
-        if ((Call && Call->isBundleOperand(&UseOfTest)) ||
-            !DT.dominates(Marker, UseOfTest))
-          return false;
-        auto *User = cast<Instruction>(UseOfTest.getUser());
-        BasicBlock *UseBB = User->getParent();
-        if (auto *Phi = dyn_cast<PHINode>(User))
-          UseBB = Phi->getIncomingBlock(UseOfTest);
-        if (UseBB == Marker->getParent())
-          return true;
-        // Do not add a guard on every invocation for a null test that only
-        // runs on a cold arm of the inlined method.
+    Decisions.emplace_back(Marker, false);
+    if (!Budget || isa<Constant>(Arg))
+      continue;
+    auto [It, Inserted] = Tests.try_emplace(Arg);
+    if (Inserted) {
+      for (User *User : Arg->users()) {
+        if (!Budget)
+          break;
+        --Budget;
+        auto *Cmp = dyn_cast<ICmpInst>(User);
+        if (!Cmp || !Cmp->isEquality() ||
+            !isa<ConstantPointerNull>(Cmp->getOperand(1)))
+          continue;
+        for (Use &UseOfTest : Cmp->uses()) {
+          if (!Budget)
+            break;
+          if (hasProgramUse(UseOfTest, Budget))
+            It->second.push_back(&UseOfTest);
+        }
+      }
+    }
+    auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    for (Use *Test : It->second) {
+      if (!Budget)
+        break;
+      --Budget;
+      if (!DT.dominates(Marker, *Test))
+        continue;
+      auto *User = cast<Instruction>(Test->getUser());
+      BasicBlock *UseBB = User->getParent();
+      if (auto *Phi = dyn_cast<PHINode>(User))
+        UseBB = Phi->getIncomingBlock(*Test);
+      if (UseBB != Marker->getParent()) {
+        // Do not speculate on every invocation for a cold inlined arm.
         auto &BFI = FAM.getResult<BlockFrequencyAnalysis>(F);
-        return BFI.getBlockFreq(UseBB) >=
-               BFI.getBlockFreq(Marker->getParent()) * BranchProbability(1, 16);
-      });
-    });
+        if (BFI.getBlockFreq(UseBB) <
+            BFI.getBlockFreq(Marker->getParent()) * BranchProbability(1, 16))
+          continue;
+      }
+      Decisions.back().second = true;
+      break;
+    }
+  }
+  for (auto [Marker, Consumed] : Decisions) {
+    Value *Arg = Marker->getArgOperand(0);
     IRBuilder<> B(Marker);
     Value *Condition = B.getTrue();
     if (Consumed)
@@ -828,9 +884,8 @@ static bool resolveArgumentNullProfiles(Function &F,
           B.CreateICmpEQ(B.CreateIsNotNull(Arg), Marker->getArgOperand(1));
     Marker->replaceAllUsesWith(Condition);
     Marker->eraseFromParent();
-    Changed = true;
   }
-  return Changed;
+  return !Decisions.empty();
 }
 
 PreservedAnalyses InitializedArrayLoads::run(Function &F,
