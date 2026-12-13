@@ -123,3 +123,28 @@ define i32 @deep_selects(ptr addrspace(1) noundef %a, ptr addrspace(1) noundef %
 }
 
 !java-method-compilation = !{}
+
+; A shared arm at two depths, reused again below the first length read.
+; Check before a subsequent CSE pass could hide duplicate materialization.
+define i32 @diamond(ptr addrspace(1) noundef %a, ptr addrspace(1) noundef %b,
+                    i1 noundef %c, i1 noundef %d, i1 noundef %e, i1 noundef %f) {
+; CHECK-LABEL: define i32 @diamond(
+; CHECK: [[AB:%.*]] = select i1 %c, i32 %la, i32 %lb
+; CHECK-NEXT: [[LEFT:%.*]] = select i1 %d, i32 [[AB]], i32 %la
+; CHECK-NEXT: [[ROOT:%.*]] = select i1 %e, i32 [[LEFT]], i32 [[AB]]
+; CHECK: again:
+; CHECK-NEXT: [[OTHER:%.*]] = select i1 %f, i32 [[AB]], i32 [[LEFT]]
+; CHECK-NEXT: %sum = add i32 [[ROOT]], [[OTHER]]
+  %la = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  %lb = call i32 @jeandle.arraylength(ptr addrspace(1) %b)
+  %ab = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %left = select i1 %d, ptr addrspace(1) %ab, ptr addrspace(1) %a
+  %root = select i1 %e, ptr addrspace(1) %left, ptr addrspace(1) %ab
+  %other = select i1 %f, ptr addrspace(1) %ab, ptr addrspace(1) %left
+  %x = call i32 @jeandle.arraylength(ptr addrspace(1) noundef %root)
+  br label %again
+again:
+  %y = call i32 @jeandle.arraylength(ptr addrspace(1) noundef %other)
+  %sum = add i32 %x, %y
+  ret i32 %sum
+}

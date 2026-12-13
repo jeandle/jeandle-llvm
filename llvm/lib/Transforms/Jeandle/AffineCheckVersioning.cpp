@@ -93,6 +93,19 @@ struct VersionPlan {
   SmallVector<RangeCheck, 4> Checks;
   SmallVector<CheckCondition, 4> Conditions;
   SmallVector<BasicBlock *, 8> Exits;
+
+  unsigned conditionCost() const {
+    unsigned Size = 0;
+    for (const CheckCondition &C : Conditions)
+      Size += C.Nodes.size();
+    return Size;
+  }
+
+  unsigned cloneIRCost() const {
+    // CloneCost includes the body and live-out PHIs. Reserve branches for
+    // dedicated exits and both preheaders, plus rebuilt fast conditions.
+    return CloneCost - StateOperands + 2 * Exits.size() + 2 + conditionCost();
+  }
 };
 
 struct ExpandedRange {
@@ -770,13 +783,16 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
 }
 
 void widenCheckedIndexUses(const VersionPlan &Plan,
-                           ArrayRef<ExpandedRange> Ranges,
-                           ScalarEvolution &SE) {
+                           ArrayRef<ExpandedRange> Ranges, ScalarEvolution &SE,
+                           jeandle::CheckGrowthBudget &Growth,
+                           unsigned ReservedIR) {
   Loop *L = Plan.L;
   // The entry guard bounds each final index, even when its intermediate
   // arithmetic wraps. Expand its wide recurrence without widening those
   // intermediate operations or changing Java/deopt uses of the narrow value.
   SCEVExpander WideIndices(SE, "affine.index");
+  SCEVExpanderCleaner Cleaner(WideIndices);
+  SmallVector<std::pair<CastInst *, Value *>, 4> Replacements;
   SmallPtrSet<Instruction *, 16> Widened;
   for (const RangeCheck &Check : Plan.Checks) {
     // Preserve the controller's extension so standard IndVars can widen
@@ -814,9 +830,17 @@ void widenCheckedIndexUses(const VersionPlan &Plan,
       if (!WideIndices.isSafeToExpandAt(Wide, Cast))
         continue;
       Value *Replacement = WideIndices.expandCodeFor(Wide, Ty, Cast);
-      Cast->replaceAllUsesWith(Replacement);
+      Replacements.emplace_back(Cast, Replacement);
     }
   }
+  // Widening is optional. Keep the original casts if the expanded
+  // recurrences would exceed the space left by the versioned loop.
+  if (!Growth.fits(ReservedIR + WideIndices.getAllInsertedInstructions().size(),
+                   0))
+    return;
+  Cleaner.markResultUsed();
+  for (auto [Cast, Replacement] : Replacements)
+    Cast->replaceAllUsesWith(Replacement);
 }
 
 void removeProvedConditions(const VersionPlan &Plan) {
@@ -1067,7 +1091,7 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
 bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
                   LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
                   OptimizationRemarkEmitter &ORE, const GuardProfile &Profile,
-                  bool CanClone, unsigned &CloneBudget) {
+                  jeandle::CheckGrowthBudget &Growth, unsigned &CloneBudget) {
   Loop *L = Plan.L;
   BasicBlock *CheckBB = L->getLoopPreheader();
   Instruction *At = CheckBB->getTerminator();
@@ -1227,10 +1251,18 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     // fallback, entry branch, or speculative arithmetic.
     if (C->isZero())
       return false;
+    if (!Growth.fits(Plan.conditionCost(), 0))
+      return false;
     removeProvedConditions(Plan);
     return true;
   }
-  if (!CanClone) {
+  // Both the guard and the modular starts are speculative until this point.
+  // Count all inserted instructions, including dead intermediates that a
+  // later cleanup pass may remove.
+  unsigned ReservedIR = Plan.cloneIRCost() + GuardBB->size() +
+                        Expander.getAllInsertedInstructions().size();
+  if (Plan.CloneCost > CloneBudget ||
+      !Growth.fits(ReservedIR, Plan.StateOperands)) {
     emitMissed(ORE, L, "CloneBudget", "function clone budget exceeded");
     return false;
   }
@@ -1375,7 +1407,7 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   Entry.CreateCondBr(Guard, FastPH, Slow->getLoopPreheader());
   OldTerm->eraseFromParent();
   if (WidenCheckedIndices)
-    widenCheckedIndexUses(Plan, Ranges, SE);
+    widenCheckedIndexUses(Plan, Ranges, SE, Growth, ReservedIR);
   removeProvedConditions(Plan);
   addStringMetadataToLoop(L, VersionedMD, 1);
   addStringMetadataToLoop(Slow, VersionedMD, 1);
@@ -1420,15 +1452,16 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
       auto Plan = planVersion(L, SE, DT, AC, ORE, CloneBudget);
       if (!Plan)
         continue;
-      // Reserve the body and exit PHIs plus entry and dispatch plumbing.
-      // Still let a constant endpoint proof remove checks without cloning.
-      bool CanClone = Plan->CloneCost <= CloneBudget &&
-                      Growth.fits(Plan->CloneCost - Plan->StateOperands + 64,
-                                  Plan->StateOperands);
+      // The prefix uses a fixed bound calculation and exit selector.
+      // Each carried value needs a pseudo-exit PHI and may need an LCSSA PHI.
+      unsigned PrefixIR = Plan->cloneIRCost() + 24 +
+                          2 * llvm::range_size(L->getHeader()->phis());
+      bool CanConstrain = Plan->CloneCost <= CloneBudget &&
+                          Growth.fits(PrefixIR, Plan->StateOperands);
       GuardProfile Profile = getGuardProfile(*Plan, DT, FAM);
-      if ((!CanClone || !constrainAffinePrefix(*Plan, SE, DT, LI, Profile, TTI,
-                                               CloneBudget)) &&
-          !applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE, Profile, CanClone,
+      if ((!CanConstrain || !constrainAffinePrefix(*Plan, SE, DT, LI, Profile,
+                                                   TTI, CloneBudget)) &&
+          !applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE, Profile, Growth,
                         CloneBudget))
         continue;
       // All loop/SCEV/MemorySSA caches must be refreshed before planning a

@@ -287,9 +287,13 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
   if (Condition && isJavaCheckBranch(*BI))
     return {"Fail", isa<ICmpInst>(Condition) ? "in-loop-check"
                                              : "latch-check-conjunction"};
-  // A rebuilt latch can lose its branch marker while the comparison
-  // survives. Proving the current access safe says nothing about a check
-  // on the next iteration, even if recovery obscures the failure edge.
+  // Rebuilding the latch can lose either marker. A lone marker may be
+  // stale, but proving the current access safe does not rule out a check
+  // on the next iteration.
+  if (Condition && !isa<Constant>(Condition) &&
+      (BI->getMetadata(jeandle::Metadata::RangeCheck) ||
+       BI->getMetadata(jeandle::Metadata::NullCheck)))
+    return {"Unknown", "check-provenance-unknown"};
   if (auto *Cmp = dyn_cast_or_null<ICmpInst>(Condition))
     if (Cmp->getMetadata(jeandle::Metadata::RangeCheck) ||
         Cmp->getMetadata(jeandle::Metadata::NullCheck))

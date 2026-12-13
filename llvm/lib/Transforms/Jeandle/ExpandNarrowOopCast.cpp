@@ -79,7 +79,8 @@ class OopCastLowering {
     Constant *Result = C;
     auto *CE = dyn_cast<ConstantExpr>(C);
     if (CE && CE->getOpcode() == Instruction::AddrSpaceCast &&
-        jeandle::isOopCast(Ops[0]->getType(), CE->getType())) {
+        jeandle::isOopCast(Ops[0]->getType()->getScalarType(),
+                           CE->getType()->getScalarType())) {
       if (VerifyOnly || !isa<ConstantPointerNull>(Ops[0]))
         return createStringError("cannot lower constant oop addrspacecast");
       Result = ConstantPointerNull::get(cast<PointerType>(C->getType()));
@@ -145,8 +146,12 @@ class OopCastLowering {
       return Error::success();
     }
     auto *Cast = dyn_cast<AddrSpaceCastInst>(&I);
-    if (!Cast || !jeandle::isOopCast(Cast->getSrcTy(), Cast->getDestTy()))
+    if (!Cast || !jeandle::isOopCast(Cast->getSrcTy()->getScalarType(),
+                                     Cast->getDestTy()->getScalarType()))
       return Error::success();
+    // JavaOp helpers and the GC representation contract are scalar.
+    if (Cast->getType()->isVectorTy())
+      return createStringError("unsupported vector oop addrspacecast");
     if (VerifyOnly)
       return createStringError(
           "residual scalar oop addrspacecast before statepoints");

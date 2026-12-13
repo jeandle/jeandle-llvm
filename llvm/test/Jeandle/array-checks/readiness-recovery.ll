@@ -1,10 +1,11 @@
 ; RUN: opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output %s 2>&1 | FileCheck %s --check-prefix=BOTH
-; RUN: sed '/^  br i1 %again/s/, !jeandle.range.check !3//' %s | opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output 2>&1 | FileCheck %s --check-prefix=CMP
+; RUN: sed '/^  br i1 %again/s/, !jeandle.range.check !3//' %s | opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output 2>&1 | FileCheck %s --check-prefix=PARTIAL
+; RUN: sed '/^  %again = icmp/s/, !jeandle.range.check !3//' %s | opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output 2>&1 | FileCheck %s --check-prefix=PARTIAL
 ;
 ; The current store is in bounds, but the latch checks the next index.
 ; Reconstructing a live value before deopt obscures the direct recovery edge.
 ; BOTH: range_latch: loop loop: structural=Pass (single-latch-affine), elimination=Fail (in-loop-check)
-; CMP: range_latch: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (check-provenance-unknown)
+; PARTIAL: range_latch: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (check-provenance-unknown)
 
 declare void @llvm.experimental.deoptimize.isVoid(...)
 define void @range_latch(ptr addrspace(1) noundef nonnull %a) {

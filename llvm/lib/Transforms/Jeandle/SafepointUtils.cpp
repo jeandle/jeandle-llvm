@@ -435,6 +435,8 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
     if (!hasStableBatchBase(Base, Work))
       return nullptr;
     if (Ext) {
+      if (match(Start, m_ZExt(m_Specific(Base))))
+        return Distance;
       auto *Phi = dyn_cast<PHINode>(Start);
       if (!Phi || !Work.spend(Phi->getNumIncomingValues()))
         return nullptr;

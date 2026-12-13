@@ -152,3 +152,16 @@ define void @store(ptr addrspace(3) %n) {
   call hotspotcc void @jeandle.g1_pre_barrier_loaded_narrow(ptr addrspace(3) %n)
   ret void
 }
+
+; RUN: not opt -passes=expand-narrow-oop-cast -disable-output %t/vector.ll 2>&1 | FileCheck %s --check-prefix=VECTOR
+; RUN: not opt -passes=verify-jeandle-oop-casts -disable-output %t/vector.ll 2>&1 | FileCheck %s --check-prefix=VECTOR
+; VECTOR: error: @vector: unsupported vector oop addrspacecast
+
+;--- vector.ll
+target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
+!java-method-compilation = !{!0}
+!0 = !{i1 true, i1 false}
+define <2 x ptr addrspace(1)> @vector(<2 x ptr addrspace(3)> %v) "java-method"="0" gc "hotspotgc" {
+  %wide = addrspacecast <2 x ptr addrspace(3)> %v to <2 x ptr addrspace(1)>
+  ret <2 x ptr addrspace(1)> %wide
+}

@@ -14,6 +14,33 @@
 ; BIT: loop with header 'loop' in function 'wrong_mask' has an uncovered backedge path
 ; RESET: loop with header 'loop' in function 'unpolled_reset' has an uncovered backedge path
 
+; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=4 %t/delayed.ll 2>&1 | FileCheck %s --check-prefix=DELAYED
+; DELAYED: loop with header 'loop' in function 'duplicate_counter' has an uncovered backedge path
+
+;--- delayed.ll
+; Header PHIs update simultaneously. The values before polling are
+; 0, 0, 1, 1, 2, 2, 3, unlike the same-iteration merge in flattened.
+declare hotspotcc void @safepoint_handler(ptr)
+define void @duplicate_counter(ptr addrspace(2) %pollword, ptr %sink) "java-method" {
+entry: br label %loop
+loop:
+  %count = phi i64 [ 0, %entry ], [ %carry, %loop ], [ 0, %poll ], [ 0, %slow ]
+  %carry = phi i64 [ 0, %entry ], [ %next, %loop ], [ 0, %poll ], [ 0, %slow ]
+  store volatile i64 %count, ptr %sink
+  %next = add nuw i64 %count, 1
+  %full = icmp eq i64 %next, 4
+  br i1 %full, label %poll, label %loop
+poll:
+  %word = load volatile i64, ptr addrspace(2) %pollword, !jeandle.poll.word !0
+  %bits = and i64 %word, 1
+  %none = icmp eq i64 %bits, 0
+  br i1 %none, label %loop, label %slow
+slow:
+  call hotspotcc void @safepoint_handler(ptr null) ["deopt"()]
+  br label %loop
+}
+!0 = !{i64 1}
+
 ;--- covered.ll
 declare hotspotcc void @safepoint_handler(ptr)
 define void @flattened(ptr addrspace(2) %pollword) "java-method" {

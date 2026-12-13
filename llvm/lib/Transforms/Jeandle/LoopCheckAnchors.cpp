@@ -625,6 +625,13 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       if (!A.Open || (!A.Point && !R.HasLoop[A.Group]) ||
           !Visible(A.Branch->getParent()))
         continue;
+      // An empty anchor is just a destination. Once it carries a guard,
+      // exposing it to an outer region can speculate that guard again.
+      if (A.Branch->getCondition() != A.Condition &&
+          !Profitable(A.Branch->getParent())) {
+        remark(F, "profitability", A.Branch);
+        continue;
+      }
       if (!canonical(A)) {
         remark(F, "anchor-shape", A.Branch);
         continue;

@@ -196,8 +196,13 @@ bool hasPollingCounter(Loop &L, DominatorTree &DT,
           Valid = false;
         Next = U.get();
         Steps.push_back(&U);
-      } else if (auto *P = dyn_cast<PHINode>(U.get());
-                 P && Merge == &Phi && P != &Phi && P->getParent() == Pred) {
+      } else if (auto *P = dyn_cast<PHINode>(U.get())) {
+        // Only a separate latch merges values from this iteration. Header
+        // PHIs on a self-edge read each other's previous values in parallel.
+        if (Merge != &Phi || Pred == Header || P->getParent() != Pred) {
+          Valid = false;
+          break;
+        }
         for (const Use &Arm : P->incoming_values())
           Incoming.push_back(&Arm);
       } else {

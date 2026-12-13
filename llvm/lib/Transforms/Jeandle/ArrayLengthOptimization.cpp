@@ -34,6 +34,7 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
@@ -131,6 +132,7 @@ class LengthCSE {
   DominatorTree &DT;
   LoopInfo &LI;
   AssumptionCache &AC;
+  std::optional<jeandle::CheckGrowthBudget> Growth;
   unsigned MergeAttempts = 0;
   std::optional<bool> ReducibleCFG;
 
@@ -279,54 +281,81 @@ class LengthCSE {
     return Common;
   }
 
+  struct LengthPlan {
+    SmallVector<LengthExpr, 8> Exprs;
+    SmallDenseMap<Value *, unsigned, 8> Indices;
+    unsigned Budget = 512;
+    unsigned Selects = 0;
+  };
+
   std::optional<unsigned> planLength(Value *Array, Instruction *Use,
-                                     SmallVectorImpl<LengthExpr> &Exprs,
-                                     unsigned &Budget, unsigned Depth = 0) {
-    if (!Budget || Depth == 16 || Exprs.size() >= 64)
+                                     LengthPlan &Plan, unsigned Depth = 0) {
+    if (!Plan.Budget || Depth == 16)
       return std::nullopt;
-    --Budget;
+    --Plan.Budget;
     Array = getArrayIdentity(Array, Use);
-    if (Value *Length = Available.lookup(Array)) {
-      Exprs.push_back({Length});
-      return Exprs.size() - 1;
-    }
-    if (auto *SI = dyn_cast<SelectInst>(Array)) {
-      if (!jeandle::isProvenDefined(SI->getCondition()))
-        return std::nullopt;
-      auto T = planLength(SI->getTrueValue(), Use, Exprs, Budget, Depth + 1);
-      if (!T)
-        return std::nullopt;
-      auto F = planLength(SI->getFalseValue(), Use, Exprs, Budget, Depth + 1);
-      if (!F || Exprs.size() >= 64)
-        return std::nullopt;
-      Exprs.push_back({nullptr, SI, *T, *F});
-      return Exprs.size() - 1;
-    }
-    if (isa<PHINode>(Array))
-      if (Value *Length = commonLength(Array, Use, Budget)) {
-        Exprs.push_back({Length});
-        return Exprs.size() - 1;
+    if (auto It = Plan.Indices.find(Array); It != Plan.Indices.end())
+      return It->second;
+    if (Plan.Exprs.size() >= 64)
+      return std::nullopt;
+
+    LengthExpr Expr{Available.lookup(Array)};
+    if (!Expr.Length) {
+      if (auto *SI = dyn_cast<SelectInst>(Array)) {
+        if (!jeandle::isProvenDefined(SI->getCondition()))
+          return std::nullopt;
+        auto T = planLength(SI->getTrueValue(), Use, Plan, Depth + 1);
+        if (!T)
+          return std::nullopt;
+        auto F = planLength(SI->getFalseValue(), Use, Plan, Depth + 1);
+        if (!F || Plan.Exprs.size() >= 64)
+          return std::nullopt;
+        Expr = {nullptr, SI, *T, *F};
+        ++Plan.Selects;
+      } else {
+        if (!isa<PHINode>(Array))
+          return std::nullopt;
+        Expr.Length = commonLength(Array, Use, Plan.Budget);
+        if (!Expr.Length)
+          return std::nullopt;
       }
-    return std::nullopt;
+    }
+    unsigned Index = Plan.Exprs.size();
+    Plan.Indices.insert({Array, Index});
+    Plan.Exprs.push_back(Expr);
+    return Index;
   }
 
   Value *relatedLength(CallInst *CI, Value *Array) {
     if (!isa<SelectInst, PHINode>(Array))
       return nullptr;
-    SmallVector<LengthExpr, 8> Exprs;
-    unsigned Budget = 512;
-    auto Root = planLength(Array, CI, Exprs, Budget);
+    LengthPlan Plan;
+    auto Root = planLength(Array, CI, Plan);
     if (!Root)
       return nullptr;
-    // No IR is created until every arm has been certified. Build in postorder
-    // and reuse identical arms without manufacturing redundant selects.
+    // One length call disappears. Charge the remaining unique selects before
+    // materializing any part of the graph.
+    if (Plan.Selects > 1) {
+      if (!Growth)
+        Growth.emplace(*CI->getFunction());
+      if (!Growth->fits(Plan.Selects - 1, 0))
+        return nullptr;
+      Growth->charge(Plan.Selects - 1, 0);
+    }
     IRBuilder<> Builder(CI);
-    for (LengthExpr &E : Exprs)
-      if (E.Choice)
-        E.Length =
-            Builder.CreateSelect(E.Choice->getCondition(), Exprs[E.True].Length,
-                                 Exprs[E.False].Length, "array.length");
-    return Exprs[*Root].Length;
+    for (LengthExpr &E : Plan.Exprs) {
+      if (!E.Choice)
+        continue;
+      Value *T = Plan.Exprs[E.True].Length;
+      Value *F = Plan.Exprs[E.False].Length;
+      E.Length = T == F ? T
+                        : Builder.CreateSelect(E.Choice->getCondition(), T, F,
+                                               "array.length");
+      // Publish shared subgraphs only in the current dominance scope.
+      if (E.Choice != Array)
+        Available.insert(E.Choice, E.Length);
+    }
+    return Plan.Exprs[*Root].Length;
   }
 
   Value *translateArray(Value *Array, BasicBlock *BB, BasicBlock *Pred) {

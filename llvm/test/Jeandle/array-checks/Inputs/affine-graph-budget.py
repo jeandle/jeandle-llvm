@@ -89,3 +89,51 @@ exit:
             assert "affine.check" not in result.stdout, f"{shape} PHI ({width}) exceeded the graph budget"
             assert "%ok = icmp ult" in result.stdout
 print("graph budget: small direct/selected PHIs accepted; 257/4096 incoming values retained")
+
+# Dynamic index starts, steps and widened address uses can cost more than
+# the cloned loop. The same loop should still be versioned with enough room.
+def dynamic_ranges(padding):
+    args = ", ".join(f"i32 noundef %off{k}, i32 noundef %scale{k}, "
+                     f"i32 noundef range(i32 0, -2147483648) %len{k}" for k in range(8))
+    prefix = "  call void @use(i64 0)\n" * padding
+    checks = "".join(f"""  %prod{k} = mul i32 %base, %scale{k}
+  %idx{k} = add i32 %prod{k}, %off{k}
+  %ok{k} = icmp ult i32 %idx{k}, %len{k}
+  br i1 %ok{k}, label %good{k}, label %fail
+good{k}:
+  %wide{k} = zext i32 %idx{k} to i64
+  call void @use(i64 %wide{k})
+""" for k in range(8))
+    return f"""declare void @use(i64)
+define void @budget(i32 noundef %n, {args}) {{
+entry:
+{prefix}  %enter = icmp sgt i32 %n, 0
+  br i1 %enter, label %pre, label %exit
+pre:
+  br label %loop
+loop:
+  %i = phi i32 [0, %pre], [%next, %good7]
+  %base = add i32 %i, 7
+{checks}  %next = add i32 %i, 1
+  %again = icmp slt i32 %next, %n
+  br i1 %again, label %loop, label %exit, !prof !0
+fail:
+  ret void
+exit:
+  ret void
+}}
+!java-method-compilation = !{{}}
+!0 = !{{!"branch_weights", i32 127, i32 1}}
+"""
+
+
+for padding in (0, 9770, 9824):
+    result = subprocess.run([opt, "-S", "-verify-each",
+        "-passes=loop-simplify,lcssa,jeandle-affine-check-versioning"],
+        input=dynamic_ranges(padding), check=True, capture_output=True, text=True)
+    assert ("affine.fast" in result.stdout) == (padding != 9824), padding
+    # At 9770 the clone fits, but widening its address recurrences does not.
+    assert ("call void @use(i64 %wide0)" in result.stdout) == (padding != 0), padding
+    if padding == 9824:
+        assert "%ok0 = icmp ult" in result.stdout
+        assert "affine.start" not in result.stdout
