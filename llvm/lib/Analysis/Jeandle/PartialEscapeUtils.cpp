@@ -230,10 +230,6 @@ bool isJeandleGetClass(const CallBase *CB) {
   return isJeandleCallNamed(CB, "jeandle.get_class");
 }
 
-bool isJeandleCheckInstanceOf(const CallBase *CB) {
-  return getJavaTypeCheckKind(CB) == JavaTypeCheckKind::NonNullObject;
-}
-
 bool isJeandleCheckIfValueBased(const CallBase *CB) {
   return isJeandleCallNamed(CB, "jeandle.check_if_value_based");
 }

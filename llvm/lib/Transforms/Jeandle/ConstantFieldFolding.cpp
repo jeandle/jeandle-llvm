@@ -458,16 +458,6 @@ bool foldStringGetCharCall(CallInst *CI, const jeandle::VMCallbacks &CB,
   return true;
 }
 
-bool isArrayLengthCall(CallInst *CI) {
-  Function *Callee = CI ? CI->getCalledFunction() : nullptr;
-  return Callee && Callee->getName() == "jeandle.arraylength" &&
-         CI->getFunctionType() == Callee->getFunctionType() &&
-         !CI->getFunctionType()->isVarArg() && CI->arg_size() == 1 &&
-         CI->getType()->isIntegerTy(32) &&
-         isWideOopType(CI->getArgOperand(0)->getType()) &&
-         !CI->hasOperandBundles() && !CI->isMustTailCall();
-}
-
 bool foldArrayLengthCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                          const DenseMap<Value *, int> &ConstOops,
                          const jeandle::VMConstants &VMConsts) {
@@ -723,12 +713,70 @@ bool rewriteGetClassMirrorComparison(ICmpInst *Cmp,
 
 // The receiver PHIs and selects survive a folding round. Track replacements
 // of projected values and retry failed projections only in the next round.
-using KlassProjections = DenseMap<Value *, WeakTrackingVH>;
+struct KlassProjections {
+  DenseMap<Value *, WeakTrackingVH> Klasses;
+  DenseMap<Value *, WeakTrackingVH> MirrorHandles;
+};
+
+static Value *allocationKlass(CallBase *Alloc) {
+  return jeandle::pea::extractAllocationKlass(Alloc) ? Alloc->getArgOperand(0)
+                                                     : nullptr;
+}
+
+// Resolve every mirror before adding any globals. The VM registers the
+// java.lang.Class constants with the current compilation's oop recorder.
+static bool mapMirrorHandles(Module &M, const jeandle::VMCallbacks &CB,
+                             MutableArrayRef<Value *> Klasses) {
+  SmallVector<int, 4> IDs;
+  for (Value *Klass : Klasses) {
+    int ID = CB.GetJavaMirror(jeandle::extractKlassConstant(Klass));
+    if (ID < 0)
+      return false;
+    IDs.push_back(ID);
+  }
+  for (auto [Klass, ID] : zip(Klasses, IDs))
+    Klass = getOrCreateOopHandle(M, ID);
+  return true;
+}
+
+// Only the address of a GC-updated oop slot survives across safepoints.
+// Keep the actual managed load at the query, preserving its Java type.
+static LoadInst *projectMirror(CallInst *CI, const jeandle::VMCallbacks &CB,
+                               KlassProjections &Projections) {
+  if (!CB.GetJavaMirror || !CB.GetOopHandleName)
+    return nullptr;
+  Value *Object = CI->getArgOperand(0);
+  auto [It, Inserted] = Projections.MirrorHandles.try_emplace(Object);
+  if (Inserted)
+    It->second = projectAllocationProperty(
+        Object, PointerType::get(CI->getContext(), 0), allocationKlass, nullptr,
+        [&](MutableArrayRef<Value *> Klasses) {
+          return mapMirrorHandles(*CI->getModule(), CB, Klasses);
+        });
+  Value *Handle = It->second;
+  if (!Handle)
+    return nullptr;
+
+  IRBuilder<> B(CI);
+  LoadInst *Mirror = createOopHandleLoad(B, Handle);
+  jeandle::JavaType Ty = jeandle::getJavaType(CI, nullptr, nullptr, nullptr);
+  if (Ty.isKnown()) {
+    Mirror->setMetadata(
+        jeandle::Metadata::JavaKlass,
+        MDNode::get(CI->getContext(),
+                    ConstantAsMetadata::get(B.getInt64(Ty.Klass))));
+    if (Ty.Exact)
+      Mirror->setMetadata(jeandle::Metadata::JavaKlassExact,
+                          MDNode::get(CI->getContext(), {}));
+  }
+  return Mirror;
+}
 
 // Fresh objects are non-null on their normal continuation. The Klass operand
 // already names VM metadata recorded for that allocation. Keep independent
 // identity uses of the merged oop (including deopt state) untouched.
 bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror,
+                              const jeandle::VMCallbacks &CB,
                               KlassProjections &Projections) {
   Value *Object = CI->getArgOperand(0);
   if (!isa<PHINode, SelectInst>(Object))
@@ -744,6 +792,11 @@ bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror,
 
   Function *Mirror = nullptr;
   if (GetMirror) {
+    if (LoadInst *Load = projectMirror(CI, CB, Projections)) {
+      CI->replaceAllUsesWith(Load);
+      CI->eraseFromParent();
+      return true;
+    }
     Mirror = CI->getModule()->getFunction("jeandle.klass_mirror");
     if (!Mirror || Mirror->getCallingConv() != CI->getCallingConv() ||
         Mirror->getFunctionType() !=
@@ -754,14 +807,9 @@ bool foldAllocationKlassMerge(CallInst *CI, bool GetMirror,
     return false;
   }
 
-  auto [It, Inserted] = Projections.try_emplace(Object);
+  auto [It, Inserted] = Projections.Klasses.try_emplace(Object);
   if (Inserted)
-    It->second = projectAllocationProperty(
-        Object, KlassTy, [](CallBase *Alloc) -> Value * {
-          return jeandle::pea::extractAllocationKlass(Alloc)
-                     ? Alloc->getArgOperand(0)
-                     : nullptr;
-        });
+    It->second = projectAllocationProperty(Object, KlassTy, allocationKlass);
   Value *Replacement = It->second;
   if (!Replacement)
     return false;
@@ -786,9 +834,9 @@ bool foldGetClassCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                       KlassProjections &Projections) {
   if (!isGetClassCall(CI))
     return false;
-  if (foldAllocationKlassMerge(CI, /*GetMirror=*/true, Projections))
+  if (foldAllocationKlassMerge(CI, /*GetMirror=*/true, CB, Projections))
     return true;
-  if (!CB.GetJavaMirror)
+  if (!CB.GetJavaMirror || !CB.GetOopHandleName)
     return false;
 
   Value *Receiver = CI->getArgOperand(0);
@@ -833,7 +881,7 @@ bool foldLoadKlassCall(CallInst *CI, const jeandle::VMCallbacks &CB,
                        KlassProjections &Projections) {
   if (!isLoadKlassCall(CI))
     return false;
-  if (foldAllocationKlassMerge(CI, /*GetMirror=*/false, Projections))
+  if (foldAllocationKlassMerge(CI, /*GetMirror=*/false, CB, Projections))
     return true;
 
   Value *Receiver = CI->getArgOperand(0);
@@ -1907,7 +1955,7 @@ PreservedAnalyses ConstantFieldFolding::run(Function &F,
         if (auto *CI = dyn_cast<CallInst>(&I)) {
           if (jeandle::isStringGetChar(*CI))
             StringGetCharCalls.push_back(CI);
-          if (isArrayLengthCall(CI))
+          if (isFoldableArrayLength(*CI))
             ArrayLengthCalls.push_back(CI);
           if (isLoadKlassCall(CI))
             LoadKlassCalls.push_back(CI);

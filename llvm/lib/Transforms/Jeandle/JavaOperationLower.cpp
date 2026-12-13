@@ -16,6 +16,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
@@ -105,6 +106,15 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
 
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();
+      // A dead AS_NO_KEEPALIVE read needs no CPUOrder. Drop the complete
+      // operation before inlining, while we can still identify its barrier.
+      if (CB->use_empty() && jeandle::isReferenceRefersTo(*CB)) {
+        CB->eraseFromParent();
+        if (FAM)
+          FAM->invalidate(*Caller, PreservedAnalyses::none());
+        Changed = true;
+        continue;
+      }
       InlineFunctionInfo IFI(GetAssumptionCache, &PSI, nullptr, nullptr);
       InlineResult Res = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                         &GetAAR(F), /*InsertLifetime=*/true);

@@ -63,7 +63,7 @@ namespace {
 
 static Value *resolveArrayLength(Value *Receiver, Type *Ty,
                                  const DataLayout &DL,
-                                 SmallPtrSetImpl<Value *> &Allocations) {
+                                 SmallVectorImpl<Value *> &Allocations) {
   auto Strip = [&](Value *V) -> Value * {
     int64_t Offset = 0;
     bool NonConstant = false;
@@ -71,9 +71,12 @@ static Value *resolveArrayLength(Value *Receiver, Type *Ty,
         jeandle::pea::stripPointerCastsAndOffsets(V, DL, &Offset, &NonConstant);
     return NonConstant || Offset ? nullptr : Base;
   };
-  auto GetLength = [&](CallBase *Alloc) {
-    Allocations.insert(Alloc);
-    return jeandle::pea::getJeandleNewArrayLength(Alloc);
+  auto GetLength = [&](CallBase *Alloc) -> Value * {
+    Value *Len = jeandle::pea::getJeandleNewArrayLength(Alloc);
+    if (!Len || Len->getType() != Ty)
+      return nullptr;
+    Allocations.push_back(Alloc);
+    return Len;
   };
   Value *Base = Strip(Receiver);
   if (!Base)
@@ -187,42 +190,42 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
     WeakTrackingVH Len;
   };
   SmallVector<Fold, 8> Folds;
-  // The collection phase never RAUWs a receiver or a projected value.
+  // Every successful cache insertion commits one fold and registers all its
+  // allocation candidates. A hit only has to add the new use of the length.
   DenseMap<Value *, Value *> Lengths;
   SmallVector<WeakTrackingVH, 8> Candidates;
   SmallPtrSet<Value *, 16> CandidateSet;
   for (BasicBlock &BB : F) {
+    // Dominance is vacuous in unreachable blocks. A query there may even
+    // supply the length of its own receiver.
+    if (!DT.isReachableFromEntry(&BB))
+      continue;
     for (Instruction &I : BB) {
       auto *CB = dyn_cast<CallBase>(&I);
-      if (!CB || !jeandle::pea::isJeandleArrayLength(CB) || CB->arg_size() != 1)
-        continue;
-      // Only plain calls and invokes are foldable forms; anything more
-      // exotic (callbr, ...) is left untouched.
-      if (!isa<CallInst>(CB) && !isa<InvokeInst>(CB))
+      if (!CB || !isFoldableArrayLength(*CB))
         continue;
 
+      // Validate the use before projecting. Each length is an allocation
+      // operand, and a new PHI/select is placed at its receiver merge, so
+      // the projection is available wherever the receiver is available.
       Value *Receiver = CB->getArgOperand(0);
-      SmallPtrSet<Value *, 8> Allocations;
+      if (!DT.dominates(Receiver, CB))
+        continue;
       auto [It, Inserted] = Lengths.try_emplace(Receiver, nullptr);
-      if (Inserted)
+      if (Inserted) {
+        SmallVector<Value *, 4> Allocations;
         It->second =
             resolveArrayLength(Receiver, CB->getType(), DL, Allocations);
-      Value *Len = It->second;
-      if (!Len || Len->getType() != CB->getType())
-        continue; // non-standard declaration; both are i32 in practice.
-
-      // Dominance is REQUIRED, not merely defensive: a length defined inside
-      // a loop (e.g. feeding a back-edge new_array) legally dominates the
-      // back edge but NOT an arraylength call after the loop. Constants and
-      // arguments need no check.
-      if (auto *LenI = dyn_cast<Instruction>(Len))
-        if (!DT.dominates(LenI, CB))
-          continue;
-
-      Folds.push_back({CB, Len});
-      for (Value *Allocation : Allocations)
-        if (CandidateSet.insert(Allocation).second)
-          Candidates.push_back(Allocation);
+        if (It->second)
+          for (Value *Allocation : Allocations)
+            if (CandidateSet.insert(Allocation).second)
+              Candidates.push_back(Allocation);
+      }
+      if (Value *Len = It->second) {
+        assert(Len->getType() == CB->getType() && DT.dominates(Len, CB) &&
+               "length must be available at every reachable receiver use");
+        Folds.push_back({CB, Len});
+      }
     }
   }
 

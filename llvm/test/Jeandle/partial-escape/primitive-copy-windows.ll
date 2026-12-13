@@ -172,7 +172,7 @@ define void @publish_to_field(ptr addrspace(1) %holder) gc "hotspotgc" {
 ; CHECK-LABEL: @private_destination(
 ; CHECK: %dst = call ptr addrspace(1) @jeandle.new_array
 ; CHECK-NOT: @jeandle.new_array
-; CHECK-COUNT-8: store i32 %x, ptr addrspace(1)
+; CHECK-COUNT-8: store atomic i32 %x, ptr addrspace(1) {{.*}} unordered, align 4, !tbaa
 ; CHECK-NOT: store
 ; CHECK-NOT: @jeandle.copy
 ; CHECK: load atomic i32
@@ -216,5 +216,55 @@ define void @published_destination(i32 %x) gc "hotspotgc" {
   %p = getelementptr i8, ptr addrspace(1) %src, i64 16
   store i32 %x, ptr addrspace(1) %p
   call void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dst, i64 1, i64 1, ptr null, ptr null, i64 1, i64 256) #0
+  ret void
+}
+
+; Atomicity of an unsafe transfer depends on both offsets and the byte count,
+; independently of the primitive array element types.
+; CHECK-LABEL: @unsafe_to_heap(
+; CHECK-NOT: call
+; CHECK: store atomic i64 %word, ptr addrspace(1) {{.*}} unordered, align 8
+; CHECK-NOT: call
+; CHECK: ret void
+define void @unsafe_to_heap(ptr addrspace(1) nonnull "java-klass"="12345" %dst, i64 %word) gc "hotspotgc" {
+  %a = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12345 to ptr), i32 8, i32 24, i32 16, i32 1048576, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %a, i64 16
+  store i64 %word, ptr addrspace(1) %p, align 8
+  call hotspotcc void @jeandle.unsafe_copy_memory(ptr addrspace(1) %a, i64 16, ptr addrspace(1) %dst, i64 24, i64 8, i1 false, i1 false)
+  ret void
+}
+
+; CHECK-LABEL: @unsafe_from_heap(
+; CHECK-NOT: call
+; CHECK: [[WORD:%.*]] = load atomic i64, ptr addrspace(1) {{.*}} unordered, align 8
+; CHECK-NOT: load
+; CHECK-NOT: call
+; LE: trunc i64 [[WORD]] to i8
+; BE: lshr i64 [[WORD]], 56
+; CHECK: ret i8
+define i8 @unsafe_from_heap(ptr addrspace(1) nonnull "java-klass"="12345" %src) gc "hotspotgc" {
+  %a = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12345 to ptr), i32 8, i32 24, i32 16, i32 1048576, i1 false, i1 false)
+  call hotspotcc void @jeandle.unsafe_copy_memory(ptr addrspace(1) %src, i64 16, ptr addrspace(1) %a, i64 16, i64 8, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %a, i64 16
+  %v = load i8, ptr addrspace(1) %p
+  ret i8 %v
+}
+
+; CHECK-LABEL: @unsafe_odd_offset(
+; CHECK-NOT: call
+; CHECK-COUNT-2: store atomic i8 {{.*}} unordered, align 1
+; CHECK-NOT: call
+; CHECK: ret void
+define void @unsafe_odd_offset(ptr addrspace(1) nonnull "java-klass"="12345" %dst) gc "hotspotgc" {
+  %a = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12346 to ptr), i32 1, i32 24, i32 16, i32 1048576, i1 false, i1 false)
+  call hotspotcc void @jeandle.unsafe_copy_memory(ptr addrspace(1) %a, i64 17, ptr addrspace(1) %dst, i64 16, i64 2, i1 false, i1 false)
+  ret void
+}
+
+; CHECK-LABEL: @unsafe_unknown_type(
+; CHECK: call hotspotcc void @jeandle.unsafe_copy_memory
+define void @unsafe_unknown_type(ptr addrspace(1) nonnull %dst) gc "hotspotgc" {
+  %a = call ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 12345 to ptr), i32 4, i32 24, i32 16, i32 1048576, i1 false, i1 false)
+  call hotspotcc void @jeandle.unsafe_copy_memory(ptr addrspace(1) %a, i64 16, ptr addrspace(1) %dst, i64 16, i64 4, i1 false, i1 false)
   ret void
 }

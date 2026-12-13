@@ -360,7 +360,6 @@ Value *getJeandleNewArrayLength(const CallBase *CB);
 bool isJeandleArrayLength(const CallBase *CB);
 bool isJeandleLoadKlass(const CallBase *CB);
 bool isJeandleGetClass(const CallBase *CB);
-bool isJeandleCheckInstanceOf(const CallBase *CB);
 bool isJeandleCheckIfValueBased(const CallBase *CB);
 bool isJeandleArrayStoreCheck(const CallBase *CB);
 bool isJeandleMonitorEnter(const CallBase *CB);

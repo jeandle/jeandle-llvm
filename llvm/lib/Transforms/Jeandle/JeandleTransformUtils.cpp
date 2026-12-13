@@ -17,10 +17,8 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
-#include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
@@ -106,9 +104,11 @@ struct PropertyGraph {
 
 } // namespace
 
-Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
-                                 function_ref<Value *(CallBase *)> GetProperty,
-                                 function_ref<Value *(Value *)> StripWrapper) {
+Value *projectAllocationProperty(
+    Value *Receiver, Type *PropertyTy,
+    function_ref<Value *(CallBase *)> GetProperty,
+    function_ref<Value *(Value *)> StripWrapper,
+    function_ref<bool(MutableArrayRef<Value *>)> MapProperties) {
   Value *Base = StripWrapper ? StripWrapper(Receiver) : Receiver;
   if (!Base || !isa<PHINode, SelectInst>(Base))
     return nullptr;
@@ -202,6 +202,24 @@ Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
   if (SawWrapper && !Root->Property)
     return nullptr;
 
+  // Defer VM lookups and creation of globals until the entire graph can
+  // be projected. Visit each distinct property once, in discovery order.
+  if (MapProperties) {
+    SmallDenseMap<Value *, unsigned, 4> Indices;
+    SmallVector<Value *, 4> Properties;
+    for (PropertyNode &N : Nodes)
+      if (N.Property &&
+          Indices.try_emplace(N.Property, Properties.size()).second)
+        Properties.push_back(N.Property);
+    if (!MapProperties(Properties))
+      return nullptr;
+    for (PropertyNode &N : Nodes)
+      if (N.Property) {
+        N.Property = Properties[Indices.lookup(N.Property)];
+        assert(N.Property->getType() == PropertyTy && "wrong property type");
+      }
+  }
+
   for (PropertyNode *N : ToBuild) {
     if (auto *PN = dyn_cast<PHINode>(N->Input)) {
       N->Property = PHINode::Create(PropertyTy, PN->getNumIncomingValues(),
@@ -220,24 +238,6 @@ Value *projectAllocationProperty(Value *Receiver, Type *PropertyTy,
       for (auto [Child, Block] : zip(N->Inputs, PN->blocks()))
         cast<PHINode>(N->Property)->addIncoming(Child->Property, Block);
   return Root->Property;
-}
-
-bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
-                      const DataLayout &DL, LazyValueInfo &LVI) {
-  SimplifyQuery SQ(DL, &DT, nullptr, Query);
-  if (isKnownNonZero(Receiver, SQ))
-    return true;
-
-  // ValueTracking bounds its search through uses for a dominating null check.
-  // Query the existing block facts as well, so later frame-state uses cannot
-  // hide the non-null edge that reaches this operation.
-  auto *PtrTy = dyn_cast<PointerType>(Receiver->getType());
-  if (!PtrTy)
-    return false;
-  auto *NonNull = dyn_cast_or_null<ConstantInt>(LVI.getPredicateAt(
-      CmpInst::ICMP_NE, Receiver, ConstantPointerNull::get(PtrTy), Query,
-      /*UseBlockValue=*/true));
-  return NonNull && NonNull->isOne();
 }
 
 std::optional<JavaVirtualCallSite> getJavaVirtualCallSite(InvokeInst &CB) {
@@ -618,7 +618,7 @@ OperandBundleDef createPreCallDeoptBundle(InvokeInst &CB) {
   return OperandBundleDef("deopt", Args);
 }
 
-LoadInst *createConstOopLoad(Module &M, IRBuilder<> &Builder, int OopId) {
+GlobalVariable *getOrCreateOopHandle(Module &M, int OopId) {
   LLVMContext &Ctx = M.getContext();
   Type *OopTy = PointerType::get(Ctx, jeandle::AddrSpace::JavaHeapAddrSpace);
   const auto *CB = jeandle::getVMCallbacks();
@@ -626,9 +626,19 @@ LoadInst *createConstOopLoad(Module &M, IRBuilder<> &Builder, int OopId) {
   std::string Name = CB->GetOopHandleName(OopId);
   GlobalVariable *GV = cast<GlobalVariable>(M.getOrInsertGlobal(Name, OopTy));
   GV->setDSOLocal(true);
-  LoadInst *LI = Builder.CreateLoad(OopTy, GV, "folded.oop");
+  return GV;
+}
+
+LoadInst *createOopHandleLoad(IRBuilder<> &Builder, Value *Handle) {
+  LLVMContext &Ctx = Builder.getContext();
+  Type *OopTy = PointerType::get(Ctx, jeandle::AddrSpace::JavaHeapAddrSpace);
+  LoadInst *LI = Builder.CreateLoad(OopTy, Handle, "folded.oop");
   LI->setMetadata(LLVMContext::MD_nonnull, MDNode::get(Ctx, {}));
   return LI;
+}
+
+LoadInst *createConstOopLoad(Module &M, IRBuilder<> &Builder, int OopId) {
+  return createOopHandleLoad(Builder, getOrCreateOopHandle(M, OopId));
 }
 
 void appendVirtualObjectDescriptor(SmallVectorImpl<Value *> &Args,

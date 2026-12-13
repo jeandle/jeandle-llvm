@@ -9,9 +9,12 @@
 
 #include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/VMCallback.h"
 
 using namespace llvm;
 
@@ -69,4 +72,63 @@ bool LVINullEdgeOracle::operator()(Value *V, BasicBlock *FromBB,
   Constant *C = LVI.getPredicateOnEdge(
       ICmpInst::ICMP_EQ, V, ConstantPointerNull::get(PT), FromBB, ToBB);
   return C && C->isOneValue();
+}
+
+bool llvm::isKnownNonNullAt(Value *Receiver, Instruction *Query,
+                            DominatorTree &DT, const DataLayout &DL,
+                            LazyValueInfo &LVI) {
+  SimplifyQuery SQ(DL, &DT, nullptr, Query);
+  if (isKnownNonZero(Receiver, SQ))
+    return true;
+
+  // ValueTracking bounds its search through uses for a dominating null check.
+  // Query the existing block facts as well, so later frame-state uses cannot
+  // hide the non-null edge that reaches this operation.
+  auto *PtrTy = dyn_cast<PointerType>(Receiver->getType());
+  if (!PtrTy)
+    return false;
+  auto *NonNull = dyn_cast_or_null<ConstantInt>(LVI.getPredicateAt(
+      CmpInst::ICMP_NE, Receiver, ConstantPointerNull::get(PtrTy), Query,
+      /*UseBlockValue=*/true));
+  return NonNull && NonNull->isOne();
+}
+
+std::optional<bool> llvm::evaluateObjectCheck(Value *Obj, uintptr_t SuperKlass,
+                                              Instruction *Context,
+                                              DominatorTree &DT,
+                                              LVINullEdgeOracle IsNullEdge) {
+  const auto *CB = jeandle::getVMCallbacks();
+  if (!CB || !CB->IsSubtype || !CB->IsInterface)
+    return std::nullopt;
+  if (CB->IsObjectKlass && CB->IsObjectKlass(SuperKlass))
+    return true;
+
+  jeandle::JavaType ObjType =
+      jeandle::getJavaType(Obj, &DT, Context, IsNullEdge);
+  if ((ObjType.isKnown() && CB->IsSubtype(ObjType.Klass, SuperKlass)) ||
+      ObjType.Interfaces.contains(SuperKlass))
+    return true;
+
+  if (ObjType.isKnown() &&
+      jeandle::areKlassesIncompatible(ObjType.Klass, ObjType.Exact, SuperKlass))
+    return false;
+
+  // Excluding X also excludes every subtype of X.
+  for (uintptr_t Excluded : ObjType.ExcludedKlasses)
+    if (CB->IsSubtype(SuperKlass, Excluded))
+      return false;
+
+  return std::nullopt;
+}
+
+uintptr_t llvm::getExactArrayComponentKlass(Value *Array, Instruction *Context,
+                                            DominatorTree &DT,
+                                            LVINullEdgeOracle IsNullEdge) {
+  const auto *CB = jeandle::getVMCallbacks();
+  if (!CB || !CB->ArrayElementKlass ||
+      !isKnownNonNullAt(Array, Context, DT, Context->getDataLayout(),
+                        IsNullEdge.LVI))
+    return 0;
+  jeandle::JavaType T = jeandle::getJavaType(Array, &DT, Context, IsNullEdge);
+  return T.isKnown() && T.Exact ? CB->ArrayElementKlass(T.Klass) : 0;
 }

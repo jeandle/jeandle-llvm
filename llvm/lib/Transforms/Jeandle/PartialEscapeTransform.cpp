@@ -71,6 +71,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/HeapAccess.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Metadata.h"
@@ -1403,7 +1404,9 @@ void jeandle::ReplaceCallEffect::apply(jeandle::TransformContext &Ctx) {
   if (!CopyElements.empty()) {
     auto *Copy = cast<CallBase>(Target);
     IRBuilder<> B(Copy);
-    Value *Dest = Copy->getArgOperand(2);
+    Value *Dest = CopyDestination;
+    assert(Dest && Dest == Copy->getArgOperand(2));
+    MDNode *Tag = getHeapAccessTag(B.getContext(), HeapAccess::PrimitiveArray);
     const DataLayout &DL = Ctx.F.getDataLayout();
     Align BaseAlign = Dest->getPointerAlignment(DL);
     int64_t Offset = CopyDestOffset;
@@ -1413,10 +1416,8 @@ void jeandle::ReplaceCallEffect::apply(jeandle::TransformContext &Ctx) {
                                         "pea.copy.dest");
       Align A = std::max(Align(Size), commonAlignment(BaseAlign, Offset));
       StoreInst *Store = B.CreateAlignedStore(Element, Addr, A);
-      // Give SLP simple stores only when no other thread can observe
-      // them. A shared Java array requires atomicity per element.
-      if (!CopyDestIsPrivate)
-        Store->setAtomic(AtomicOrdering::Unordered);
+      Store->setAtomic(AtomicOrdering::Unordered);
+      Store->setMetadata(LLVMContext::MD_tbaa, Tag);
       Offset += Size;
     }
   }

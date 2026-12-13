@@ -10,3 +10,5 @@ ElementBasicTypeOfArrayKlass 10003 = 8
 # dense_unsafe_copy: processAllocation(12349 — long[128]) queries
 # ElementBasicTypeOfArrayKlass.
 ElementBasicTypeOfArrayKlass 12349 = 5
+IsInterface 12345 = false
+GetSecondarySupers 12345 = []

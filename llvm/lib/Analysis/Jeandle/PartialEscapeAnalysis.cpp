@@ -52,7 +52,6 @@
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/CFG.h"
-#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/Jeandle/DeoptPoolBundleLowering.h"
 #include "llvm/Analysis/Jeandle/DeoptPoolPlanner.h"
@@ -2084,7 +2083,7 @@ private:
   // takes the generic escape path.
   bool processJavaOp(CallBase *CB);
   bool foldStringIntrinsic(CallBase *CB);
-  bool foldMemCmp(CallBase *CB);
+  bool foldMemCmp(CallBase *CB, Type *FPTy = nullptr);
   bool foldCharacterIntrinsic(CallBase *CB);
   bool stringArrayRange(jeandle::ObjectID ID, int64_t Start, int64_t Count,
                         bool UTF16, bool CharArray);
@@ -2115,7 +2114,7 @@ private:
   bool foldArrayLength(CallBase *CB);
   bool foldLoadKlass(CallBase *CB);
   bool foldGetClass(CallBase *CB);
-  bool foldCheckInstanceOf(CallBase *CB);
+  bool foldObjectTypeCheck(CallBase *CB, jeandle::JavaTypeCheckKind Kind);
   // Fold a validated short primitive arraycopy to a concrete destination,
   // or a jeandle.copy pseudo call whose destination is an eligible virtual
   // array (Jeandle counterpart of Graal BasicArrayCopyNode::virtualize):
@@ -2125,6 +2124,7 @@ private:
   // checked read-only first; any failure returns false so the caller takes
   // the generic escape path (both operands materialize at the call).
   bool processCopyCall(CallBase *CB);
+  bool isConcreteArrayBase(Value *Base);
   bool foldCopyToConcrete(CallBase *CB);
   bool foldUnsafeCopyMemory(CallBase *CB);
   // Concrete-source leg of the clone-instance fold — the Jeandle counterpart
@@ -7416,47 +7416,48 @@ bool Analyzer::foldGetClass(CallBase *CB) {
   return true;
 }
 
-bool Analyzer::foldCheckInstanceOf(CallBase *CB) {
-  // Phase-0 lowering expands checkcast and instanceof into null checks and
-  // this phase-1 subtype query. Virtual receivers are non-null and have an
-  // exact allocation klass.
-  bool WithOffset = CB->getCalledFunction()->getName() ==
-                    "jeandle.checkcast_nonnull_with_offset";
-  assert(jeandle::pea::isJeandleCheckInstanceOf(CB) &&
-         "expected a valid non-null object type check");
-  auto BaseID = jeandle::pea::resolveVirtualRef(CB->getArgOperand(1),
-                                                CurrentState, Aliases, DL);
-  if (!BaseID)
+bool Analyzer::foldObjectTypeCheck(CallBase *CB,
+                                   jeandle::JavaTypeCheckKind Kind) {
+  using namespace jeandle::pea;
+  if (!isa<CallInst>(CB))
     return false;
-  if (!Eligible.lookup(*BaseID))
+  auto Identity =
+      resolveVirtualIdentity(CB->getArgOperand(1), CurrentState, Aliases, DL,
+                             VirtualIdentityMode::WholeObject);
+  if (!Identity.isDefined() || !Eligible.lookup(Identity.getObjectID()))
     return false;
-  jeandle::VirtualObject &VObj = *Result.VirtualObjects[*BaseID];
-  if (VObj.Klass == 0)
+  auto ID = Identity.getObjectID();
+  const auto &VObj = *Result.VirtualObjects[ID];
+  if (!VObj.Klass)
     return false;
-  Value *Super = CB->getArgOperand(0);
-  uintptr_t SuperK = jeandle::extractKlassConstant(Super);
-  if (SuperK == 0) {
-    // The subtype helper is a non-throwing leaf, so inspecting a virtual
-    // allocation needs no object header or additional frame state. Retain
-    // unusual call forms and unknown constant relations conservatively.
-    auto *Call = dyn_cast<CallInst>(CB);
-    if (WithOffset || !Call || Call->isMustTailCall() ||
-        CB->hasOperandBundles() || isa<Constant>(Super))
+
+  // A virtual oop is non-null. Both the nullable and non-null forms
+  // therefore test the exact allocation klass against their first operand.
+  Value *KlassArg = CB->getArgOperand(0);
+  uintptr_t Klass = jeandle::extractKlassConstant(KlassArg);
+  std::optional<bool> Folded;
+  if (Kind == jeandle::JavaTypeCheckKind::ArrayComponent) {
+    // This predicate reverses the relation: the array supplies the supertype.
+    const auto *VM = jeandle::getVMCallbacks();
+    if (!Klass || !VObj.isArray() || !VM || !VM->ArrayElementKlass)
       return false;
-    auto Identity = jeandle::pea::resolveVirtualIdentity(
-        CB->getArgOperand(1), CurrentState, Aliases, DL,
-        jeandle::pea::VirtualIdentityMode::WholeObject);
-    if (!Identity.isDefined() || Aliases.getVirtualAlias(Super))
+    uintptr_t Element = VM->ArrayElementKlass(VObj.Klass);
+    if (!Element)
+      return false;
+    Folded = evalSubtypeRelation(Klass, Element);
+  } else if (Klass) {
+    Folded = evalSubtypeRelation(VObj.Klass, Klass);
+  } else {
+    // A dynamic target still needs the subtype query, but not the header.
+    if (CB->arg_size() != 2 || isa<Constant>(KlassArg) ||
+        Aliases.getVirtualAlias(KlassArg))
       return false;
     return replaceWithKlassPredicate(CB, "jeandle.check_klass_subtype",
-                                     VObj.Klass, 0, *BaseID);
+                                     VObj.Klass, 0, ID);
   }
-  auto Folded = evalSubtypeRelation(VObj.Klass, SuperK);
   if (!Folded)
     return false;
-  Constant *Res = *Folded ? ConstantInt::getTrue(CB->getType())
-                          : ConstantInt::getFalse(CB->getType());
-  emitReplaceCall(CB, Res, *BaseID);
+  emitReplaceCall(CB, ConstantInt::get(CB->getType(), *Folded), ID);
   return true;
 }
 
@@ -7709,61 +7710,52 @@ bool Analyzer::foldArrayStoreCheck(CallBase *CB) {
       (ArrayID && !IsWhole(Array, *ArrayID)))
     return false;
 
+  auto Fold = [&](bool Result, jeandle::ObjectID ID) {
+    emitReplaceCall(CB, ConstantInt::get(CB->getType(), Result), ID);
+    return true;
+  };
   if (!ArrayID) {
-    // The store itself will publish the value on success. The preceding
+    if (!ValueID)
+      return false;
+    uintptr_t ValueKlass = Result.VirtualObjects[*ValueID]->Klass;
+    if (uintptr_t Element =
+            getExactArrayComponentKlass(Array, CB, DT, IsNullEdge))
+      if (auto Compatible = evalSubtypeRelation(ValueKlass, Element))
+        return Fold(*Compatible, *ValueID);
+    // The store itself publishes the value on success. The preceding
     // predicate needs only its exact class, even on the failure path.
-    return ValueID && replaceWithKlassPredicate(
-                          CB, "jeandle.check_array_component",
-                          Result.VirtualObjects[*ValueID]->Klass, 1, *ValueID);
+    return replaceWithKlassPredicate(CB, "jeandle.check_array_component",
+                                     ValueKlass, 1, *ValueID);
   }
   const auto &ArrayObj = *Result.VirtualObjects[*ArrayID];
   const auto *VM = jeandle::getVMCallbacks();
   if (!ArrayObj.isArray() || !VM || !VM->ArrayElementKlass)
     return false;
   uintptr_t Element = VM->ArrayElementKlass(ArrayObj.Klass);
-  auto Fold = [&](bool Result) {
-    emitReplaceCall(CB, ConstantInt::get(CB->getType(), Result), *ArrayID);
-    return true;
-  };
   if (isa<ConstantPointerNull>(Val))
-    return Fold(true);
+    return Fold(true, *ArrayID);
   if (!Element)
-    return hasPrimitiveArrayGroups(ArrayObj) && Fold(true);
-  // Every reference, null included, is an instance of a java.lang.Object
-  // component; the value's own type is not consulted.
-  if (VM->IsObjectKlass && VM->IsObjectKlass(Element))
-    return Fold(true);
+    return hasPrimitiveArrayGroups(ArrayObj) && Fold(true, *ArrayID);
 
-  jeandle::JavaType JT;
   if (ValueID) {
-    JT.Klass = Result.VirtualObjects[*ValueID]->Klass;
-    JT.Exact = true;
-  } else {
-    JT = jeandle::getJavaType(Val, &DT, CB, IsNullEdge);
+    if (VM->IsObjectKlass && VM->IsObjectKlass(Element))
+      return Fold(true, *ArrayID);
+    auto Compatible =
+        evalSubtypeRelation(Result.VirtualObjects[*ValueID]->Klass, Element);
+    return Compatible && Fold(*Compatible, *ArrayID);
   }
-  if (JT.Interfaces.contains(Element))
-    return Fold(true);
-  if (JT.isKnown()) {
-    auto Compatible = evalSubtypeRelation(JT.Klass, Element);
-    if (Compatible && *Compatible)
-      return Fold(true);
-    // Type facts constrain non-null values. Null succeeds even when the
-    // static class and the component class are disjoint.
-    if (Compatible && JT.Exact) {
-      if (ValueID || isKnownNonZero(Val, SimplifyQuery(DL, &DT, nullptr, CB)))
-        return Fold(false);
-      // An exact class disjoint from the component class leaves null as the
-      // only value that can pass, which needs no Klass to test.
-      auto *IsNull = new ICmpInst(
-          ICmpInst::ICMP_EQ, Val,
-          ConstantPointerNull::get(cast<PointerType>(Val->getType())));
-      emitReplaceCall(CB, placeScalarInstruction(IsNull, CB), *ArrayID);
-      return true;
-    }
+
+  if (auto Compatible = evaluateObjectCheck(Val, Element, CB, DT, IsNullEdge)) {
+    if (*Compatible || isKnownNonNullAt(Val, CB, DT, DL, IsNullEdge.LVI))
+      return Fold(*Compatible, *ArrayID);
+    // Even when no non-null value can pass, aastore must accept null.
+    auto *IsNull = new ICmpInst(
+        ICmpInst::ICMP_EQ, Val,
+        ConstantPointerNull::get(cast<PointerType>(Val->getType())));
+    emitReplaceCall(CB, placeScalarInstruction(IsNull, CB), *ArrayID);
+    return true;
   }
-  // A replacement must never retain another still-virtual operand.
-  return !ValueID &&
-         replaceWithKlassPredicate(CB, "jeandle.check_nullable_value", Element,
+  return replaceWithKlassPredicate(CB, "jeandle.check_nullable_value", Element,
                                    0, *ArrayID);
 }
 
@@ -8050,13 +8042,14 @@ Value *Analyzer::placeScalarInstruction(Instruction *I,
   return I;
 }
 
-// A read-only view of one virtual array at one operation. The field map
+// A read-only view of one array at one operation. The field map
 // can change on the next store, merge or retry. Keep both the access plans
 // and the cached unpacking instructions local to this operation.
 class Analyzer::PrimitiveWindow {
   using Field = jeandle::VirtualObject::FieldDesc;
   Analyzer &A;
   jeandle::ObjectID ID;
+  Value *Concrete = nullptr;
   SmallVector<Field, 8> Fields;
   SmallVector<Value *, 8> Packed;
   unsigned Cursor = 0;
@@ -8074,7 +8067,19 @@ public:
                                           A.FieldStates[ID], A.DL)),
         Packed(Fields.size(), nullptr) {}
 
+  // A concrete Unsafe source is partitioned into coherent transfer units.
+  // Multiple virtual entries can consume slices of the same atomic load.
+  PrimitiveWindow(Analyzer &A, Value *Base, int64_t Offset, int64_t Bytes,
+                  unsigned Unit)
+      : A(A), ID(jeandle::InvalidObjectID), Concrete(Base),
+        Packed(Bytes / Unit, nullptr) {
+    Type *Ty = Type::getIntNTy(A.F.getContext(), Unit * 8);
+    for (int64_t I = 0; I < Bytes; I += Unit)
+      Fields.push_back({Offset + I, Ty, uint8_t(Unit), false});
+  }
+
   const jeandle::VirtualObject &object() const {
+    assert(!Concrete);
     return *A.Result.VirtualObjects[ID];
   }
   ArrayRef<Field> fields() const { return Fields; }
@@ -8105,6 +8110,11 @@ public:
       return Cell{ConstantInt::get(Ty, 0), unsigned(Fields.size()), 0, Bits};
     if (F->Offset > Offset || F->Offset + F->ByteSize < *End)
       return std::nullopt;
+    unsigned Shift = (A.DL.isLittleEndian() ? Offset - F->Offset
+                                            : F->Offset + F->ByteSize - *End) *
+                     8;
+    if (Concrete)
+      return Cell{nullptr, Cursor, Shift, Bits};
     const auto &FV = A.FieldStates.find(ID)->second.find(F->Offset)->second;
     if (!FV.isScalar())
       return std::nullopt;
@@ -8115,9 +8125,6 @@ public:
     Type *GroupTy = Type::getIntNTy(A.F.getContext(), GroupBits);
     if (isa<UndefValue>(V) || !CastInst::isBitCastable(V->getType(), GroupTy))
       return std::nullopt;
-    unsigned Shift = (A.DL.isLittleEndian() ? Offset - F->Offset
-                                            : F->Offset + F->ByteSize - *End) *
-                     8;
     if (auto *C = dyn_cast<Constant>(V)) {
       Constant *Part =
           ConstantFoldCastOperand(Instruction::BitCast, C, GroupTy, A.DL);
@@ -8139,6 +8146,28 @@ public:
     PrimitiveWindow *Window;
     Cell Read;
   };
+
+  // Look for a repeating vector of whole scalar stores. Repeatedly halving
+  // equal halves takes linear time and preserves the original lane order.
+  static unsigned repeatedPrefix(ArrayRef<Fragment> Parts, unsigned WordBits) {
+    unsigned N = Parts.size();
+    if (N < 2 || !isPowerOf2_32(N) || N > IntegerType::MAX_INT_BITS)
+      return 0;
+    unsigned Bits = Parts.front().Read.Bits;
+    for (const Fragment &P : Parts)
+      if (P.Read.Bits != Bits || !P.Read.Source->getType()->isIntegerTy(Bits))
+        return 0;
+    while (N > 1) {
+      unsigned Half = N / 2;
+      if (!std::equal(Parts.begin(), Parts.begin() + Half, Parts.begin() + Half,
+                      [](const Fragment &L, const Fragment &R) {
+                        return L.Read.Source == R.Read.Source;
+                      }))
+        break;
+      N = Half;
+    }
+    return N == Parts.size() || N > WordBits / Bits ? 0 : N;
+  }
 
   int64_t fragmentEnd(int64_t Offset, int64_t End) {
     const Field *F = find(Offset);
@@ -8162,7 +8191,7 @@ public:
 
   template <typename Builder>
   static Value *pack(ArrayRef<Fragment> Parts, unsigned Bits, Builder &B,
-                     Instruction *At, bool FreezeParts) {
+                     Instruction *At) {
     assert(!Parts.empty());
     if (Parts.size() == 1)
       return Parts.front().Window->emit(Parts.front().Read, At);
@@ -8172,7 +8201,7 @@ public:
     for (const Fragment &Part : Parts) {
       Value *V = Part.Window->emit(Part.Read, At);
       // A copied group can subsequently be read in independent pieces.
-      if (FreezeParts && !isa<ConstantInt>(V))
+      if (!isa<ConstantInt>(V))
         V = B.CreateFreeze(V);
       unsigned Shift = Part.Window->A.DL.isLittleEndian()
                            ? Pos
@@ -8189,10 +8218,16 @@ public:
       return C.Source;
     const Field &F = Fields[C.Index];
     Value *&Group = Packed[C.Index];
-    if (!Group)
-      A.observeFieldDefinition(ID, F.Offset, A.FieldDefinitions);
-    if (isa<Constant>(C.Source))
-      return C.Source;
+    if (Concrete) {
+      if (!Group)
+        Group = A.getOrCreateCopyElementSemanticLoad(
+            cast<CallBase>(At), Concrete, F.LLVMType, F.Offset, 0);
+    } else {
+      if (!Group)
+        A.observeFieldDefinition(ID, F.Offset, A.FieldDefinitions);
+      if (isa<Constant>(C.Source))
+        return C.Source;
+    }
 
     Type *Ty = Type::getIntNTy(A.F.getContext(), C.Bits);
     if (!At && (C.Source->getType() != Ty || C.Shift))
@@ -8308,9 +8343,10 @@ Value *Analyzer::readStringElement(PrimitiveWindow &Window, int64_t Index,
   return ConstantInt::get(Type::getInt16Ty(F.getContext()), V);
 }
 
-// jeandle.memcmp compares two payload addresses and returns exactly 0 or 1.
+// Payload comparisons return 0 for equal, 1 for different. Floating-point
+// comparisons additionally equate all NaN encodings of the same type.
 // Only a validated call site promises that both complete windows are readable.
-bool Analyzer::foldMemCmp(CallBase *CB) {
+bool Analyzer::foldMemCmp(CallBase *CB, Type *FPTy) {
   using namespace jeandle;
   using namespace jeandle::pea;
   const Function *Callee = CB->getCalledFunction();
@@ -8335,6 +8371,11 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
   if (!N || N->getValue().getActiveBits() > 32)
     return false;
   unsigned Count = N->getZExtValue();
+  bool Checked =
+      CB->getAttributes().hasFnAttr(jeandle::Attribute::ValidatedMemCmp);
+  unsigned FPBytes = FPTy ? FPTy->getScalarSizeInBits() / 8 : 0;
+  if (FPTy && (!Checked || Count % FPBytes))
+    return false;
   std::optional<ObjectID> IDs[2];
   int64_t Offsets[2] = {};
   for (unsigned Side = 0; Side < 2; ++Side) {
@@ -8355,26 +8396,24 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
     }
     IDs[Side] = resolveVirtualArray(Base);
     if (!IDs[Side]) {
-      // Only a genuinely concrete operand may feed a load. Unknown PHIs or
-      // derived pointers could still hide an allocation with eliminated stores.
-      // A loaded compressed reference is inspected at its load, so the heap
-      // load and its decode are held to the same alias and identity rules.
-      Value *Origin = stripNarrowOopDecode(Base);
-      if (!isa<Argument, LoadInst, CallBase>(Origin) ||
-          Aliases.getScalarAlias(Origin) || Aliases.getScalarAlias(Base) ||
-          resolveVirtualRef(Base, CurrentState, Aliases, DL))
+      if (!isConcreteArrayBase(Base))
         return false;
       continue;
     }
     const VirtualObject &VO = *Result.VirtualObjects[*IDs[Side]];
-    JBasicType Kind = elementTypeForArrayKlass(VO.Klass);
     auto Start = Offset.trySExtValue();
     auto End = checkedArrayElementOffset(VO.ArrayBaseOffset, VO.ArrayLength,
                                          VO.ArrayIndexScale);
-    if ((Kind != JBasicType::Byte && Kind != JBasicType::Char) ||
-        !VO.ArrayElementType || !Start || !End || *Start < VO.ArrayBaseOffset ||
+    if (!VO.ArrayElementType || !Start || !End || *Start < VO.ArrayBaseOffset ||
         *Start > *End - Count)
       return false;
+    if (FPTy) {
+      if (VO.ArrayElementType != FPTy || VO.ArrayIndexScale != FPBytes ||
+          (*Start - VO.ArrayBaseOffset) % FPBytes)
+        return false;
+    } else if (!VO.ArrayElementType->isIntegerTy()) {
+      return false;
+    }
     Offsets[Side] = *Start;
   }
   if (!IDs[0] && !IDs[1])
@@ -8382,8 +8421,6 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
   unsigned VirtualSide = IDs[0] ? 0 : 1;
   ObjectID Owner = *IDs[VirtualSide];
   bool Both = IDs[0] && IDs[1];
-  bool Checked =
-      CB->getAttributes().hasFnAttr(jeandle::Attribute::ValidatedMemCmp);
 
   std::optional<PrimitiveWindow> Windows[2];
   SmallVector<PrimitiveWindow::Fragment, 16> Parts[2];
@@ -8391,34 +8428,49 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
   unsigned Width = Count ? llvm::bit_floor(std::min(Count, 8u)) : 1;
   if (Count) {
     auto &First = Windows[0].emplace(*this, Owner);
-    if (Both) {
-      auto &Second =
-          *IDs[1] == Owner ? First : Windows[1].emplace(*this, *IDs[1]);
-      // Intersect the two storage partitions. Each comparison consumes at
-      // most one field on each side, so a later independent field cannot
-      // poison an earlier mismatch. Keep matching wide stores intact.
+    if (Both || Checked) {
+      PrimitiveWindow *Second = nullptr;
+      if (Both)
+        Second =
+            *IDs[1] == Owner ? &First : &Windows[1].emplace(*this, *IDs[1]);
+      // Intersect storage partitions for virtual pairs. On a validated
+      // concrete side, load the width supplied by each virtual store. This
+      // preserves wide stores without packing independent bytes into words.
       for (unsigned I = 0; I < Count;) {
-        int64_t L = Offsets[0] + I, R = Offsets[1] + I;
-        int64_t Bytes = std::min(First.fragmentEnd(L, Offsets[0] + Count) - L,
-                                 Second.fragmentEnd(R, Offsets[1] + Count) - R);
-        // Gaps can span the entire array. Bound their integer type even
-        // when the VM raises the virtualization limit.
-        Bytes = std::min<int64_t>(Bytes, IntegerType::MAX_INT_BITS / 8);
+        int64_t L = Offsets[VirtualSide] + I;
+        int64_t R = Offsets[1] + I;
+        unsigned Bytes = FPBytes;
+        if (!FPTy) {
+          Bytes = First.fragmentEnd(L, Offsets[VirtualSide] + Count) - L;
+          if (Second) {
+            Bytes = std::min<unsigned>(
+                Bytes, Second->fragmentEnd(R, Offsets[1] + Count) - R);
+            Bytes = std::min<unsigned>(Bytes, IntegerType::MAX_INT_BITS / 8);
+          } else {
+            // Gaps can span the entire payload. Use exact in-bounds loads
+            // of a native power-of-two width, including at the tail.
+            Bytes = llvm::bit_floor(std::min(Bytes, 8u));
+          }
+        }
         auto Left = First.plan(L, Bytes * 8);
-        auto Right = Second.plan(R, Bytes * 8);
-        if (!Left || !Right)
+        if (!Left)
           return false;
         Parts[0].push_back({&First, *Left});
-        Parts[1].push_back({&Second, *Right});
+        if (Second) {
+          auto Right = Second->plan(R, Bytes * 8);
+          if (!Right)
+            return false;
+          Parts[1].push_back({Second, *Right});
+        }
         I += Bytes;
       }
     } else {
       // Match the kernel's unaligned first and last words.
       for (unsigned I = 0; I < Count; I += Width) {
         int64_t Start = Offsets[VirtualSide] + std::min(I, Count - Width);
-        if (!First.planRange(Start, Start + Width, Parts[VirtualSide]))
+        if (!First.planRange(Start, Start + Width, Parts[0]))
           return false;
-        Ends.push_back(Parts[VirtualSide].size());
+        Ends.push_back(Parts[0].size());
       }
     }
   }
@@ -8435,7 +8487,29 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
     bool Defined;
   };
   SmallVector<Match, 16> Matches;
-  if (Both) {
+  unsigned Period =
+      Checked && !Both && !FPTy
+          ? PrimitiveWindow::repeatedPrefix(Parts[0], DL.getPointerSizeInBits())
+          : 0;
+  if (Period) {
+    // Broadcast one repeated word. Building the entire vector lane by
+    // lane duplicates insertions when the period is narrower than a register.
+    // Keep the comparison in the original lanes for independent freezing.
+    unsigned N = Parts[0].size();
+    unsigned Bits = Parts[0].front().Read.Bits;
+    Value *Pattern = PrimitiveWindow::pack(
+        ArrayRef(Parts[0]).take_front(Period), Period * Bits, B, CB);
+    Value *Splat = B.CreateVectorSplat(N / Period, Pattern);
+    Value *L =
+        B.CreateBitCast(Splat, FixedVectorType::get(B.getIntNTy(Bits), N));
+    Value *R = B.CreateAlignedLoad(
+        L->getType(), CB->getArgOperand(1 - VirtualSide), Align(1));
+    // Freeze lane-wise before packing the predicates into a single mask.
+    Value *Equal = B.CreateFreeze(B.CreateICmpEQ(L, R));
+    Type *MaskTy = B.getIntNTy(N);
+    Same = B.CreateICmpEQ(B.CreateBitCast(Equal, MaskTy),
+                          Constant::getAllOnesValue(MaskTy));
+  } else if (Both || Checked) {
     // ValueTracking can walk the parent block. Speculative instructions
     // owned by PEA have no parent until the effects are committed.
     auto IsDefined = [](Value *V) {
@@ -8445,14 +8519,35 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
         return isa<FreezeInst>(I);
       return isGuaranteedNotToBeUndefOrPoison(V);
     };
-    for (auto [Left, Right] : zip_equal(Parts[0], Parts[1])) {
+    unsigned Offset = 0;
+    for (auto [I, Left] : enumerate(Parts[0])) {
       Value *L = Left.Window->emit(Left.Read, CB);
-      Value *R = Right.Window->emit(Right.Read, CB);
-      if (L == R)
-        continue;
-      bool Defined =
-          IsDefined(Left.Read.Source) && IsDefined(Right.Read.Source);
+      Value *R;
+      Value *RightSource;
+      if (Both) {
+        auto &Right = Parts[1][I];
+        R = Right.Window->emit(Right.Read, CB);
+        if (L == R)
+          continue;
+        RightSource = Right.Read.Source;
+      } else {
+        Value *Addr = CB->getArgOperand(1 - VirtualSide);
+        if (Offset)
+          Addr = B.CreateGEP(B.getInt8Ty(), Addr, B.getInt64(Offset));
+        R = B.CreateAlignedLoad(L->getType(), Addr, Align(1));
+        Offset += Left.Read.Bits / 8;
+        // Readability alone does not imply noundef for the loaded value.
+        RightSource = R;
+      }
+      bool Defined = IsDefined(RightSource) && IsDefined(Left.Read.Source);
       Value *Equal = B.CreateICmpEQ(L, R);
+      if (FPTy) {
+        auto IsNaN = [&](Value *Bits) {
+          Value *FP = B.CreateBitCast(Bits, FPTy);
+          return B.CreateFCmpUNO(FP, FP);
+        };
+        Equal = B.CreateOr(Equal, B.CreateAnd(IsNaN(L), IsNaN(R)));
+      }
       // A checked comparison can examine the whole window. Freeze each
       // uncertain result separately, before reducing it with other fields.
       // A defined mismatch then wins even if a later field is poison.
@@ -8473,19 +8568,14 @@ bool Analyzer::foldMemCmp(CallBase *CB) {
         Addr = B.CreateGEP(B.getInt8Ty(), Real, B.getInt64(Start));
         // An unvalidated kernel may stop after any mismatch. Re-read the
         // first word in that case, keeping every later address in bounds.
-        if (!Checked)
-          Addr = B.CreateSelect(Same, Addr, Real);
+        Addr = B.CreateSelect(Same, Addr, Real);
       }
-      auto Fragments = ArrayRef(Parts[VirtualSide]).slice(First, End - First);
-      Value *Word = PrimitiveWindow::pack(Fragments, Width * 8, B, CB,
-                                          /*FreezeParts=*/false);
+      auto Fragments = ArrayRef(Parts[0]).slice(First, End - First);
+      Value *Word = PrimitiveWindow::pack(Fragments, Width * 8, B, CB);
       First = End;
       Value *Match =
           B.CreateICmpEQ(Word, B.CreateAlignedLoad(WordTy, Addr, Align(1)));
-      if (Checked)
-        Matches.push_back({Match, false});
-      else
-        Same = B.CreateLogicalAnd(Same, Match);
+      Same = B.CreateLogicalAnd(Same, Match);
     }
   }
   // A plain AND exposes a reduction to SLP. A possibly poison suffix
@@ -9398,9 +9488,15 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
 // known-safe non-escaping shape needing no transform; false routes the call
 // to the generic escape path.
 bool Analyzer::processJavaOp(CallBase *CB) {
-  if (const Function *Callee = CB->getCalledFunction();
-      Callee && Callee->getName() == "jeandle.memcmp")
-    return foldMemCmp(CB);
+  if (const Function *Callee = CB->getCalledFunction()) {
+    StringRef Name = Callee->getName();
+    if (Name == "jeandle.memcmp")
+      return foldMemCmp(CB);
+    if (Name == "jeandle.array_equals_float")
+      return foldMemCmp(CB, Type::getFloatTy(F.getContext()));
+    if (Name == "jeandle.array_equals_double")
+      return foldMemCmp(CB, Type::getDoubleTy(F.getContext()));
+  }
   if (jeandle::isStringGetChar(*CB))
     return foldStringGetChar(CB);
   if (jeandle::decodeStringIntrinsic(*CB))
@@ -9410,6 +9506,20 @@ bool Analyzer::processJavaOp(CallBase *CB) {
   if (jeandle::decodeVectorizedHashCode(*CB))
     return foldVectorizedHashCode(CB);
   using namespace jeandle::pea;
+  if (jeandle::isReferenceRefersTo(*CB)) {
+    // The receiver null check precedes this leaf op. A fresh, unpublished
+    // object cannot be a heap Reference's referent. Eliminate the read and
+    // its ordering as a unit, never a standalone CPUOrder barrier.
+    if (resolveVirtualRef(CB->getArgOperand(0), CurrentState, Aliases, DL))
+      return false;
+    auto Ref =
+        resolveVirtualIdentity(CB->getArgOperand(1), CurrentState, Aliases, DL,
+                               VirtualIdentityMode::WholeObject);
+    if (!Ref.isDefined() || !Eligible.lookup(Ref.getObjectID()))
+      return false;
+    emitReplaceCall(CB, ConstantInt::get(CB->getType(), 0), Ref.getObjectID());
+    return true;
+  }
   if (isJeandleCallNamed(CB, "jeandle.unsafe_copy_memory"))
     return foldUnsafeCopyMemory(CB);
   if (jeandle::isReplayPublicationBarrier(CB)) {
@@ -9465,11 +9575,28 @@ bool Analyzer::processJavaOp(CallBase *CB) {
   if (Value *Arg = getIdentityCallOperand(CB)) {
     auto Identity = resolveVirtualIdentity(Arg, CurrentState, Aliases, DL,
                                            VirtualIdentityMode::WholeObject);
-    if (!Identity.isDefined())
+    if (!Identity.isDefined() || !Eligible.lookup(Identity.getObjectID()))
       return false;
-    // Narrowing facts belong to this SSA result. Keep the marker until
-    // commit knows whether any materialized use survives.
-    Aliases.addVirtualAlias(CB, Identity.getObjectID(), /*IsWholeObject=*/true);
+    auto ID = Identity.getObjectID();
+    if (isJeandleCallNamed(CB, "jeandle.assume_java_type")) {
+      // The marker is a path-local bound. Even on contradictory paths,
+      // only forward it when the allocation satisfies that bound.
+      auto Attrs = CB->getAttributes().getRetAttrs();
+      auto Bound = Attrs.getAttribute(jeandle::Attribute::JavaKlass);
+      uintptr_t Expected = 0;
+      if (!Bound.isStringAttribute() ||
+          Bound.getValueAsString().getAsInteger(10, Expected) || !Expected)
+        return false;
+      uintptr_t Actual = Result.VirtualObjects[ID]->Klass;
+      if (Actual != Expected) {
+        const auto *VM = jeandle::getVMCallbacks();
+        if (Attrs.hasAttribute(jeandle::Attribute::JavaKlassExact) || !VM ||
+            !VM->IsSubtype || !VM->IsSubtype(Actual, Expected))
+          return false;
+      }
+    }
+    // Keep the marker until commit knows whether a materialized use survives.
+    Aliases.addVirtualAlias(CB, ID, /*IsWholeObject=*/true);
     return true;
   }
   if (isJeandleArrayLength(CB))
@@ -9478,8 +9605,11 @@ bool Analyzer::processJavaOp(CallBase *CB) {
     return foldLoadKlass(CB);
   if (isJeandleGetClass(CB))
     return foldGetClass(CB);
-  if (isJeandleCheckInstanceOf(CB))
-    return foldCheckInstanceOf(CB);
+  if (auto Kind = jeandle::getJavaTypeCheckKind(CB);
+      Kind == jeandle::JavaTypeCheckKind::NonNullObject ||
+      Kind == jeandle::JavaTypeCheckKind::NullableObject ||
+      Kind == jeandle::JavaTypeCheckKind::ArrayComponent)
+    return foldObjectTypeCheck(CB, *Kind);
   if (isJeandleMonitorEnter(CB))
     return foldMonitorEnter(CB);
   if (isJeandleMonitorExit(CB))
@@ -9573,29 +9703,13 @@ bool Analyzer::planVirtualPrimitiveCopy(
   return true;
 }
 
-// A concrete destination can still be private, e.g. a fresh array too
-// large for scalar replacement. Exclude just the destination use that
-// this fold replaces. Follow derived pointers, including loop backedges.
-static bool isPrivateCopyDestination(CallBase *Copy) {
-  Value *Dest = Copy->getArgOperand(2);
-  if (!jeandle::pea::isJeandleNewArrayCall(dyn_cast<CallBase>(Dest)))
-    return false;
-
-  struct Tracker : CaptureTracker {
-    const Use *Destination;
-    bool Captured = false;
-    explicit Tracker(const Use *U) : Destination(U) {}
-    bool shouldExplore(const Use *U) override { return U != Destination; }
-    void tooManyUses() override { Captured = true; }
-    Action captured(const Use *, UseCaptureInfo CI) override {
-      if (!capturesAnything(CI.UseCC))
-        return Continue;
-      Captured = true;
-      return Stop;
-    }
-  } T(&Copy->getArgOperandUse(2));
-  PointerMayBeCaptured(Dest, &T, 0);
-  return !T.Captured;
+// A load scheduled for replacement may hide a derived address, a virtual
+// object or a pending field PHI. Inspect both sides of a compressed decode.
+bool Analyzer::isConcreteArrayBase(Value *Base) {
+  Value *Origin = stripNarrowOopDecode(Base);
+  return isa<Argument, LoadInst, CallBase>(Origin) &&
+         !Aliases.getScalarAlias(Origin) && !Aliases.getScalarAlias(Base) &&
+         !jeandle::pea::resolveVirtualRef(Base, CurrentState, Aliases, DL);
 }
 
 // The validated arraycopy contract includes null and bounds guards on both
@@ -9603,12 +9717,8 @@ static bool isPrivateCopyDestination(CallBase *Copy) {
 bool Analyzer::foldCopyToConcrete(CallBase *CB) {
   using namespace jeandle::pea;
   Value *Dest = CB->getArgOperand(2);
-  // A parameter, actual heap load, or call result can name concrete memory.
-  // A mixed select/phi or a derived pointer does not establish disjointness.
-  if (!isa<Argument, LoadInst, CallBase>(stripNarrowOopDecode(Dest)) ||
-      !CB->getType()->isVoidTy() ||
-      jeandle::copyNeedsInitializationBarrier(*CB) ||
-      resolveVirtualRef(Dest, CurrentState, Aliases, DL))
+  if (!isConcreteArrayBase(Dest) || !CB->getType()->isVoidTy() ||
+      jeandle::copyNeedsInitializationBarrier(*CB))
     return false;
   auto SrcID = resolveVirtualArray(CB->getArgOperand(0));
   if (!SrcID)
@@ -9652,7 +9762,7 @@ bool Analyzer::foldCopyToConcrete(CallBase *CB) {
   auto &E = emitReplaceCall(CB, nullptr, *SrcID);
   E.CopyDestOffset = Src.ArrayBaseOffset + *DestPos * Src.ArrayIndexScale;
   E.CopyElements = std::move(Elements);
-  E.CopyDestIsPrivate = isPrivateCopyDestination(CB);
+  E.CopyDestination = Dest;
   HasFoldedScalarArrayComputation = true;
   ++AttemptStats.CopyFolds;
   return true;
@@ -9677,7 +9787,7 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
       CB->getCalledFunction()->getFunctionType() != Expected)
     return false;
   // The phase-1 template uses these predicates to dispatch to native stubs.
-  // Both actual bases and both flags must describe private heap memory.
+  // Native or unresolved bases must keep the protected leaf call.
   for (unsigned I : {5u, 6u}) {
     Value *Flag = CB->getArgOperand(I);
     while (Value *Alias = Aliases.getScalarAlias(Flag))
@@ -9688,27 +9798,88 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
   }
   auto SrcID = resolveVirtualArray(CB->getArgOperand(0));
   auto DestID = resolveVirtualArray(CB->getArgOperand(2));
-  if (!SrcID || !DestID || LockCounts.lookup(*SrcID) ||
-      LockCounts.lookup(*DestID))
-    return false;
-  const auto &Src = *Result.VirtualObjects[*SrcID];
-  const auto &Dest = *Result.VirtualObjects[*DestID];
-  if (!hasPrimitiveArrayGroups(Src) || !hasPrimitiveArrayGroups(Dest) ||
-      !Src.ArrayIndexScale || !Dest.ArrayIndexScale)
+  if ((!SrcID && !DestID) || (SrcID && LockCounts.lookup(*SrcID)) ||
+      (DestID && LockCounts.lookup(*DestID)))
     return false;
   auto SrcLo = getCopyConstantI64(CB->getArgOperand(1));
   auto DestLo = getCopyConstantI64(CB->getArgOperand(3));
   auto Len = getCopyConstantI64(CB->getArgOperand(4));
   if (!SrcLo || !DestLo || !Len || *Len < 0)
     return false;
-  auto InPayload = [&](const VirtualObject &VO, int64_t Offset) {
-    auto End = checkedArrayElementOffset(VO.ArrayBaseOffset, VO.ArrayLength,
-                                         VO.ArrayIndexScale);
-    return End && Offset >= VO.ArrayBaseOffset && Offset <= *End - *Len;
+  auto InPayload = [&](unsigned Arg, std::optional<ObjectID> ID,
+                       int64_t Offset) {
+    if (ID) {
+      const auto &VO = *Result.VirtualObjects[*ID];
+      if (!hasPrimitiveArrayGroups(VO) || !VO.ArrayIndexScale)
+        return false;
+      auto End = checkedArrayElementOffset(VO.ArrayBaseOffset, VO.ArrayLength,
+                                           VO.ArrayIndexScale);
+      return End && Offset >= VO.ArrayBaseOffset && Offset <= *End - *Len;
+    }
+    Value *Base = CB->getArgOperand(Arg);
+    if (!isConcreteArrayBase(Base))
+      return false;
+    auto *Alloc = dyn_cast<CallBase>(Base);
+    bool Fresh = isJeandleNewArrayCall(Alloc);
+    if (!Fresh && !CB->paramHasAttr(Arg, llvm::Attribute::NonNull) &&
+        !isKnownNonNullAt(Base, CB, DT, DL, IsNullEdge.LVI))
+      return false;
+    uintptr_t Klass = Fresh ? extractAllocationKlass(Alloc)
+                            : getJavaType(Base, &DT, CB, IsNullEdge).Klass;
+    JBasicType Kind = elementTypeForArrayKlass(Klass);
+    if (Kind == JBasicType::Count || Kind == JBasicType::Object)
+      return false;
+    // Unsafe.copyMemory requires the caller to supply valid ranges. Access
+    // exactly those bytes, never speculate or widen a load past the range.
+    // Reject headers and ranges contradicted by a known allocation length.
+    int64_t Start = VMConsts.arrayBaseOffsetFor(Kind);
+    int64_t Length = INT32_MAX;
+    if (Fresh)
+      if (auto N = getCopyConstantI64(getJeandleNewArrayLength(Alloc)))
+        Length = *N;
+    auto End =
+        checkedArrayElementOffset(Start, Length, VMConsts.elementSizeFor(Kind));
+    return End && Offset >= Start && Offset <= *End - *Len;
   };
-  if (!InPayload(Src, *SrcLo) || !InPayload(Dest, *DestLo))
+  if (!InPayload(0, SrcID, *SrcLo) || !InPayload(2, DestID, *DestLo))
     return false;
 
+  // HotSpot heap objects are at least eight-byte aligned. copyMemory
+  // transfers the widest common 1/2/4/8-byte aligned units atomically.
+  unsigned Unit = commonAlignment(Align(8), *SrcLo | *DestLo | *Len).value();
+  std::optional<PrimitiveWindow> Input;
+  PrimitiveWindow &Source =
+      SrcID ? Input.emplace(*this, *SrcID)
+            : Input.emplace(*this, CB->getArgOperand(0), *SrcLo, *Len, Unit);
+  IRBuilder<ConstantFolder, IRBuilderCallbackInserter> B(
+      F.getContext(), ConstantFolder(),
+      IRBuilderCallbackInserter(
+          [&](Instruction *I) { placeScalarInstruction(I, CB); }));
+  if (!DestID) {
+    SmallVector<PrimitiveWindow::Fragment, 16> Parts;
+    SmallVector<unsigned, 8> Ends;
+    for (int64_t I = 0; I < *Len; I += Unit) {
+      if (!Source.planRange(*SrcLo + I, *SrcLo + I + Unit, Parts))
+        return false;
+      Ends.push_back(Parts.size());
+    }
+    SmallVector<WeakTrackingVH, 0> Elements;
+    unsigned First = 0;
+    for (unsigned End : Ends) {
+      auto Fragments = ArrayRef(Parts).slice(First, End - First);
+      Elements.emplace_back(PrimitiveWindow::pack(Fragments, Unit * 8, B, CB));
+      First = End;
+    }
+    auto &E = emitReplaceCall(CB, nullptr, *SrcID);
+    E.CopyDestination = CB->getArgOperand(2);
+    E.CopyDestOffset = *DestLo;
+    E.CopyElements = std::move(Elements);
+    HasFoldedScalarArrayComputation = true;
+    ++AttemptStats.CopyFolds;
+    return true;
+  }
+
+  const auto &Dest = *Result.VirtualObjects[*DestID];
   // Write complete destination groups, retaining any bytes outside the copy.
   struct Group {
     int64_t Offset;
@@ -9718,10 +9889,9 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
   };
   SmallVector<Group, 8> Groups;
   SmallVector<PrimitiveWindow::Fragment, 16> Parts;
-  PrimitiveWindow Source(*this, *SrcID);
   std::optional<PrimitiveWindow> Other;
   PrimitiveWindow &Target =
-      *SrcID == *DestID ? Source : Other.emplace(*this, *DestID);
+      SrcID == DestID ? Source : Other.emplace(*this, *DestID);
   // A gap denotes a default element only when all groups are aligned to
   // complete elements. Walk the destination independently of source reads
   // so an overlapping self-copy also advances both cursors monotonically.
@@ -9758,16 +9928,11 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
   }
 
   // All reads observe the pre-copy state, including overlapping self-copies.
-  IRBuilder<ConstantFolder, IRBuilderCallbackInserter> B(
-      F.getContext(), ConstantFolder(),
-      IRBuilderCallbackInserter(
-          [&](Instruction *I) { placeScalarInstruction(I, CB); }));
   SmallVector<Value *, 8> Values;
   for (const Group &G : Groups) {
     auto Fragments = ArrayRef(Parts).slice(G.FirstPart, G.NumParts);
     unsigned Bits = DL.getTypeSizeInBits(G.Storage).getFixedValue();
-    Value *V =
-        PrimitiveWindow::pack(Fragments, Bits, B, CB, /*FreezeParts=*/true);
+    Value *V = PrimitiveWindow::pack(Fragments, Bits, B, CB);
     Values.push_back(B.CreateBitCast(V, G.Storage));
   }
   for (auto [G, V] : llvm::zip(Groups, Values)) {
@@ -9781,7 +9946,8 @@ bool Analyzer::foldUnsafeCopyMemory(CallBase *CB) {
         *DestID, Groups.front().Offset,
         Groups.back().Offset +
             DL.getTypeStoreSize(Groups.back().Storage).getFixedValue());
-  MemoryFoldVirtualSources.emplace_back(*SrcID, *DestID);
+  if (SrcID)
+    MemoryFoldVirtualSources.emplace_back(*SrcID, *DestID);
   HasFoldedScalarArrayComputation = true;
   emitReplaceCall(CB, nullptr, *DestID);
   ++AttemptStats.CopyFolds;
@@ -12326,6 +12492,10 @@ void Analyzer::commit() {
               return false;
           }
         } else if (const auto *CE = dyn_cast<jeandle::ReplaceCallEffect>(E)) {
+          if (!CE->CopyElements.empty() &&
+              (!CE->CopyDestination ||
+               !IsAvailableValue(CE->CopyDestination, OwnedPhis)))
+            return false;
           for (Value *Element : CE->CopyElements)
             if (!IsAvailableValue(Element, OwnedPhis))
               return false;

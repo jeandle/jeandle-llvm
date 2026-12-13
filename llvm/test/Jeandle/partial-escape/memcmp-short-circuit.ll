@@ -74,9 +74,14 @@ define i32 @packed_lane(i8 noundef %x, ptr addrspace(1) %real) gc "hotspotgc" {
 ; CHECK: %[[NEXT:.*]] = getelementptr i8, ptr addrspace(1) %real, i64 8
 ; CHECK-NOT: select
 ; CHECK: load i64, ptr addrspace(1) %[[NEXT]], align 1
-; CHECK: %[[TAIL:.*]] = getelementptr i8, ptr addrspace(1) %real, i64 9
+; CHECK: %[[TAIL:.*]] = getelementptr i8, ptr addrspace(1) %real, i64 16
 ; CHECK-NOT: select
-; CHECK: load i64, ptr addrspace(1) %[[TAIL]], align 1
+; CHECK: [[V:%.*]] = load i8, ptr addrspace(1) %[[TAIL]], align 1
+; CHECK: [[CMP:%.*]] = icmp eq i8 %x, [[V]]
+; CHECK: [[SAFE:%.*]] = freeze i1 [[CMP]]
+; CHECK: [[WORDS:%.*]] = and i1
+; CHECK: and i1 [[WORDS]], [[SAFE]]
+; CHECK-NOT: select
 ; CHECK-NOT: @jeandle.memcmp
 ; CHECK: ret i32
 define i32 @checked_real_first(i8 %x, ptr addrspace(1) %real) gc "hotspotgc" {
@@ -155,4 +160,31 @@ define i32 @split_word(i32 noundef %x, i16 noundef %lo, i16 noundef %hi) gc "hot
   store i16 %hi, ptr addrspace(1) %q1
   %r = call hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) %p, ptr addrspace(1) %q, i64 4)
   ret i32 %r
+}
+
+; Reused lanes form a contiguous repeated vector, even if some lanes may
+; be poison. A different defined lane must still determine inequality.
+; CHECK-LABEL: @repeated_pattern(
+; CHECK-NOT: @jeandle.new_array
+; CHECK: freeze i8 %y
+; CHECK: insertelement <2 x i16> poison, i16
+; CHECK: shufflevector <2 x i16> {{.*}}, <2 x i16> poison, <2 x i32> zeroinitializer
+; CHECK: bitcast <2 x i16> {{.*}} to <4 x i8>
+; CHECK: load <4 x i8>, ptr addrspace(1) %real, align 1
+; CHECK: icmp eq <4 x i8>
+; CHECK: freeze <4 x i1>
+; CHECK-NOT: @jeandle.memcmp
+; CHECK: ret i32
+define i32 @repeated_pattern(i8 noundef %x, i8 %y, ptr addrspace(1) %real) gc "hotspotgc" {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 4, i32 24, i32 16, i32 100, i1 false, i1 false)
+  %p = getelementptr i8, ptr addrspace(1) %a, i64 16
+  %q = getelementptr i8, ptr addrspace(1) %a, i64 17
+  %r = getelementptr i8, ptr addrspace(1) %a, i64 18
+  %s = getelementptr i8, ptr addrspace(1) %a, i64 19
+  store i8 %x, ptr addrspace(1) %p
+  store i8 %y, ptr addrspace(1) %q
+  store i8 %x, ptr addrspace(1) %r
+  store i8 %y, ptr addrspace(1) %s
+  %result = call hotspotcc i32 @jeandle.memcmp(ptr addrspace(1) %real, ptr addrspace(1) %p, i64 4) "jeandle.memcmp.validated"
+  ret i32 %result
 }

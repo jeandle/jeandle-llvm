@@ -1,4 +1,4 @@
-; RUN: opt -S -verify-each -passes=constant-field-folding -jeandle-vm-callback-log=%S/Inputs/class-mirror-getclass-compare.cblog %s | FileCheck %s
+; RUN: opt -S -verify-each -passes=constant-field-folding -jeandle-vm-callback-log=%S/Inputs/allocation-phi-class.cblog %s | FileCheck %s
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
 declare hotspotcc ptr @jeandle.load_klass(ptr addrspace(1))
@@ -11,9 +11,9 @@ declare i32 @personality(...)
 ; Mirror access stays on the normal continuation following that safepoint.
 ; CHECK-LABEL: @mirror(
 ; CHECK: %obj = phi ptr addrspace(1) [ %a, %left ], [ %b, %right ]
-; CHECK: [[KL:%.*]] = phi ptr [ inttoptr (i64 100 to ptr), %left ], [ inttoptr (i64 200 to ptr), %right ]
+; CHECK: [[HANDLE:%.*]] = phi ptr [ @oop_handle_Class_0, %left ], [ @oop_handle_Class_7, %right ]
 ; CHECK: call void @safepoint() [ "deopt"(i32 7, i32 7, i64 12, ptr addrspace(1) %obj) ]
-; CHECK-NEXT: [[M:%.*]] = call hotspotcc "java-klass"="300" "java-klass-exact" ptr addrspace(1) @jeandle.klass_mirror(ptr [[KL]])
+; CHECK-NEXT: [[M:%.*]] = load ptr addrspace(1), ptr [[HANDLE]], {{.*}}!nonnull{{.*}}!java-klass {{.*}}!java-klass-exact
 ; CHECK-NEXT: ret ptr addrspace(1) [[M]]
 define ptr addrspace(1) @mirror(i1 %c) gc "hotspotgc" personality ptr @personality {
 entry:
@@ -134,16 +134,17 @@ exit:
   ret ptr %k
 }
 
-; All queries share the projected metadata. Each mirror read remains at
+; Queries share separate projections for metadata and handles. Each read stays at
 ; its own query, even across a safepoint that can move the mirror.
 declare void @use(ptr, ptr addrspace(1))
 ; CHECK-LABEL: @shared_projection(
 ; CHECK: [[K:%.*]] = select i1 %c, ptr inttoptr (i64 100 to ptr), ptr inttoptr (i64 200 to ptr)
+; CHECK-NEXT: [[HANDLE:%.*]] = select i1 %c, ptr @oop_handle_Class_0, ptr @oop_handle_Class_7
 ; CHECK-NEXT: %obj = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
-; CHECK-NEXT: [[M1:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.klass_mirror(ptr [[K]])
+; CHECK-NEXT: [[M1:%.*]] = load ptr addrspace(1), ptr [[HANDLE]], {{.*}}!nonnull
 ; CHECK-NEXT: call void @use(ptr [[K]], ptr addrspace(1) [[M1]])
 ; CHECK-NEXT: call void @safepoint()
-; CHECK-NEXT: [[M2:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.klass_mirror(ptr [[K]])
+; CHECK-NEXT: [[M2:%.*]] = load ptr addrspace(1), ptr [[HANDLE]], {{.*}}!nonnull
 ; CHECK-NEXT: call void @use(ptr [[K]], ptr addrspace(1) [[M2]])
 define void @shared_projection(i1 %c) {
   %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
@@ -157,6 +158,56 @@ define void @shared_projection(i1 %c) {
   %m2 = call hotspotcc ptr addrspace(1) @jeandle.get_class(ptr addrspace(1) %obj)
   call void @use(ptr %k2, ptr addrspace(1) %m2)
   ret void
+}
+
+; Repeated paths of the same class need just one constant handle.
+; CHECK-LABEL: @uniform_mirror(
+; CHECK-NOT: allocation.property
+; CHECK: [[M:%.*]] = load ptr addrspace(1), ptr @oop_handle_Class_0, {{.*}}!nonnull
+; CHECK-NEXT: ret ptr addrspace(1) [[M]]
+define ptr addrspace(1) @uniform_mirror(i1 %c) {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  %obj = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %m = call hotspotcc ptr addrspace(1) @jeandle.get_class(ptr addrspace(1) %obj)
+  ret ptr addrspace(1) %m
+}
+
+; The VM could not register one mirror. Keep one runtime query for the
+; merged Klass without mixing Klass pointers with addresses of oop slots.
+; CHECK-LABEL: @unavailable(
+; CHECK: [[K:%.*]] = select i1 %c, ptr inttoptr (i64 100 to ptr), ptr inttoptr (i64 300 to ptr)
+; CHECK-NEXT: %obj = select
+; CHECK-NEXT: [[M:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.klass_mirror(ptr [[K]])
+; CHECK-NEXT: ret ptr addrspace(1) [[M]]
+define ptr addrspace(1) @unavailable(i1 %c) {
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 300 to ptr), i32 16, i1 false)
+  %obj = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %m = call hotspotcc ptr addrspace(1) @jeandle.get_class(ptr addrspace(1) %obj)
+  ret ptr addrspace(1) %m
+}
+
+; A loop carries the slot address across safepoints. The reference itself
+; is first loaded on exit.
+; CHECK-LABEL: @loop_mirror(
+; CHECK: [[HANDLE:%.*]] = phi ptr [ @oop_handle_Class_0, %entry ], [ @oop_handle_Class_7, %loop ]
+; CHECK-NEXT: call void @safepoint()
+; CHECK: exit:
+; CHECK-NEXT: [[M:%.*]] = load ptr addrspace(1), ptr [[HANDLE]], {{.*}}!nonnull
+; CHECK-NEXT: ret ptr addrspace(1) [[M]]
+define ptr addrspace(1) @loop_mirror(i1 %more) gc "hotspotgc" {
+entry:
+  %a = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 100 to ptr), i32 16, i1 false)
+  br label %loop
+loop:
+  %obj = phi ptr addrspace(1) [ %a, %entry ], [ %b, %loop ]
+  call void @safepoint()
+  %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 200 to ptr), i32 16, i1 false)
+  br i1 %more, label %loop, label %exit
+exit:
+  %m = call hotspotcc ptr addrspace(1) @jeandle.get_class(ptr addrspace(1) %obj)
+  ret ptr addrspace(1) %m
 }
 
 !java-method-compilation = !{}

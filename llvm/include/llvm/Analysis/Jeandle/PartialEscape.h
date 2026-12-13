@@ -695,9 +695,9 @@ public:
   Function *KlassPredicate = nullptr;
   uintptr_t ConstantKlass = 0;
   unsigned DynamicOperand = 0;
-  // A validated arraycopy publishes these element-sized stores to real memory
-  // only when the source-owned replacement survives commit.
-  bool CopyDestIsPrivate = false;
+  // Publish these coherent stores only when the source-owned replacement
+  // survives commit. Track the proven concrete base through call rewrites.
+  WeakTrackingVH CopyDestination;
   int64_t CopyDestOffset = 0;
   SmallVector<WeakTrackingVH, 0> CopyElements;
 
