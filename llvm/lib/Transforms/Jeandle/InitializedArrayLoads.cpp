@@ -97,7 +97,7 @@ bool storesNonNull(StoreInst &Store, DominatorTree &DT, AssumptionCache &AC) {
     if (jeandle::isNarrowOopType(V->getType()) &&
         jeandle::isWideOopType(Encode->getSrcTy()))
       V = Encode->getOperand(0);
-  if (!isGuaranteedNotToBeUndefOrPoison(V, &AC, &Store, &DT))
+  if (!jeandle::isCheckValueDefined(V, &AC, &Store, &DT))
     return false;
   SimplifyQuery Q(Store.getModule()->getDataLayout(), &DT, &AC, &Store);
   if (isKnownNonZero(V, Q))
@@ -229,7 +229,7 @@ bool afterPairFill(ElementAccess &First, Loop &L, Value *Length,
 bool markLoads(CallBase &Array, Value *Length, LoopInfo &LI, DominatorTree &DT,
                AssumptionCache &AC) {
   if (!Length->getType()->isIntegerTy(32) || LI.getLoopFor(Array.getParent()) ||
-      (!isGuaranteedNotToBeUndefOrPoison(Length) &&
+      (!jeandle::isCheckValueDefined(Length) &&
        !jeandle::pea::isJeandleArrayLength(dyn_cast<CallBase>(Length))))
     return false;
   SmallVector<ElementAccess, 4> Loads, Stores;
@@ -266,7 +266,7 @@ bool markLoads(CallBase &Array, Value *Length, LoopInfo &LI, DominatorTree &DT,
     // A guard can prove the range of a compound Java index but its arithmetic
     // must also be defined. CheckFacts uses dominating bounds to discharge
     // no-wrap flags when ValueTracking alone cannot establish definedness.
-    if (!isGuaranteedNotToBeUndefOrPoison(Read.Index, &AC, Load, &DT) &&
+    if (!jeandle::isCheckValueDefined(Read.Index, &AC, Load, &DT) &&
         !jeandle::proveUnsignedLessThan(Read.Index, Length, Load, DT, AC))
       continue;
     Load->setMetadata(LLVMContext::MD_nonnull,

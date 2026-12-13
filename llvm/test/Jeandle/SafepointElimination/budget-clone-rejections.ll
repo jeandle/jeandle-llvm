@@ -1,6 +1,6 @@
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=9 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=LIMIT
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=30 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=LIMIT
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=9 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=LIMIT
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=30 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=LIMIT
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare void @convergent_call() convergent
@@ -201,8 +201,9 @@ exit: ret void
 ; CHECK: call hotspotcc void @jeandle.safepoint_poll()
 ; CHECK: ret void
 
-; Each source loop has four non-debug instructions. After two clones the
-; cumulative budget cannot accommodate the third, despite analysis rebuilding.
+; Each clone costs 15 units: four instructions, two edges, one call operand
+; and six for the batch controls. The third loop must retain its poll across
+; analysis rebuilding and repeated invocations.
 define void @cumulative(ptr %out, ptr %flag) "java-method" {
 entry: br label %one
 one:

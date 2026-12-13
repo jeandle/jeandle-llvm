@@ -65,42 +65,6 @@ static cl::opt<SafepointCoverageCheck> CoverageCheck(
     cl::desc("Check loop safepoint coverage. Explicit warn or fatal also "
              "checks lowered polls after O3."));
 
-// A request must reach the handler on the armed edge. The marker identifies
-// HotSpot's poll word and bit, not an exemption for any loop containing it.
-bool isLoweredPoll(const BasicBlock &BB) {
-  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
-  if (!Br || !Br->isConditional())
-    return false;
-  Value *Bits = Br->getCondition();
-  ConstantInt *Mask = nullptr;
-  unsigned Slow = 0;
-  if (auto *Cmp = dyn_cast<ICmpInst>(Bits)) {
-    if (!Cmp->isEquality() || !match(Cmp->getOperand(1), m_Zero()) ||
-        !match(Cmp->getOperand(0), m_And(m_Value(Bits), m_ConstantInt(Mask))))
-      return false;
-    Slow = Cmp->getPredicate() == ICmpInst::ICMP_EQ;
-  } else if (!match(Bits, m_Trunc(m_Value(Bits)))) {
-    return false;
-  }
-  auto *Load = dyn_cast<LoadInst>(Bits);
-  if (!Load || !Load->isVolatile() || Load->getParent() != &BB ||
-      Load->getPointerAddressSpace() != jeandle::TLSAddrSpace)
-    return false;
-  MDNode *MD = Load->getMetadata(jeandle::Metadata::PollWord);
-  auto *Bit = MD && MD->getNumOperands() == 1
-                  ? mdconst::dyn_extract<ConstantInt>(MD->getOperand(0))
-                  : nullptr;
-  if (!Bit || Bit->getType() != Load->getType() ||
-      !Bit->getValue().isPowerOf2() || (Mask ? Mask != Bit : !Bit->isOne()))
-    return false;
-  return llvm::any_of(*Br->getSuccessor(Slow), [](const Instruction &I) {
-    auto *CB = dyn_cast<CallBase>(&I);
-    return CB && CB->getCalledFunction() &&
-           CB->getCalledFunction()->getName() == "safepoint_handler" &&
-           jeandle::isGuaranteedSafepointCall(I);
-  });
-}
-
 // The current iteration must pass a servicing call or a fully lowered poll
 // before reaching each specified edge. Stop at the header even for a loop
 // whose poll is in a predecessor from the previous iteration.
@@ -114,7 +78,8 @@ bool coveredBefore(Loop &L, ArrayRef<BasicBlock *> Ends,
       continue;
     if (!Work.spend(BB->size() + pred_size(BB) + 1))
       return false;
-    if (llvm::any_of(*BB, jeandle::isSafepoint) || isLoweredPoll(*BB))
+    if (llvm::any_of(*BB, jeandle::isSafepoint) ||
+        jeandle::getLoweredSafepointPoll(*BB))
       continue;
     if (BB == L.getHeader())
       return false;
@@ -138,7 +103,7 @@ bool coversIrreducibleCycles(ReversePostOrderTraversal<const Function *> &RPO,
     if (!Work.spend(BB->size() + succ_size(BB) + pred_size(BB) + 1))
       return false;
     if (!llvm::any_of(*BB, jeandle::isSafepoint) &&
-        !(AfterLowering && isLoweredPoll(*BB)))
+        !(AfterLowering && jeandle::getLoweredSafepointPoll(*BB)))
       InDegree.try_emplace(BB, 0);
   }
   SmallVector<const BasicBlock *> Ready;
@@ -569,20 +534,15 @@ bool hasBoundedLoweredLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
                            LazyValueInfo &LVI) {
   if (!L.isInnermost())
     return false;
-  uint64_t Budget = jeandle::getLoopStripMiningIter();
-  if (!Budget) {
-    if (getIntLoopAttribute(&L, jeandle::Metadata::LeafIntrinsicLoop) == 1 &&
-        jeandle::loopWithinPollBudget(L, A.SE))
-      return true;
-    int Limit = getIntLoopAttribute(&L, jeandle::Metadata::LongCountedInner);
-    if (Limit < 2 || Limit > INT32_MAX - 2)
-      return false;
-    Budget = Limit;
-    if (jeandle::backedgeCountProvablyLessThan(L, Budget, A.SE))
-      return true;
-  }
+  uint64_t Budget = jeandle::getBatchTripCountLimit(L);
+  if (!Budget)
+    return getIntLoopAttribute(&L, jeandle::Metadata::LeafIntrinsicLoop) == 1 &&
+           jeandle::loopWithinPollBudget(L, A.SE);
+  if (!jeandle::isStripMiningEnabled() &&
+      jeandle::backedgeCountProvablyLessThan(L, Budget, A.SE))
+    return true;
   return hasBoundedRemainder(L, A.SE, Budget) ||
-         jeandle::hasBoundedBatchTripCount(L, A.SE, A.DT, A.Work) ||
+         jeandle::hasBoundedBatchTripCount(L, A.SE, A.DT, A.Work, Budget) ||
          isBoundedUnrolledLoop(L, A.LI, A.SE, A.DT, LVI, A.Work, Budget);
 }
 

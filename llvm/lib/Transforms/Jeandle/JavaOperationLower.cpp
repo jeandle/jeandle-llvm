@@ -14,9 +14,11 @@
 #include "llvm/Analysis/InlineAdvisor.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -32,6 +34,60 @@ using namespace llvm;
 #define DEBUG_TYPE "java-operation-lower"
 
 namespace {
+
+// Keep the semantic operation through PEA. At this point small constant
+// ranges can still fold into the caller, but a dynamic range needs only one
+// call to the VM's type-specialized leaf, regardless of the array length.
+static bool lowerHashCodeToStub(CallBase &CB) {
+  auto Kind = jeandle::decodeVectorizedHashCode(CB);
+  if (!Kind || !isa<CallInst>(CB) || CB.isMustTailCall() ||
+      CB.hasOperandBundles() || CB.getCallingConv() != CallingConv::Hotspot_JIT)
+    return false;
+  auto *Length = dyn_cast<ConstantInt>(CB.getArgOperand(2));
+  // One full group of four 16-lane accumulators fits the inline budget.
+  constexpr int MaxInlineLength = 64;
+  if (Length && Length->getSExtValue() <= MaxInlineLength)
+    return false;
+
+  // Older template modules and standalone IR may have no installed stubs.
+  Attribute Entry = CB.getCalledFunction()->getFnAttribute(
+      "jeandle.hashcode-stub." + std::to_string(*Kind));
+  if (!Entry.isStringAttribute() || Entry.getValueAsString().empty())
+    return false;
+  StringRef Name = Entry.getValueAsString();
+  Module &M = *CB.getModule();
+  auto *Ty = FunctionType::get(
+      CB.getType(), CB.getFunctionType()->params().drop_back(), false);
+  auto Effects = MemoryEffects::argMemOnly(ModRefInfo::Ref);
+  Function *Stub = M.getFunction(Name);
+  if (!Stub) {
+    if (M.getNamedValue(Name))
+      return false;
+    Stub = Function::Create(Ty, Function::ExternalLinkage, Name, M);
+    Stub->setCallingConv(CallingConv::Hotspot_JIT);
+    Stub->addFnAttr("gc-leaf-function");
+    Stub->setDoesNotThrow();
+    Stub->setMemoryEffects(Effects);
+    Stub->addParamAttr(0, Attribute::ReadOnly);
+    Stub->addParamAttr(
+        0, Attribute::getWithCaptureInfo(M.getContext(), CaptureInfo::none()));
+  } else if (Stub->getFunctionType() != Ty || !Stub->isDeclaration() ||
+             Stub->getCallingConv() != CallingConv::Hotspot_JIT ||
+             !Stub->hasFnAttribute("gc-leaf-function") ||
+             !Stub->doesNotThrow() || Stub->getMemoryEffects() != Effects ||
+             !Stub->getArg(0)->hasNoCaptureAttr()) {
+    return false;
+  }
+
+  IRBuilder<> B(&CB);
+  auto *Call = B.CreateCall(Stub, {CB.getArgOperand(0), CB.getArgOperand(1),
+                                   CB.getArgOperand(2), CB.getArgOperand(3)});
+  Call->setCallingConv(Stub->getCallingConv());
+  Call->takeName(&CB);
+  CB.replaceAllUsesWith(Call);
+  CB.eraseFromParent();
+  return true;
+}
 
 static bool isLateOopHelper(const Function &F) {
   return F.getName() == "jeandle.encode_heap_oop" ||
@@ -158,6 +214,13 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
 
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();
+      if (Phase == 1 && F.getName() == "jeandle.vectorized_hashcode" &&
+          lowerHashCodeToStub(*CB)) {
+        Changed = true;
+        if (FAM)
+          FAM->invalidate(*Caller, PreservedAnalyses::none());
+        continue;
+      }
       InlineFunctionInfo IFI(GetAssumptionCache, &PSI, nullptr, nullptr);
       InlineResult Res = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                         &GetAAR(F), /*InsertLifetime=*/true);

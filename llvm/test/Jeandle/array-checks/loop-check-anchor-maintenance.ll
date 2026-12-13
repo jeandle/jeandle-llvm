@@ -5,6 +5,7 @@ declare noundef i1 @jeandle.loop.anchor.condition() nounwind willreturn memory(i
 declare i1 @llvm.experimental.widenable.condition()
 declare i32 @llvm.experimental.deoptimize.i32(...)
 declare void @effect()
+declare hotspotcc void @jeandle.safepoint_poll() nounwind
 
 ; Empty checkpoints must not keep an otherwise dead loop alive before PEA.
 define i32 @empty(i32 %n) {
@@ -30,10 +31,34 @@ fail:
   ret i32 %r
 }
 
+; A poll needs its own deopt state but cannot introduce checked accesses.
+define i32 @poll_only(i32 %n) {
+; CHECK-LABEL: define i32 @poll_only(
+; CHECK-NOT: call i1 @jeandle.loop.anchor.condition
+; CHECK: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %i) ]
+; CHECK-NOT: deoptimize
+; CHECK: ret i32 %next
+entry:
+  %a = call i1 @jeandle.loop.anchor.condition()
+  br i1 %a, label %loop, label %fail, !jeandle.loop.anchor !0
+loop:
+  %i = phi i32 [0, %entry], [%next, %loop]
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %i) ]
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret i32 %next
+fail:
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -139) ["deopt"()]
+  ret i32 %r
+}
+
 ; Unknown calls can introduce checks through inlining; retain the boundary.
 define i32 @unknown(i32 %n) {
 ; CHECK-LABEL: define i32 @unknown(
 ; CHECK: call i1 @jeandle.loop.anchor.condition()
+; CHECK: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %i) ]
 ; CHECK: call void @effect()
 ; OPAQUE-LABEL: define i32 @unknown(
 ; OPAQUE: call i1 @jeandle.loop.anchor.condition()
@@ -42,6 +67,7 @@ entry:
   br i1 %a, label %loop, label %fail, !jeandle.loop.anchor !1
 loop:
   %i = phi i32 [0, %entry], [%next, %loop]
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %i) ]
   call void @effect()
   %next = add i32 %i, 1
   %more = icmp slt i32 %next, %n
@@ -83,11 +109,12 @@ fail:
   ret i32 %r
 }
 
-; Allocation before an empty checkpoint does not justify keeping its state.
+; A poll alone cannot make the conditional state disable absorption.
 define i32 @conditional_empty(i1 %choose, i32 %n) {
 ; CHECK-LABEL: define i32 @conditional_empty(
 ; CHECK-SAME: ) {
 ; CHECK-NOT: call i1 @jeandle.loop.anchor.condition
+; CHECK: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %i) ]
 ; CHECK-NOT: deoptimize
 ; CHECK: ret i32
 entry:
@@ -97,6 +124,7 @@ entry:
   br i1 %a, label %loop, label %fail, !jeandle.loop.anchor !1
 loop:
   %i = phi i32 [0, %entry], [%next, %loop]
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %i) ]
   %next = add i32 %i, 1
   %more = icmp slt i32 %next, %n
   br i1 %more, label %loop, label %done

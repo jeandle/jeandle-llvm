@@ -1,6 +1,9 @@
-; RUN: opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
+; RUN: sed 's/%j.next, %m/%j.next, 99/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=SHORT
+; RUN: sed 's/%j.next, %m/%j.next, 100/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s
 
-; Both int loops are independently counted, including the outer loop.
+; The counted leaf may run without a poll. The outer loop also qualifies
+; when all header visits fit the short-loop budget: 10 * (1 + 99) = 1000.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -35,11 +38,14 @@ exit:
 ; CHECK:       inner.header:
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
 ; CHECK:       outer.latch:
-; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; CHECK-NEXT:  call hotspotcc void @jeandle.safepoint_poll
+; SHORT-LABEL: @nested_outer(
+; SHORT-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; SHORT:       ret void
 
 ; If the uncounted grandparent can repeat, the descendant poll is its only
 ; coverage even though both intervening counted loops are themselves exempt.
-define void @grandparent_needs_inner_poll(i32 %n, i1 %again) "java-method" {
+define void @grandparent_needs_inner_poll(i1 %again) "java-method" {
 entry:
   br label %outer
 outer:
@@ -51,11 +57,11 @@ inner:
   %j = phi i32 [ 0, %middle ], [ %j.next, %inner ]
   call hotspotcc void @jeandle.safepoint_poll()
   %j.next = add i32 %j, 1
-  %inner.again = icmp slt i32 %j.next, %n
+  %inner.again = icmp slt i32 %j.next, 10
   br i1 %inner.again, label %inner, label %middle.latch
 middle.latch:
   %i.next = add i32 %i, 1
-  %middle.again = icmp slt i32 %i.next, %n
+  %middle.again = icmp slt i32 %i.next, 10
   br i1 %middle.again, label %middle, label %outer.latch
 outer.latch:
   br i1 %again, label %outer, label %exit

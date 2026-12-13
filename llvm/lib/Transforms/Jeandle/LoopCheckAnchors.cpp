@@ -25,6 +25,7 @@
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Scalar/GuardWidening.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
@@ -280,7 +281,9 @@ bool useful(const BasicBlock &BB) {
     if (isGuard(&I) || isGuardAsWidenableBranch(&I))
       return true;
     if (auto *CB = dyn_cast<CallBase>(&I)) {
-      if (CB->getIntrinsicID() == Intrinsic::experimental_widenable_condition)
+      // A poll is still a replay barrier, but cannot inline a checked access.
+      if (jeandle::isSafepointPoll(I) ||
+          CB->getIntrinsicID() == Intrinsic::experimental_widenable_condition)
         continue;
       // Unknown calls may inline to checked accesses. Keep their checkpoints.
       return true;

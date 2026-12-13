@@ -77,6 +77,43 @@ bool jeandle::SafepointWorkBudget::checkDepth(Loop &L) {
   return true;
 }
 
+std::optional<jeandle::SafepointClonePlan>
+jeandle::planSafepointClone(Loop &L, unsigned Budget,
+                            SafepointWorkBudget &Work) {
+  // Reserve the preheaders and control flow for the guard or batch counter.
+  // Charge variable-width instructions for their state and incoming edges.
+  uint64_t Cost = 6;
+  for (BasicBlock *BB : L.blocks()) {
+    uint64_t BlockCost = BB->size() + 2ull * succ_size(BB);
+    if (!Work.spend(BlockCost) || (Cost += BlockCost) > Budget)
+      return std::nullopt;
+    for (Instruction &I : *BB)
+      if (isa<PHINode, CallBase>(I)) {
+        if (!Work.spend(I.getNumOperands()) ||
+            (Cost += I.getNumOperands()) > Budget)
+          return std::nullopt;
+      }
+  }
+  if (!L.hasDedicatedExits())
+    return std::nullopt;
+  SafepointClonePlan Plan;
+  SmallVector<BasicBlock *, 4> Exits;
+  L.getUniqueExitBlocks(Exits);
+  for (BasicBlock *Exit : Exits)
+    for (PHINode &Phi : Exit->phis()) {
+      // Each cloned edge is already charged above. Repairing an existing
+      // exit PHI adds one value per original input.
+      unsigned RepairCost = Phi.getNumIncomingValues();
+      if (!Work.spend(RepairCost) || (Cost += RepairCost) > Budget)
+        return std::nullopt;
+      for (unsigned I = 0; I != Phi.getNumIncomingValues(); ++I)
+        Plan.ExitPhiIncomings.push_back(
+            {&Phi, Phi.getIncomingBlock(I), Phi.getIncomingValue(I)});
+    }
+  Plan.Cost = Cost;
+  return Plan;
+}
+
 bool jeandle::SafepointLoopAnalysis::checkLoop(Loop &L) {
   return Work.checkDepth(L) && Work.spend(L.getNumBlocks());
 }
@@ -137,6 +174,45 @@ bool llvm::jeandle::isGuaranteedSafepointCall(const Instruction &I) {
       return false;
   }
   return true;
+}
+
+// A request must reach the handler on the armed edge. The marker identifies
+// HotSpot's poll word and bit, not an exemption for any loop containing it.
+const LoadInst *llvm::jeandle::getLoweredSafepointPoll(const BasicBlock &BB) {
+  using namespace PatternMatch;
+  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+  if (!Br || !Br->isConditional())
+    return nullptr;
+  Value *Bits = Br->getCondition();
+  ConstantInt *Mask = nullptr;
+  unsigned Slow = 0;
+  if (auto *Cmp = dyn_cast<ICmpInst>(Bits)) {
+    if (!Cmp->isEquality() || !match(Cmp->getOperand(1), m_Zero()) ||
+        !match(Cmp->getOperand(0), m_And(m_Value(Bits), m_ConstantInt(Mask))))
+      return nullptr;
+    Slow = Cmp->getPredicate() == ICmpInst::ICMP_EQ;
+  } else if (!match(Bits, m_Trunc(m_Value(Bits)))) {
+    return nullptr;
+  }
+  auto *Load = dyn_cast<LoadInst>(Bits);
+  if (!Load || !Load->isVolatile() || Load->getParent() != &BB ||
+      Load->getPointerAddressSpace() != jeandle::TLSAddrSpace)
+    return nullptr;
+  MDNode *MD = Load->getMetadata(jeandle::Metadata::PollWord);
+  auto *Bit = MD && MD->getNumOperands() == 1
+                  ? mdconst::dyn_extract<ConstantInt>(MD->getOperand(0))
+                  : nullptr;
+  if (!Bit || Bit->getType() != Load->getType() ||
+      !Bit->getValue().isPowerOf2() || (Mask ? Mask != Bit : !Bit->isOne()))
+    return nullptr;
+  bool Serviced =
+      llvm::any_of(*Br->getSuccessor(Slow), [](const Instruction &I) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        return CB && CB->getCalledFunction() &&
+               CB->getCalledFunction()->getName() == "safepoint_handler" &&
+               jeandle::isGuaranteedSafepointCall(I);
+      });
+  return Serviced ? Load : nullptr;
 }
 
 bool llvm::jeandle::canProveExclusiveNoWrap(const SCEVAddRecExpr *AR,
@@ -476,10 +552,18 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
   return Sat->getArgOperand(1);
 }
 
+uint64_t llvm::jeandle::getBatchTripCountLimit(Loop &L) {
+  if (uint64_t Interval = getLoopStripMiningIter())
+    return Interval;
+  int Limit = getIntLoopAttribute(&L, Metadata::LongCountedInner);
+  return Limit >= 2 && Limit <= INT32_MAX - 2 ? Limit : 0;
+}
+
 bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
                                              DominatorTree &DT,
-                                             SafepointWorkBudget &Work) {
-  if (!L.isInnermost() || !Work.spend(L.getNumBlocks()))
+                                             SafepointWorkBudget &Work,
+                                             uint64_t TripLimit) {
+  if (!TripLimit || !L.isInnermost() || !Work.spend(L.getNumBlocks()))
     return false;
   BasicBlock *Latch = L.getLoopLatch();
   BasicBlock *Preheader = L.getLoopPredecessor();
@@ -509,9 +593,11 @@ bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
       if (!Step || Step->getAPInt().isZero() ||
           Step->getAPInt().isMinSignedValue())
         continue;
-      uint64_t Budget = getLoopStripMiningIter();
-      if (!Budget)
-        Budget = getLongCountedLoopIterations(Step->getAPInt());
+      // A rewritten stride can tighten the bound, never enlarge the batch.
+      uint64_t Budget = TripLimit;
+      if (!isStripMiningEnabled())
+        Budget =
+            std::min(Budget, getLongCountedLoopIterations(Step->getAPInt()));
       if (!Budget)
         continue;
       Value *Checked = Cmp->getOperand(0);
@@ -1061,9 +1147,17 @@ static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
 }
 
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
-  if (isMarkedStripMinedInner(L) && hasBoundedBatchTripCount(L, SE, DT, Work))
+  if (isMarkedStripMinedInner(L) &&
+      hasBoundedBatchTripCount(L, SE, DT, Work, getBatchTripCountLimit(L)))
     return true;
   if (!getLoopStripMiningIter()) {
+    // A narrowed counter still belongs to its original long batch.
+    if (findOptionMDForLoop(&L, Metadata::LongCountedInner))
+      return false;
+    // A counted leaf can run without a fixed interval. For a nest, also
+    // bound the total header visits so the individual limits cannot multiply.
+    if (!L.isInnermost() && !getBoundedNestWork(L))
+      return false;
     auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
     if (Inserted && checkLoop(L)) {
       bool LoweredInt = LoweredLVI && hasIntCountedOrigin(L.getLoopID());

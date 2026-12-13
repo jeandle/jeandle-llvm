@@ -40,7 +40,8 @@ constexpr StringLiteral CloneCostMetadata =
 
 cl::opt<unsigned> MaxLoopCloneInstructions(
     "jeandle-safepoint-max-loop-clone-instructions", cl::Hidden, cl::init(128),
-    cl::desc("Maximum source instructions copied for a polling batch."));
+    cl::desc(
+        "Maximum clone cost including control flow, PHIs and call operands."));
 cl::opt<unsigned> MaxFunctionCloneInstructions(
     "jeandle-safepoint-max-function-clone-instructions", cl::Hidden,
     cl::init(512),
@@ -173,7 +174,7 @@ void wrapLoop(Loop &L, CallInst &Poll, uint64_t Budget) {
 // succeeds. The original blocks will execute one complete polling iteration.
 struct PollingIterationPlan {
   Loop *Source;
-  unsigned Instructions;
+  jeandle::SafepointClonePlan Clone;
 };
 
 std::optional<PollingIterationPlan>
@@ -185,18 +186,16 @@ planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
       A.hasCoverage(L, true) || !A.hasCoverage(L) || A.isEmptyLoopCandidate(L))
     return std::nullopt;
 
-  unsigned Instructions = 0;
+  unsigned Budget =
+      std::min(MaxLoopCloneInstructions.getValue(), RemainingCloneBudget);
+  auto Clone = jeandle::planSafepointClone(L, Budget, A.Work);
+  if (!Clone)
+    return std::nullopt;
   bool HasPoll = false;
   for (BasicBlock *BB : L.blocks()) {
     if (BB->isEHPad() || BB->hasAddressTaken())
       return std::nullopt;
     for (Instruction &I : *BB) {
-      if (!A.Work.spend())
-        return std::nullopt;
-      if (!I.isDebugOrPseudoInst() &&
-          (++Instructions > MaxLoopCloneInstructions ||
-           Instructions > RemainingCloneBudget))
-        return std::nullopt;
       if (I.getType()->isTokenTy() ||
           (I.isTerminator() && !isa<BranchInst, SwitchInst>(&I)))
         return std::nullopt;
@@ -228,7 +227,7 @@ planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
   auto Requirements = jeandle::computeAncestorPollRequirements(L, A);
   if (!Requirements.Complete || !Requirements.Polls.empty())
     return std::nullopt;
-  return PollingIterationPlan{&L, Instructions};
+  return PollingIterationPlan{&L, std::move(*Clone)};
 }
 
 void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
@@ -250,7 +249,6 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
   for (PHINode &Phi : Header->phis())
     State.push_back({&Phi, Phi.getIncomingValueForBlock(Preheader),
                      Phi.getIncomingValueForBlock(Latch)});
-  SmallVector<BasicBlock *, 8> SourceBlocks(L.blocks());
 
   // The cloning utility copies its entire preheader. Hoisted loads, stores
   // and calls must stay outside the new outer loop and execute only once.
@@ -273,20 +271,9 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
 
   // From here on, LI/DT are deliberately not queried. Rebuild immediately
   // after the batch of CFG edits, before forming LCSSA or finding candidates.
-  for (BasicBlock *BB : SourceBlocks) {
-    SmallPtrSet<BasicBlock *, 4> Seen;
-    for (BasicBlock *Exit : successors(BB)) {
-      if (VMap.count(Exit) || !Seen.insert(Exit).second)
-        continue;
-      for (PHINode &Phi : Exit->phis()) {
-        unsigned IncomingCount = Phi.getNumIncomingValues();
-        for (unsigned I = 0; I != IncomingCount; ++I)
-          if (Phi.getIncomingBlock(I) == BB)
-            Phi.addIncoming(Mapped(Phi.getIncomingValue(I)),
-                            cast<BasicBlock>(Mapped(BB)));
-      }
-    }
-  }
+  for (const auto &Incoming : Plan.Clone.ExitPhiIncomings)
+    Incoming.Phi->addIncoming(Mapped(Incoming.IncomingValue),
+                              cast<BasicBlock>(Mapped(Incoming.ExitingBB)));
 
   BasicBlock *Check = BasicBlock::Create(C, "batch.check", F);
   for (const CarriedState &S : State) {
@@ -340,17 +327,16 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
 
   jeandle::SafepointWorkBudget Work;
   bool Changed = false;
-  unsigned ClonedInstructions = 0;
+  unsigned CloneCost = 0;
   // Keep growth accounting across repeated pass invocations. This metadata
   // limits code size; it never substitutes for a fast-loop bound proof.
   if (MDNode *Cost = F.getMetadata(CloneCostMetadata)) {
     auto *Count = Cost->getNumOperands() == 1
                       ? mdconst::dyn_extract<ConstantInt>(Cost->getOperand(0))
                       : nullptr;
-    ClonedInstructions =
-        Count ? std::min<uint64_t>(MaxFunctionCloneInstructions,
-                                   Count->getValue().getLimitedValue())
-              : MaxFunctionCloneInstructions.getValue();
+    CloneCost = Count ? std::min<uint64_t>(MaxFunctionCloneInstructions,
+                                           Count->getValue().getLimitedValue())
+                      : MaxFunctionCloneInstructions.getValue();
   }
   // Candidate identities survive CFG rebuilding. No SCEV or MemorySSA query is
   // made after a mutation; even sibling loops may share exit or memory state.
@@ -386,8 +372,8 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
         Candidate = L;
         break;
       }
-      ClonePlan = planPollingIteration(
-          *L, A, MaxFunctionCloneInstructions - ClonedInstructions);
+      ClonePlan =
+          planPollingIteration(*L, A, MaxFunctionCloneInstructions - CloneCost);
       if (ClonePlan) {
         Candidate = L;
         break;
@@ -403,12 +389,12 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
     } else {
       clonePollingIteration(*ClonePlan, Budget, LI, DT,
                             AM.getResult<AssumptionAnalysis>(F));
-      ClonedInstructions += ClonePlan->Instructions;
+      CloneCost += ClonePlan->Clone.Cost;
       F.setMetadata(
           CloneCostMetadata,
-          MDNode::get(F.getContext(), ConstantAsMetadata::get(ConstantInt::get(
-                                          Type::getInt64Ty(F.getContext()),
-                                          ClonedInstructions))));
+          MDNode::get(F.getContext(),
+                      ConstantAsMetadata::get(ConstantInt::get(
+                          Type::getInt64Ty(F.getContext()), CloneCost))));
     }
     Changed = true;
     AM.invalidate(F, PreservedAnalyses::none());

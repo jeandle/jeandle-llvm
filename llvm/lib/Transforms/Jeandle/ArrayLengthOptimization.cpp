@@ -51,9 +51,20 @@ static CallInst *getArrayLength(Instruction &I) {
   if (!Callee || Callee->getName() != "jeandle.arraylength" ||
       !CI->getArgOperand(0)->getType()->isPointerTy() ||
       CI->getArgOperand(0)->getType()->getPointerAddressSpace() !=
-          jeandle::JavaHeapAddrSpace)
+          jeandle::JavaHeapAddrSpace ||
+      Callee->isVarArg() || CI->getCallingConv() != Callee->getCallingConv() ||
+      CI->isPassPointeeByValueArgument(0) || CI->isMustTailCall() ||
+      CI->isConvergent() || CI->cannotDuplicate() || CI->doesNotReturn())
     return nullptr;
   return CI;
+}
+
+// A call-site range can turn an otherwise valid length into poison. Likewise,
+// a stronger alignment can poison the argument passed to this particular call.
+// The JavaOp declaration itself applies to all reads of the same array.
+static bool canReuseLength(const CallInst &CI) {
+  return !CI.hasPoisonGeneratingAnnotations() &&
+         !CI.getAttributes().hasParamAttr(0, Attribute::Alignment);
 }
 
 // LICM may discard metadata on a speculated field load, and unswitching
@@ -61,7 +72,8 @@ static CallInst *getArrayLength(Instruction &I) {
 // Java initializes every reference field to null or a defined oop, so the
 // freeze preserves this comparison even when the load has lost !noundef.
 static bool isGuardedArrayField(Value *Array, BasicBlock *Preheader,
-                                const jeandle::VMCallbacks *CB) {
+                                DominatorTree &DT, AssumptionCache &AC,
+                                LoopInfo &LI, const jeandle::VMCallbacks *CB) {
   BasicBlock *Pred = Preheader->getSinglePredecessor();
   auto *Br = Pred ? dyn_cast<BranchInst>(Pred->getTerminator()) : nullptr;
   if (!Br || !Br->isConditional() || Br->getSuccessor(0) == Br->getSuccessor(1))
@@ -103,12 +115,18 @@ static bool isGuardedArrayField(Value *Array, BasicBlock *Preheader,
   if (!GEP || !GEP->isInBounds() || !jeandle::isWideOopType(GEP->getType()))
     return false;
   auto *Holder = dyn_cast<Argument>(GEP->getPointerOperand());
-  if (!Holder || !Holder->hasAttribute(Attribute::NonNull) ||
-      !Holder->hasAttribute(Attribute::NoUndef))
+  if (!Holder || !Holder->hasAttribute(Attribute::NoUndef))
     return false;
   APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
   if (!GEP->accumulateConstantOffset(DL, Offset) || !Offset.isNonNegative() ||
       !Offset.isSignedIntN(32))
+    return false;
+  // After inlining, the receiver can be a nullable argument with a layout
+  // guarantee. Require the field to fit and the holder to be live at the load.
+  if (!Holder->hasAttribute(Attribute::NonNull) &&
+      (Holder->getDereferenceableOrNullBytes() <
+           Offset.getZExtValue() + DL.getPointerTypeSize(Load->getType()) ||
+       !jeandle::knownDefinedNonNull(Holder, Load, DT, AC, LI)))
     return false;
   if (!CB || !CB->GetFieldType || !CB->IsUnverifiedInterface ||
       !CB->ElementBasicTypeOfArrayKlass)
@@ -417,7 +435,7 @@ class LengthCSE {
           return false;
         --Budget;
         CallInst *CI = getArrayLength(I);
-        if (!CI)
+        if (!CI || !canReuseLength(*CI))
           continue;
         Value *Operand = CI->getArgOperand(0);
         if ((CI->paramHasAttr(0, Attribute::NoUndef) ||
@@ -483,7 +501,7 @@ public:
         CI->replaceAllUsesWith(Earlier);
         CI->eraseFromParent();
         Changed = true;
-      } else {
+      } else if (canReuseLength(*CI)) {
         Available.insert(Array, CI);
       }
     }
@@ -545,10 +563,18 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
         if (!Safe) {
           auto [It, Inserted] = GuardedFields.try_emplace(Array, false);
           if (Inserted)
-            It->second = isGuardedArrayField(Array, Preheader, CB);
+            It->second = isGuardedArrayField(Array, Preheader, DT, AC, LI, CB);
           if (!It->second)
             continue;
         }
+        // Only the JavaOp contract and the receiver proof hold here. A
+        // conditional read may have stronger bounds, alignment and alias
+        // information than a read on a path that skips the loop body.
+        CI->dropUBImplyingAttrsAndUnknownMetadata();
+        CI->dropPoisonGeneratingReturnAttributes();
+        CI->removeParamAttr(0, Attribute::Alignment);
+        CI->removeParamAttr(0, Attribute::NoAlias);
+        CI->removeFnAttr(Attribute::Memory);
         CI->moveBefore(InsertPt->getIterator());
         Changed = true;
       }

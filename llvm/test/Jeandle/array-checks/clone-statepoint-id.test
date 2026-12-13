@@ -1,0 +1,36 @@
+; RUN: sed 's/call void @effect(i32 %index)$/call void @effect(i32 %index) "statepoint-id"="99"/' %S/affine-hot-handler.ll | opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S | FileCheck %s --check-prefix=AFFINE
+; RUN: sed '/^  %value = load i32, ptr .*$/i\  call void @effect(i32 %i) "statepoint-id"="99"' %S/constrained-main-short.ll | opt -passes='loop-simplify,lcssa,jeandle-constrained-main-checks' -verify-each -S | FileCheck %s --check-prefix=MAIN
+;
+; Special call IDs cannot be copied into a second static call site.
+; AFFINE-LABEL: define i32 @scaled(
+; AFFINE: call void @effect(
+; AFFINE-NOT: call void @effect(
+; AFFINE: }
+; MAIN-LABEL: define i32 @single(
+; MAIN-NOT: call void @effect(
+; MAIN: call void @effect(i32 %i)
+; MAIN-NOT: call void @effect(i32 %i
+; MAIN: }
+;
+; With VM support, the cloned call gets a new entry in the call-site table.
+; RUN: sed 's/call void @effect(i32 %index)$/call void @effect(i32 %index) "statepoint-id"="99"/' %S/affine-hot-handler.ll | opt -jeandle-vm-callback-log=%S/Inputs/length-type.cblog -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S | FileCheck %s --check-prefix=REMAP
+; REMAP-LABEL: define i32 @scaled(
+; REMAP: call void @effect(i32 %index.affine.slow) #[[CLONE:[0-9]+]]
+; REMAP: call void @effect(i32 %index) #[[ORIGINAL:[0-9]+]]
+; REMAP-DAG: attributes #[[CLONE]] = { "statepoint-id"="1" }
+; REMAP-DAG: attributes #[[ORIGINAL]] = { "statepoint-id"="99" }
+;
+; A declaration attribute does not designate a Java call site.
+; RUN: sed 's/^declare void @effect(i32)$/declare void @effect(i32) "statepoint-id"="99"/' %S/affine-hot-handler.ll | opt -jeandle-vm-callback-log=%S/Inputs/length-type.cblog -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S | FileCheck %s --check-prefix=DECL
+; DECL-LABEL: define i32 @scaled(
+; DECL: call void @effect(i32 %index.affine.slow){{$}}
+; DECL: call void @effect(i32 %index){{$}}
+;
+; The checked post-loop needs its own ID too, including for index zero.
+; RUN: sed -e '/^define i32 @scan/i declare void @probe()' -e '/^  .*sum2 = add i32 .*sum1, 1$/i\  call void @probe() "statepoint-id"="0"' %S/affine-checked-prefix.ll | opt -jeandle-vm-callback-log=%S/Inputs/length-type.cblog -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S | FileCheck %s --check-prefix=POST
+; POST-LABEL: define i32 @scan(
+; POST: call void @probe() #[[ORIGINAL:[0-9]+]]
+; POST: loop.postloop:
+; POST: call void @probe() #[[CLONE:[0-9]+]]
+; POST-DAG: attributes #[[CLONE]] = { "statepoint-id"="1" }
+; POST-DAG: attributes #[[ORIGINAL]] = { "statepoint-id"="0" }

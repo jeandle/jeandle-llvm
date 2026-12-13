@@ -25,6 +25,7 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
@@ -100,7 +101,16 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   BranchProbability Exit = BPI.getEdgeProbability(Latch, 1 - Continue);
   if (Exit.isUnknown() || Exit.isZero())
     return false;
+  // Use the original weights at the threshold. A fixed-point approximation
+  // of a 1/10 exit probability rounds up and its reciprocal truncates to 9.
   uint64_t Trips = Exit.scaleByInverse(1);
+  uint64_t TrueWeight, FalseWeight;
+  if (extractBranchWeights(*BI, TrueWeight, FalseWeight)) {
+    uint64_t ExitWeight = Continue ? TrueWeight : FalseWeight;
+    if (!ExitWeight)
+      return false;
+    Trips = (TrueWeight + FalseWeight) / ExitWeight;
+  }
   if (Trips < 2 || Trips >= 10)
     return false;
 
@@ -144,8 +154,10 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
         return false;
     }
   for (BasicBlock *BB : L.blocks()) {
+    if (BB->hasAddressTaken())
+      return false;
     for (Instruction &I : *BB) {
-      if (++Instructions > 48 || I.isEHPad())
+      if (++Instructions > 48 || I.isEHPad() || I.getType()->isTokenTy())
         return false;
       BodyCost += TTI.getInstructionCost(&I, TargetTransformInfo::TCK_CodeSize);
       if (!BodyCost.isValid() || BodyCost > 64)
@@ -155,7 +167,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
           if (!L.contains(UseI) && ++OutsideUses > 64)
             return false;
       if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (CB->isConvergent() || CB->cannotDuplicate())
+        if (!jeandle::canCloneCheckCall(*CB))
           return false;
         HasAssumes |= isa<AssumeInst>(CB);
         StateOperands += CB->getNumTotalBundleOperands();

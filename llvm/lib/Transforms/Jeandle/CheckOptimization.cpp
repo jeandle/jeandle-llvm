@@ -30,6 +30,7 @@
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -82,6 +83,11 @@ static cl::opt<bool> CheckUnrollPolicy(
 static cl::opt<bool> LateCheckOptimization(
     "jeandle-late-check-optimization", cl::init(true), cl::Hidden,
     cl::desc("Revisit array checks after counted safepoint polls are removed"));
+
+bool jeandle::canCloneCheckCall(const CallBase &CB) {
+  return !CB.cannotDuplicate() && !CB.isConvergent() &&
+         !CB.hasFnAttr(jeandle::Attribute::StatepointID);
+}
 
 jeandle::CheckGrowthBudget::CheckGrowthBudget(Function &F)
     : F(F), Instructions(F.getInstructionCount()) {}
@@ -1005,11 +1011,51 @@ static bool hasFaultingLoad(Value *Condition, BasicBlock &Pass) {
 }
 
 namespace {
+// IRCE runs on the entire function and does not expose its cloned blocks.
+// Reject loop-local alias declarations that would need remapping and reserve
+// space for both a pre-loop and a post-loop at each level of nesting.
+static bool canRunIRCE(Function &F, LoopInfo &LI) {
+  if (LI.empty())
+    return false;
+  uint64_t AddedIR = 0, AddedState = 0;
+  for (BasicBlock &BB : F) {
+    Loop *L = LI.getLoopFor(&BB);
+    if (!L)
+      continue;
+    if (BB.isEHPad() || BB.hasAddressTaken() ||
+        isa<IndirectBrInst, CallBrInst>(BB.getTerminator()))
+      return false;
+    uint64_t Copies = 1;
+    for (Loop *Parent = L; Parent; Parent = Parent->getParentLoop()) {
+      Copies *= 3;
+      if (Copies > jeandle::CheckGrowthBudget::MaxInstructions)
+        return false;
+    }
+    // In addition to the body, each split needs dispatch blocks and PHIs
+    // carrying the induction and live-out values across the new boundaries.
+    if (&BB == L->getHeader())
+      AddedIR += (Copies - 1) * (32 + 2 * llvm::range_size(BB.phis()));
+    for (Instruction &I : BB) {
+      AddedIR += Copies - 1;
+      if (I.getType()->isTokenTy() || isa<NoAliasScopeDeclInst>(I))
+        return false;
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (!jeandle::canCloneCheckCall(*CB))
+          return false;
+        AddedState += (Copies - 1) * CB->getNumTotalBundleOperands();
+      }
+    }
+  }
+  return jeandle::CheckGrowthBudget(F).fits(AddedIR, AddedState);
+}
+
 // IRCE's constrainer can create both pre- and post-loops without exposing
 // the cloned blocks. AssumptionCache survives ordinary invalidation, so let
 // its next user discover the copies when IRCE changed the function.
 struct CheckIRCE : PassInfoMixin<CheckIRCE> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+    if (!canRunIRCE(F, FAM.getResult<LoopAnalysis>(F)))
+      return PreservedAnalyses::all();
     PreservedAnalyses PA = IRCEPass().run(F, FAM);
     if (!PA.areAllPreserved()) {
       Function *Assume =
@@ -1031,7 +1077,6 @@ struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
     auto &AC = FAM.getResult<AssumptionAnalysis>(F);
     unsigned Budget = 128;
-    jeandle::CheckGrowthBudget Growth(F);
     bool Changed = false;
     for (Loop *L : LI.getLoopsInPreorder()) {
       if (!L->isInnermost() || !L->getParentLoop() ||
@@ -1065,20 +1110,28 @@ struct PeelBatchLength : PassInfoMixin<PeelBatchLength> {
                         Phi->getIncomingValueForBlock(L->getLoopLatch())))
                   PeelCount = 2;
             }
-            Safe &= !CB->cannotDuplicate() && !CB->isConvergent();
+            Safe &= jeandle::canCloneCheckCall(*CB);
           }
           Safe &= !I.mayWriteToMemory() && !I.getType()->isTokenTy();
         }
       }
       uint64_t Cost = Instructions + StateOperands;
-      if (!Safe || !PeelCount || Cost > Budget / PeelCount || !canPeel(L) ||
-          !Growth.fits(Instructions * PeelCount, StateOperands * PeelCount))
+      if (!Safe || !PeelCount || Cost > Budget / PeelCount || !canPeel(L))
+        continue;
+      // Reserve the split blocks and exit repair. Recompute the actual
+      // function size after each peel before admitting another loop.
+      SmallVector<BasicBlock *, 4> Exits;
+      L->getUniqueExitBlocks(Exits);
+      uint64_t Repair = 8 + 2 * llvm::range_size(L->getHeader()->phis());
+      for (BasicBlock *Exit : Exits)
+        Repair += 2 + 2 * llvm::range_size(Exit->phis());
+      if (!jeandle::CheckGrowthBudget(F).fits(
+              (Instructions + Repair) * PeelCount, StateOperands * PeelCount))
         continue;
       ValueToValueMapTy PeeledValues;
       if (peelLoop(L, PeelCount, false, &LI, &SE, DT, &AC, true,
                    PeeledValues)) {
         Budget -= Cost * PeelCount;
-        Growth.charge(Instructions * PeelCount, StateOperands * PeelCount);
         Changed = true;
       }
     }

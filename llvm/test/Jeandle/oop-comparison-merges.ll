@@ -1,4 +1,5 @@
 ; RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %s | FileCheck %s --check-prefixes=COMMON,ZERO
+; RUN: opt -passes='debugify,jeandle-oop-comparisons' -verify-each -S %s | FileCheck %s --check-prefix=DEBUG
 ; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!2}/' %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefixes=COMMON,BASE
 ; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!3}/' %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefixes=COMMON,ZERO
 ; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!1, !2}/' %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefixes=COMMON,ZERO
@@ -102,15 +103,17 @@ j:
   ret i32 %k
 }
 
-; A null test of the merged reference. Nothing needs the wide form.
+; Only the representation changes. Preserve the choice's profile and location.
 define i1 @chosen(ptr addrspace(1) %a, i1 %c) #0 {
+; DEBUG-LABEL: @chosen(
+; DEBUG: %r.narrow = select i1 %c, ptr addrspace(3) %x, ptr addrspace(3) null, !dbg !{{[0-9]+}}
 ; COMMON-LABEL: @chosen(
 ; COMMON: %x = load atomic ptr addrspace(3)
-; COMMON-NEXT: %r.narrow = select i1 %c, ptr addrspace(3) %x, ptr addrspace(3) null
+; COMMON-NEXT: %r.narrow = select i1 %c, ptr addrspace(3) %x, ptr addrspace(3) null, !prof ![[WEIGHTS:[0-9]+]]{{$}}
 ; COMMON-NEXT: %empty = icmp eq ptr addrspace(3) %r.narrow, null
   %x = load atomic ptr addrspace(3), ptr addrspace(1) %a unordered, align 4
   %x.wide = addrspacecast ptr addrspace(3) %x to ptr addrspace(1)
-  %r = select i1 %c, ptr addrspace(1) %x.wide, ptr addrspace(1) null
+  %r = select i1 %c, ptr addrspace(1) %x.wide, ptr addrspace(1) null, !prof !8, !wide.only !4
   %empty = icmp eq ptr addrspace(1) %r, null
   ret i1 %empty
 }
@@ -895,4 +898,5 @@ attributes #0 = { "java-method"="0" "use-compressed-oops" }
 !2 = !{i1 true, i1 false}
 !3 = !{i1 true, i64 0}
 !4 = !{}
+; COMMON: ![[WEIGHTS]] = !{!"branch_weights", i32 9, i32 1}
 !8 = !{!"branch_weights", i32 9, i32 1}

@@ -13,7 +13,6 @@
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MustExecute.h"
-#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -77,7 +76,7 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
           break;
         Value *Stored = CI->getArgOperand(0), *Array = CI->getArgOperand(1);
         if (!L->isLoopInvariant(Stored) || !L->isLoopInvariant(Array) ||
-            !isGuaranteedNotToBeUndefOrPoison(Stored, &AC, Point, &DT) ||
+            !jeandle::isCheckValueDefined(Stored, &AC, Point, &DT) ||
             !jeandle::knownDefinedNonNull(Array, Point, DT, AC, LI) ||
             !Safety.isGuaranteedToExecute(*CI, &DT, L))
           continue;

@@ -18,7 +18,12 @@
 
 namespace llvm {
 
+class CallBase;
+
 namespace jeandle {
+/// A statepoint ID can identify a unique static call site in the VM.
+bool canCloneCheckCall(const CallBase &CB);
+
 /// Size limits shared by the Java check transforms. Start from the current
 /// function at each pass boundary so earlier clones and simplifications
 /// count toward the next decision. Charge bundle operands separately.

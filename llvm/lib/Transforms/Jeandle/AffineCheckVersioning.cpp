@@ -28,6 +28,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ProfDataUtils.h"
@@ -291,14 +292,14 @@ unsigned getGuardWidth(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
 // guard operand. Restrict the start to bounded, pure modular arithmetic on
 // values already defined at the preheader.
 bool isDefinedAt(Value *V, Instruction *At, AssumptionCache &AC,
-                 DominatorTree &DT) {
-  if (jeandle::isCheckValueDefined(V, &AC, At, &DT))
+                 DominatorTree &DT, unsigned *Budget = nullptr) {
+  if (jeandle::isCheckValueDefined(V, &AC, At, &DT, Budget))
     return true;
   // ValueTracking conservatively rejects nneg extensions as poison producers.
   // A dominating Java loop-entry test can establish their non-negative input.
   auto *Ext = dyn_cast<ZExtInst>(V);
   if (!Ext || !Ext->hasNonNeg() ||
-      !jeandle::isCheckValueDefined(Ext->getOperand(0), &AC, At, &DT))
+      !jeandle::isCheckValueDefined(Ext->getOperand(0), &AC, At, &DT, Budget))
     return false;
   SimplifyQuery Q(At->getModule()->getDataLayout(), &DT, &AC, Ext);
   return isKnownNonNegative(Ext->getOperand(0), Q) ||
@@ -311,8 +312,10 @@ bool isDefinedAt(Value *V, Instruction *At, AssumptionCache &AC,
 // ValueTracking has its own recursion bound; preflight the operand graph before
 // querying it so a wide PHI cannot bypass this traversal's work/memory limit.
 bool takeGraphOperands(unsigned Count, unsigned &Budget) {
-  if (Count > Budget)
+  if (Count > Budget) {
+    Budget = 0;
     return false;
+  }
   Budget -= Count;
   return true;
 }
@@ -342,6 +345,22 @@ bool hasBoundedValueGraph(Value *V, unsigned &Budget) {
   return true;
 }
 
+// Look back through the comparison and one more operation. The proof below
+// already checks the operands of V. Calling impliesPoison here would start
+// fresh recursive definedness queries on V and its operands for each edge.
+bool consumesPoison(Value *V, Value *Cond, unsigned &Budget,
+                    unsigned Depth = 0) {
+  if (V == Cond)
+    return true;
+  auto *I = dyn_cast<Instruction>(Cond);
+  if (!I || Depth == 2 || !takeGraphOperands(I->getNumOperands(), Budget))
+    return false;
+  return llvm::any_of(I->operands(), [&](const Use &Op) {
+    return propagatesPoison(Op) &&
+           consumesPoison(V, Op.get(), Budget, Depth + 1);
+  });
+}
+
 // Prove the closed graph of integer operations by induction over PHIs. Entry
 // values must be defined. A poison-producing incoming value is only accepted
 // when poison would already make its predecessor's branch undefined. This
@@ -350,6 +369,8 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
                           DominatorTree &DT, unsigned &Budget) {
   if (!hasBoundedValueGraph(V, Budget))
     return false;
+  // Unlike the unique-node graph above, recursive queries pay per path.
+  unsigned QueryBudget = 512;
   using Node = std::pair<Value *, unsigned>;
   // A prior branch may have consumed a flagged value, for example the
   // first IV increment in a peeled batch. Poison would already have made
@@ -361,7 +382,7 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
     auto *Br = dyn_cast<BranchInst>(NodeAt->getBlock()->getTerminator());
     if (Br && Br->isConditional() && Budget) {
       --Budget;
-      if (impliesPoison(V, Br->getCondition())) {
+      if (consumesPoison(V, Br->getCondition(), QueryBudget)) {
         NonPoisonAtEntry = true;
         break;
       }
@@ -377,12 +398,12 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
       return false;
     auto *I = dyn_cast<Instruction>(Current);
     Instruction *Context = Current == V || !I ? At : I;
-    if (isDefinedAt(Current, Context, AC, DT))
+    if (isDefinedAt(Current, Context, AC, DT, &QueryBudget))
       continue;
     // Integer PHIs, arithmetic and casts cannot create undef from defined
     // operands. Keep all poison-generating annotations unless an edge proves
     // their result is non-poison; do not infer that fact from SCEV's flags.
-    if (!I || !I->getType()->isIntegerTy() ||
+    if (!QueryBudget || !I || !I->getType()->isIntegerTy() ||
         !isa<PHINode, BinaryOperator, CastInst>(I) ||
         (canCreateUndefOrPoison(cast<Operator>(I)) && !NonPoisonEdge))
       return false;
@@ -391,8 +412,9 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
         Value *Incoming = Phi->getIncomingValue(N);
         auto *Br =
             dyn_cast<BranchInst>(Phi->getIncomingBlock(N)->getTerminator());
-        bool NonPoison = Br && Br->isConditional() &&
-                         impliesPoison(Incoming, Br->getCondition());
+        bool NonPoison =
+            Br && Br->isConditional() &&
+            consumesPoison(Incoming, Br->getCondition(), QueryBudget);
         Work.emplace_back(Incoming, NonPoison);
       }
     } else {
@@ -642,6 +664,41 @@ void collectCondition(Value *V, bool Success, Loop *L, ScalarEvolution &SE,
   }
 }
 
+// Unlike IRCE and peeling, both affine transforms expose all cloned blocks.
+// Allocate call-site entries only after their cost and legality checks succeed.
+bool canCloneAffineCall(const CallBase &CB) {
+  if (CB.cannotDuplicate() || CB.isConvergent() ||
+      CB.hasFnAttr(Attribute::ReturnsTwice))
+    return false;
+  if (!CB.getAttributes().hasFnAttr(jeandle::Attribute::StatepointID))
+    return true;
+  const auto *VM = jeandle::getVMCallbacks();
+  uint64_t ID;
+  return VM && VM->GetNewStatepointID &&
+         getUIntFnAttr(CB, jeandle::Attribute::StatepointID, ID) &&
+         ID <= INT64_MAX;
+}
+
+void finalizeAffineClone(ArrayRef<BasicBlock *> Blocks, StringRef Suffix,
+                         AssumptionCache &AC) {
+  finalizeClonedLoop(Blocks, Suffix, AC);
+  for (BasicBlock *BB : Blocks)
+    for (Instruction &I : *BB) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      uint64_t ID;
+      if (!CB ||
+          !CB->getAttributes().hasFnAttr(jeandle::Attribute::StatepointID) ||
+          !getUIntFnAttr(*CB, jeandle::Attribute::StatepointID, ID))
+        continue;
+      const auto *VM = jeandle::getVMCallbacks();
+      int64_t NewID = VM->GetNewStatepointID(static_cast<int64_t>(ID));
+      if (NewID < 0)
+        reportInvalidStatepointID(*CB, "AffineCheckVersioning",
+                                  "GetNewStatepointID returned a negative id");
+      setStatepointID(*CB, static_cast<uint64_t>(NewID));
+    }
+}
+
 std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
                                        DominatorTree &DT, AssumptionCache &AC,
                                        OptimizationRemarkEmitter &ORE,
@@ -670,7 +727,7 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
         return Miss("LoopBudget",
                     "loop size or instruction shape prevents versioning");
       if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (CB->cannotDuplicate() || CB->isConvergent())
+        if (!canCloneAffineCall(*CB))
           return std::nullopt;
         // Frame-state operands are copied and remapped along with the call.
         StateOperands += CB->getNumTotalBundleOperands();
@@ -1070,7 +1127,7 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
     RecursivelyDeleteTriviallyDeadInstructions(End);
     return false;
   }
-  finalizeClonedLoop(Post->getBlocks(), "postloop", AC);
+  finalizeAffineClone(Post->getBlocks(), "postloop", AC);
   if (PostCheck) {
     for (BasicBlock *BB : Post->blocks()) {
       auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
@@ -1390,7 +1447,7 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   Loop *Slow = cloneLoopWithPreheader(FastPH, CheckBB, L, VMap, ".affine.slow",
                                       &LI, &DT, SlowBlocks);
   remapInstructionsInBlocks(SlowBlocks, VMap);
-  finalizeClonedLoop(SlowBlocks, "slow", AC);
+  finalizeAffineClone(SlowBlocks, "slow", AC);
   for (BasicBlock *Exit : Plan.Exits)
     for (PHINode &Phi : Exit->phis()) {
       unsigned OriginalInputs = Phi.getNumIncomingValues();

@@ -1,4 +1,9 @@
-# RUN: %python %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s
+# RUN: %python %s > %t.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.ll | FileCheck %s
+# RUN: sed 's/!{i1 true}/!{i1 true, i1 false}/' %t.ll > %t.base.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.base.ll | FileCheck %s
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -disable-output %t.base.ll 2>&1 | FileCheck %s --check-prefix=STATS %}
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -S %t.ll 2>&1 | FileCheck %s --implicit-check-not="Number of merge input use lists scanned" %}
 #
 # Exercise a shared decode with many comparisons, both when every other
 # operand must stay wide and when each comparison can retire its own decode.
@@ -9,6 +14,16 @@
 # CHECK: call void @sink(ptr addrspace(1) %shared)
 # CHECK-COUNT-512: icmp eq ptr addrspace(3) %input, %n
 # CHECK: ret void
+#
+# Each merge can drop its own decode. Both inputs have other wide merges
+# as users. With a non-zero base, scan each input's uses only once.
+# CHECK-LABEL: @shared_merges(
+# CHECK-NOT: addrspacecast
+# CHECK-COUNT-512: phi ptr addrspace(3) [ %a, %left ], [ %b, %right ]
+# CHECK-COUNT-512: select i1 %cond, ptr addrspace(3) %b, ptr addrspace(3) %a
+# CHECK-COUNT-1024: icmp eq ptr addrspace(3)
+# CHECK: ret void
+# STATS: {{^ *}}2 jeandle-oop-comparisons - Number of merge input use lists scanned
 
 print('''target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare void @sink(ptr addrspace(1))
@@ -29,3 +44,22 @@ for name in ("keep_wide", "fold"):
         print(f"  %cmp{i} = icmp eq ptr addrspace(1) %shared, %w{i}")
         print(f"  call void @observe(i1 %cmp{i})")
     print("  ret void\n}")
+
+print('''define void @shared_merges(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) "java-method"="0" {
+  %wa = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %wb = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  br i1 %cond, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:''')
+for i in range(512):
+    print(f"  %phi{i} = phi ptr addrspace(1) [ %wa, %left ], [ %wb, %right ]")
+for i in range(512):
+    print(f"  %sel{i} = select i1 %cond, ptr addrspace(1) %wb, ptr addrspace(1) %wa")
+for kind in ("phi", "sel"):
+    for i in range(512):
+        print(f"  %cmp.{kind}{i} = icmp eq ptr addrspace(1) %{kind}{i}, null")
+        print(f"  call void @observe(i1 %cmp.{kind}{i})")
+print("  ret void\n}")

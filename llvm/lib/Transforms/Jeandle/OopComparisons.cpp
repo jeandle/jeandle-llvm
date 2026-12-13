@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/OopComparisons.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -25,8 +26,12 @@
 
 #include <optional>
 
+#define DEBUG_TYPE "jeandle-oop-comparisons"
+
 using namespace llvm;
 using namespace llvm::jeandle;
+
+STATISTIC(NumMergeInputScans, "Number of merge input use lists scanned");
 
 // Keep the wide register available to ImplicitNullChecks. A deopt block can
 // also accept a failed speculative branch, so check the null edge of a direct
@@ -193,8 +198,6 @@ class OopComparisonFolder {
     bool Guarded = false;
     // The fact is recorded for the later simplifiers.
     Instruction *Assume = nullptr;
-    // Every input gives up its wide form once the merge stops reading it.
-    bool InputsRetired = false;
     // The rewrite pays off and the merge is not restored.
     bool Kept = false;
     // The decoded inputs and their narrow sources.
@@ -734,10 +737,13 @@ class OopComparisonFolder {
       M.Narrow = SelectInst::Create(
           Sel->getCondition(), NarrowInput(Sel->getTrueValue()),
           NarrowInput(Sel->getFalseValue()), NarrowName, Sel->getIterator());
+      M.Narrow->copyMetadata(*Sel, {LLVMContext::MD_prof});
       DecodeAt = std::next(Sel->getIterator());
     }
+    M.Narrow->setDebugLoc(I.getDebugLoc());
     M.Decode = cast<AddrSpaceCastInst>(CastInst::Create(
         Instruction::AddrSpaceCast, M.Narrow, I.getType(), M.Name, DecodeAt));
+    M.Decode->setDebugLoc(I.getDebugLoc());
     M.Guarded = Guarded;
     I.replaceAllUsesWith(M.Decode);
     Pending[M.Decode] = Merges.size() - 1;
@@ -747,6 +753,7 @@ class OopComparisonFolder {
   // Whether an input still needs a wide form once the merge stops reading
   // it: a decode of it serves another use, or a comparison that stays.
   bool inputKeepsWideForm(Value *Narrow, const Merge &M) const {
+    ++NumMergeInputScans;
     return any_of(Narrow->uses(), [&](const Use &U) {
       auto *Decode = dyn_cast<AddrSpaceCastInst>(U.getUser());
       if (!Decode || !isDecode(*Decode))
@@ -866,6 +873,11 @@ public:
     // register the inputs count as well: the null-safe decodes on the
     // incoming edges are what the decode of the merge replaces. A zero heap
     // base only moves a shift around, which is worth nothing on its own.
+    // All original wide merges remain in place throughout this loop. If
+    // distinct merges share an input, each blocks the other's retirement
+    // regardless of which comparisons become narrowable as decisions settle.
+    // Repeated inputs of a single merge have the same answer as well.
+    DenseMap<Value *, bool> KeepsWideForm;
     for (Merge &M : Merges) {
       // A narrow input can only come from an earlier rewrite. Its decision
       // is final by the time we reach this reader.
@@ -873,10 +885,14 @@ public:
             return isPendingMergeDecode(*Cast);
           }))
         continue;
-      M.InputsRetired = all_of(M.NarrowInputs, [&](Value *Narrow) {
-        return !inputKeepsWideForm(Narrow, M);
-      });
-      M.Kept = (M.InputsRetired && !ZeroBased) || removesDecode(M);
+      bool InputsRetired =
+          !ZeroBased && all_of(M.NarrowInputs, [&](Value *Narrow) {
+            auto [It, Inserted] = KeepsWideForm.try_emplace(Narrow);
+            if (Inserted)
+              It->second = inputKeepsWideForm(Narrow, M);
+            return !It->second;
+          });
+      M.Kept = InputsRetired || removesDecode(M);
     }
     bool FoldedMore = false;
     for (ICmpInst *Cmp : Cmps)

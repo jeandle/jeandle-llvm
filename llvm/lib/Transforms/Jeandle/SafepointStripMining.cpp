@@ -54,6 +54,7 @@ using jeandle::getConstantAddStep;
 using jeandle::isSafepointPoll;
 using jeandle::StripMineStrideOverflowWidenBits;
 
+constexpr unsigned VersioningCloneBudget = 400;
 constexpr StringRef InclusiveSlowPathMD = jeandle::Metadata::InclusiveSlowPath;
 
 [[maybe_unused]] StringRef modeName(SafepointStripMiningMode Mode) {
@@ -365,17 +366,6 @@ CallInst *findRelocationCandidate(Loop *L, LoopInfo &LI, DominatorTree &DT) {
   return nullptr;
 }
 
-// The value a header phi carries from the latch edge — the loop-carried "next"
-// value (e.g. i.next, s.next). The frontend's back-edge deopt bundle captures
-// these, not the phis themselves (the state is "resume at the next iteration").
-PHINode *getHeaderPhiForLatchValue(Value *V, BasicBlock *Header,
-                                   BasicBlock *Latch) {
-  for (PHINode &Phi : Header->phis())
-    if (Phi.getIncomingValueForBlock(Latch) == V)
-      return &Phi;
-  return nullptr;
-}
-
 struct HeaderPhiState {
   PHINode *Phi;
   Value *PreheaderValue;
@@ -396,17 +386,11 @@ struct PrimaryExitPhiState {
   unsigned RecurrenceIndex;
 };
 
-struct InclusiveExitPhiIncoming {
-  PHINode *Phi;
-  BasicBlock *ExitingBB;
-  Value *IncomingValue;
-};
-
 struct InclusiveRuntimeGuard {
   ICmpInst::Predicate Predicate;
   ICmpInst::Predicate FirstIterationPredicate;
   APInt Bound;
-  SmallVector<InclusiveExitPhiIncoming, 8> ExitPhiIncomings;
+  jeandle::SafepointClonePlan Clone;
 };
 
 struct StripMinePlan {
@@ -459,40 +443,48 @@ bool isSafeToVersionInclusiveLoop(Loop *L) {
   return true;
 }
 
-// LCSSA makes the exit PHIs the complete interface of the cloned loop.
-std::optional<SmallVector<InclusiveExitPhiIncoming, 8>>
-collectVersionedExitPhis(Loop &L, unsigned MaxIncomings = UINT_MAX) {
-  if (!L.hasDedicatedExits())
-    return std::nullopt;
-  SmallVector<InclusiveExitPhiIncoming, 8> Incomings;
-  SmallVector<BasicBlock *, 4> Exits;
-  L.getUniqueExitBlocks(Exits);
-  for (BasicBlock *Exit : Exits)
-    for (PHINode &Phi : Exit->phis())
-      for (unsigned I = 0; I != Phi.getNumIncomingValues(); ++I) {
-        if (Incomings.size() == MaxIncomings)
-          return std::nullopt;
-        Incomings.push_back(
-            {&Phi, Phi.getIncomingBlock(I), Phi.getIncomingValue(I)});
-      }
-  return Incomings;
-}
+// A runtime guard can establish arithmetic safety only. Check the poll and
+// exit state before cloning a long loop whose only benefit is batching.
+struct BatchBoundary {
+  CallInst *PollToMove;
+  SmallVector<CallInst *, 4> Polls;
+  SmallVector<PHINode *, 4> LiftedHeaderPhis;
+  SmallVector<PrimaryExitPhiState, 4> PrimaryExitPhis;
+};
 
-std::optional<StripMinePlan> buildStripMinePlanWithIV(
-    Loop *L, const IVInfo &IV, ICmpInst *ExitCmp, CallInst *PollToMove,
-    ArrayRef<CallInst *> AllPolls, MemorySSA &MSSA, DominatorTree &DT,
-    ScalarEvolution &SE, bool AllowRuntimeVersioning, uint64_t N) {
-  // Strip mining rewrites the limit in place. Other users, such as deopt
-  // state, must still see the result of the original comparison.
+std::optional<BatchBoundary>
+planBatchBoundary(Loop *L, const IVInfo &IV, const StripMineShape &Shape,
+                  ICmpInst *ExitCmp, MemorySSA &MSSA,
+                  jeandle::SafepointLoopAnalysis &A) {
+  // The original comparison must stay available to any other users.
   if (!ExitCmp->hasOneUse())
     return std::nullopt;
-  auto MaybeShape = checkStripMineShape(L, IV, ExitCmp, SE, DT);
-  if (!MaybeShape) {
+  LoopInfo &LI = A.LI;
+  DominatorTree &DT = A.DT;
+  SmallVector<CallInst *, 4> Polls = collectBackEdgePolls(L, LI, DT);
+  if (Polls.empty()) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                      << ": unsupported loop shape\n");
+                      << ": no backedge poll\n");
     return std::nullopt;
   }
-  StripMineShape Shape = *MaybeShape;
+  jeandle::AncestorPollRequirements AncestorRequirements =
+      jeandle::computeAncestorPollRequirements(*L, A);
+  for (CallInst *P : Polls)
+    if (AncestorRequirements.isRequired(*P, DT)) {
+      LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
+                        << ": backedge poll required by an ancestor loop\n");
+      return std::nullopt;
+    }
+
+  // Select the poll closest to the latch on the dominator chain, and the last
+  // poll in that block. This is independent of Loop::blocks() traversal order
+  // and matches the keep-one policy used by poll elimination.
+  CallInst *PollToMove = findRelocationCandidate(L, LI, DT);
+  if (!PollToMove) {
+    LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
+                      << ": no relocation candidate poll\n");
+    return std::nullopt;
+  }
 
   if (!jeandle::canRelocateSafepointPoll(*PollToMove, *L, MSSA)) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
@@ -505,6 +497,80 @@ std::optional<StripMinePlan> buildStripMinePlanWithIV(
     for (const Use &U : PollToMove->getOperandBundleAt(I).Inputs)
       if (U->getType()->isTokenTy())
         return std::nullopt;
+
+  // Every non-IV header phi is a recurrence that must continue across batches,
+  // so all of them are threaded through the outer loop — not only those that
+  // leak out via an exit phi.
+  SmallVector<PHINode *, 4> LiftedHeaderPhis;
+  DenseMap<Value *, unsigned> Recurrences;
+  for (PHINode &Phi : Shape.Header->phis()) {
+    if (&Phi == IV.Phi)
+      continue;
+    Recurrences.try_emplace(Phi.getIncomingValueForBlock(Shape.Latch),
+                            LiftedHeaderPhis.size());
+    LiftedHeaderPhis.push_back(&Phi);
+  }
+
+  // Pre-mutation validation: every value leaking out through an exit LCSSA phi
+  // must be representable at the selected outer-loop exit. Record the exact
+  // recurrence whose latch value supplies each non-invariant incoming; a value
+  // can also be a different header phi in cyclic recurrences, so its SSA
+  // identity alone does not preserve that role.
+  SmallVector<PrimaryExitPhiState, 4> PrimaryExitPhis;
+  for (PHINode &Phi : Shape.ExitBB->phis()) {
+    if (!A.Work.spend(Phi.getNumIncomingValues()))
+      return std::nullopt;
+    int Idx = Phi.getBasicBlockIndex(Shape.ExitingBB);
+    if (Idx < 0)
+      continue;
+    Value *V = Phi.getIncomingValue(Idx);
+    if (L->isLoopInvariant(V)) {
+      PrimaryExitPhis.push_back(
+          {&Phi, V, PrimaryExitValueKind::LoopInvariant, 0});
+      continue;
+    }
+    if (V == Shape.ResumeIV) {
+      PrimaryExitPhis.push_back({&Phi, V, PrimaryExitValueKind::ResumeIV, 0});
+      continue;
+    }
+    if (auto *Trunc = dyn_cast<TruncInst>(V)) {
+      if (Trunc->getOperand(0) == Shape.ResumeIV) {
+        PrimaryExitPhis.push_back(
+            {&Phi, V, PrimaryExitValueKind::TruncatedResumeIV, 0});
+        continue;
+      }
+    }
+    auto It = Recurrences.find(V);
+    if (It == Recurrences.end()) {
+      LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
+                        << ": unsupported exit phi\n");
+      return std::nullopt;
+    }
+    PrimaryExitPhis.push_back(
+        {&Phi, V, PrimaryExitValueKind::LiftedRecurrence, It->second});
+  }
+
+  return BatchBoundary{PollToMove, std::move(Polls),
+                       std::move(LiftedHeaderPhis), std::move(PrimaryExitPhis)};
+}
+
+std::optional<StripMinePlan>
+buildStripMinePlanWithIV(Loop *L, const IVInfo &IV, ICmpInst *ExitCmp,
+                         MemorySSA &MSSA, jeandle::SafepointLoopAnalysis &A,
+                         bool AllowRuntimeVersioning, uint64_t N,
+                         unsigned CloneBudget) {
+  auto &SE = A.SE;
+  auto &DT = A.DT;
+  auto MaybeShape = checkStripMineShape(L, IV, ExitCmp, SE, DT);
+  if (!MaybeShape) {
+    LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
+                      << ": unsupported loop shape\n");
+    return std::nullopt;
+  }
+  StripMineShape Shape = *MaybeShape;
+  auto Boundary = planBatchBoundary(L, IV, Shape, ExitCmp, MSSA, A);
+  if (!Boundary)
+    return std::nullopt;
 
   if (N < 2) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
@@ -583,17 +649,19 @@ std::optional<StripMinePlan> buildStripMinePlanWithIV(
                                     IsSigned, Shape.Increasing, SE)
                               : HasStableLimit && HasRecurrenceNoWrap;
     if (!HasStableInit || !CanProveNoWrap) {
-      auto ExitPhiIncomings = collectVersionedExitPhis(*L);
       bool IsSupportedRuntimeShape =
-          AllowRuntimeVersioning && ExitPhiIncomings &&
-          isSafeToVersionInclusiveLoop(L) && IsSigned &&
-          !IV.Step.isMinSignedValue() && IV.Phi->getType()->isIntegerTy(32) &&
+          AllowRuntimeVersioning && IsSigned && !IV.Step.isMinSignedValue() &&
+          IV.Phi->getType()->isIntegerTy(32) &&
           !Shape.Latch->getTerminator()->getMetadata(InclusiveSlowPathMD);
       if (!IsSupportedRuntimeShape) {
         LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                           << ": inclusive loop not versionable\n");
         return std::nullopt;
       }
+
+      auto Clone = jeandle::planSafepointClone(*L, CloneBudget, A.Work);
+      if (!Clone || !isSafeToVersionInclusiveLoop(L))
+        return std::nullopt;
 
       APInt GuardBound = Shape.Increasing
                              ? APInt::getSignedMaxValue(/*numBits=*/32)
@@ -608,7 +676,7 @@ std::optional<StripMinePlan> buildStripMinePlanWithIV(
       RuntimeGuard = InclusiveRuntimeGuard{
           Shape.Increasing ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_SGT,
           Shape.Increasing ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_SGE,
-          GuardBound, std::move(*ExitPhiIncomings)};
+          GuardBound, std::move(*Clone)};
     }
   }
 
@@ -657,55 +725,6 @@ std::optional<StripMinePlan> buildStripMinePlanWithIV(
     }
   }
 
-  // Every non-IV header phi is a recurrence that must continue across batches,
-  // so all of them are threaded through the outer loop — not only those that
-  // leak out via an exit phi.
-  SmallVector<PHINode *, 4> LiftedHeaderPhis;
-  for (PHINode &Phi : Shape.Header->phis())
-    if (&Phi != IV.Phi)
-      LiftedHeaderPhis.push_back(&Phi);
-
-  // Pre-mutation validation: every value leaking out through an exit LCSSA phi
-  // must be representable at the selected outer-loop exit. Record the exact
-  // recurrence whose latch value supplies each non-invariant incoming; a value
-  // can also be a different header phi in cyclic recurrences, so its SSA
-  // identity alone does not preserve that role.
-  SmallVector<PrimaryExitPhiState, 4> PrimaryExitPhis;
-  for (PHINode &Phi : Shape.ExitBB->phis()) {
-    int Idx = Phi.getBasicBlockIndex(Shape.ExitingBB);
-    if (Idx < 0)
-      continue;
-    Value *V = Phi.getIncomingValue(Idx);
-    if (L->isLoopInvariant(V)) {
-      PrimaryExitPhis.push_back(
-          {&Phi, V, PrimaryExitValueKind::LoopInvariant, 0});
-      continue;
-    }
-    if (V == Shape.ResumeIV) {
-      PrimaryExitPhis.push_back({&Phi, V, PrimaryExitValueKind::ResumeIV, 0});
-      continue;
-    }
-    if (auto *Trunc = dyn_cast<TruncInst>(V)) {
-      if (Trunc->getOperand(0) == Shape.ResumeIV) {
-        PrimaryExitPhis.push_back(
-            {&Phi, V, PrimaryExitValueKind::TruncatedResumeIV, 0});
-        continue;
-      }
-    }
-    PHINode *HPhi = getHeaderPhiForLatchValue(V, Shape.Header, Shape.Latch);
-    if (!HPhi || HPhi == IV.Phi) {
-      LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                        << ": unsupported exit phi\n");
-      return std::nullopt;
-    }
-    auto It = llvm::find(LiftedHeaderPhis, HPhi);
-    assert(It != LiftedHeaderPhis.end() &&
-           "validated recurrence must be lifted");
-    PrimaryExitPhis.push_back(
-        {&Phi, V, PrimaryExitValueKind::LiftedRecurrence,
-         static_cast<unsigned>(It - LiftedHeaderPhis.begin())});
-  }
-
   SmallVector<HeaderPhiState, 4> HeaderPhis;
   for (PHINode &Phi : Shape.Header->phis())
     HeaderPhis.push_back({&Phi, Phi.getIncomingValueForBlock(Shape.Preheader),
@@ -715,11 +734,11 @@ std::optional<StripMinePlan> buildStripMinePlanWithIV(
                        Shape,
                        IV.Phi,
                        ExitCmp,
-                       PollToMove,
-                       SmallVector<CallInst *, 4>(AllPolls),
-                       std::move(LiftedHeaderPhis),
+                       Boundary->PollToMove,
+                       std::move(Boundary->Polls),
+                       std::move(Boundary->LiftedHeaderPhis),
                        std::move(HeaderPhis),
-                       std::move(PrimaryExitPhis),
+                       std::move(Boundary->PrimaryExitPhis),
                        std::move(RuntimeGuard),
                        AbsStepN,
                        IsSigned,
@@ -729,10 +748,10 @@ std::optional<StripMinePlan> buildStripMinePlanWithIV(
 }
 
 std::optional<StripMinePlan>
-buildStripMinePlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
-                   ScalarEvolution &SE, MemorySSA &MSSA,
-                   jeandle::SafepointLoopAnalysis &A,
-                   SafepointStripMiningMode Mode) {
+buildStripMinePlan(Loop *L, MemorySSA &MSSA, jeandle::SafepointLoopAnalysis &A,
+                   SafepointStripMiningMode Mode, unsigned CloneBudget) {
+  auto &SE = A.SE;
+  auto &DT = A.DT;
   if (!L->isInnermost()) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                       << ": not innermost\n");
@@ -783,31 +802,6 @@ buildStripMinePlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
     return std::nullopt;
   }
 
-  SmallVector<CallInst *, 4> Polls = collectBackEdgePolls(L, LI, DT);
-  if (Polls.empty()) {
-    LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                      << ": no backedge poll\n");
-    return std::nullopt;
-  }
-  jeandle::AncestorPollRequirements AncestorRequirements =
-      jeandle::computeAncestorPollRequirements(*L, A);
-  for (CallInst *P : Polls)
-    if (AncestorRequirements.isRequired(*P, DT)) {
-      LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                        << ": backedge poll required by an ancestor loop\n");
-      return std::nullopt;
-    }
-
-  // Select the poll closest to the latch on the dominator chain, and the last
-  // poll in that block. This is independent of Loop::blocks() traversal order
-  // and matches the keep-one policy used by poll elimination.
-  CallInst *PollToMove = findRelocationCandidate(L, LI, DT);
-  if (!PollToMove) {
-    LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                      << ": no relocation candidate poll\n");
-    return std::nullopt;
-  }
-
   auto IV = findIntInduction(L, Cmp, SE);
   if (!IV) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
@@ -820,8 +814,8 @@ buildStripMinePlan(Loop *L, LoopInfo &LI, DominatorTree &DT,
     return std::nullopt;
   uint64_t N = LongCounted ? jeandle::getLongCountedLoopIterations(IV->Step)
                            : jeandle::getLoopStripMiningIter();
-  auto Plan = buildStripMinePlanWithIV(L, *IV, Cmp, PollToMove, Polls, MSSA, DT,
-                                       SE, AllowRuntimeVersioning, N);
+  auto Plan = buildStripMinePlanWithIV(L, *IV, Cmp, MSSA, A,
+                                       AllowRuntimeVersioning, N, CloneBudget);
   if (Plan && AllowRuntimeVersioning && !Plan->RuntimeGuard) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                       << ": versioning declined (provably no-wrap)\n");
@@ -897,8 +891,7 @@ bool StripMinePlan::stillStructurallyValid(LoopInfo &LI,
   if (RuntimeGuard) {
     if (!isSafeToVersionInclusiveLoop(L) || !L->hasDedicatedExits())
       return false;
-    for (const InclusiveExitPhiIncoming &Incoming :
-         RuntimeGuard->ExitPhiIncomings) {
+    for (const auto &Incoming : RuntimeGuard->Clone.ExitPhiIncomings) {
       int Idx = Incoming.Phi->getBasicBlockIndex(Incoming.ExitingBB);
       if (Idx < 0 ||
           Incoming.Phi->getIncomingValue(Idx) != Incoming.IncomingValue)
@@ -982,7 +975,7 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
   finalizeClonedLoop(SlowBlocks, "slow", AC);
 
   auto *SlowPreheader = cast<BasicBlock>(VMap[FastPreheader]);
-  for (const InclusiveExitPhiIncoming &Incoming : Guard.ExitPhiIncomings) {
+  for (const auto &Incoming : Guard.Clone.ExitPhiIncomings) {
     auto *SlowExitingBB = cast<BasicBlock>(VMap[Incoming.ExitingBB]);
     Value *SlowValue = Incoming.IncomingValue;
     if (auto It = VMap.find(SlowValue); It != VMap.end())
@@ -1033,7 +1026,7 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
 // batching a long induction. The clone keeps the wrapping Java induction
 // and every original deopt state.
 bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
-                      AssumptionCache &AC, unsigned &CloneBudget) {
+                      FunctionAnalysisManager &AM, unsigned &CloneBudget) {
   if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
       L.getLoopLatch()->getTerminator()->getMetadata(InclusiveSlowPathMD))
     return false;
@@ -1053,8 +1046,9 @@ bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
   auto *Update = cast<BinaryOperator>(Shape->ResumeIV);
   Value *Limit = Cmp->getOperand(Shape->LimitOperandIdx);
   if (Update->hasNoSignedWrap() || !L.isLoopInvariant(Limit) ||
-      collectBackEdgePolls(&L, A.LI, A.DT).empty() || A.isExempt(L) ||
-      A.hasCoverage(L, /*CallsOnly=*/true) || A.Work.exhausted())
+      (Width == 32 && collectBackEdgePolls(&L, A.LI, A.DT).empty()) ||
+      A.isExempt(L) || A.hasCoverage(L, /*CallsOnly=*/true) ||
+      A.Work.exhausted())
     return false;
 
   // In an inclusive loop, the limit itself may be incremented. An exclusive
@@ -1077,27 +1071,23 @@ bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
           IV->AR->getStart(), LimitS, PreheaderTerm))
     return false;
 
-  // Count the loop body, the guard blocks, and both sets of repaired live-outs
-  // against the shared per-function allowance before cloning anything.
-  uint64_t Cost = 6;
-  for (BasicBlock *BB : L.blocks())
-    Cost += BB->size() + 2ull * BB->getTerminator()->getNumSuccessors();
-  if (Cost > CloneBudget || !isSafeToVersionInclusiveLoop(&L))
+  auto Clone = jeandle::planSafepointClone(L, CloneBudget, A.Work);
+  if (!Clone || !isSafeToVersionInclusiveLoop(&L))
     return false;
-  auto ExitPhis = collectVersionedExitPhis(L, (CloneBudget - Cost) / 2);
-  if (!ExitPhis)
-    return false;
-  Cost += 2 * uint64_t(ExitPhis->size());
-  if (!A.Work.spend(Cost))
-    return false;
+  auto &F = *L.getHeader()->getParent();
+  if (Width == 64) {
+    auto &MSSA = AM.getResult<MemorySSAAnalysis>(F).getMSSA();
+    if (!planBatchBoundary(&L, *IV, *Shape, Cmp, MSSA, A))
+      return false;
+  }
 
   Value *Init = IV->Phi->getIncomingValueForBlock(Shape->Preheader);
   InclusiveRuntimeGuard Guard{Pred, Shape->ContinuePredicate, std::move(Bound),
-                              std::move(*ExitPhis)};
+                              std::move(*Clone)};
   versionLoopWithLimitGuard(&L, *Shape, Init, Limit, Guard, "loop_limit", A.LI,
-                            A.DT, AC);
+                            A.DT, AM.getResult<AssumptionAnalysis>(F));
   Update->setHasNoSignedWrap(true);
-  CloneBudget -= Cost;
+  CloneBudget -= Guard.Clone.Cost;
   return true;
 }
 
@@ -1575,7 +1565,7 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
     return PreservedAnalyses::all();
 
   bool Changed = false;
-  unsigned CloneBudget = 400;
+  unsigned CloneBudget = VersioningCloneBudget;
   jeandle::SafepointWorkBudget Work;
   SmallPtrSet<BasicBlock *, 16> Examined;
   while (CloneBudget && Work.spend(F.getInstructionCount())) {
@@ -1585,7 +1575,6 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
       break;
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    auto &AC = AM.getResult<AssumptionAnalysis>(F);
     jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
     bool Versioned = false;
     auto Loops = LI.getLoopsInPreorder();
@@ -1594,7 +1583,7 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
         continue;
       if (!A.checkLoop(*L))
         break;
-      if (versionLoopLimit(*L, A, AC, CloneBudget)) {
+      if (versionLoopLimit(*L, A, AM, CloneBudget)) {
         Versioned = true;
         break;
       }
@@ -1639,6 +1628,7 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
                     << "\n");
 
   bool Versioning = Mode == SafepointStripMiningMode::InclusiveLoopVersioning;
+  unsigned CloneBudget = VersioningCloneBudget;
   jeandle::SafepointWorkBudget Work;
   bool Changed = false;
   SmallPtrSet<BasicBlock *, 16> Examined;
@@ -1671,7 +1661,7 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
           continue;
         }
       }
-      Plan = buildStripMinePlan(L, LI, DT, SE, MSSA, A, Mode);
+      Plan = buildStripMinePlan(L, MSSA, A, Mode, CloneBudget);
       if (Plan)
         break;
     }
@@ -1679,11 +1669,12 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
       break;
     if (!Plan->stillStructurallyValid(LI, DT))
       continue;
-    if (Versioning)
+    if (Versioning) {
+      CloneBudget -= Plan->RuntimeGuard->Clone.Cost;
       versionLoopWithLimitGuard(Plan->L, Plan->Shape, Plan->InitVal,
                                 Plan->Limit, *Plan->RuntimeGuard, "inclusive",
                                 LI, DT, AM.getResult<AssumptionAnalysis>(F));
-    else
+    } else
       applyStripMinePlan(*Plan, LI, DT, SE);
     Changed = true;
     // Shared exits and memory state can couple otherwise disjoint siblings.

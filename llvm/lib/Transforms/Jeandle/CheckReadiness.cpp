@@ -589,14 +589,23 @@ PreservedAnalyses CheckReadiness::run(Function &F,
           }
     }
     unsigned Polls = 0, Atomics = 0, Barriers = 0;
-    for (BasicBlock *BB : L->blocks())
+    unsigned NestedPolls = 0, UnknownPollWords = 0;
+    for (BasicBlock *BB : L->blocks()) {
+      const LoadInst *Lowered = jeandle::getLoweredSafepointPoll(*BB);
       for (Instruction &I : *BB) {
-        Polls += jeandle::isSafepointPoll(I);
+        if (&I == Lowered || jeandle::isSafepointPoll(I)) {
+          ++Polls;
+          NestedPolls += LI.getLoopFor(BB) != L;
+        } else if (isa<LoadInst>(I) &&
+                   I.getMetadata(jeandle::Metadata::PollWord)) {
+          ++UnknownPollWords;
+        }
         Atomics += isAtomic(I);
         Barriers += isa<FenceInst>(I) ||
                     (isa<CallBase>(I) &&
                      jeandle::isMemoryBarrierCall(cast<CallBase>(&I)));
       }
+    }
     ORE.emit([&]() {
       return OptimizationRemarkAnalysis("jeandle-check-readiness", "Readiness",
                                         L->getHeader()->getTerminator())
@@ -612,7 +621,10 @@ PreservedAnalyses CheckReadiness::run(Function &F,
              << ", exit-dispatch-comparisons="
              << ore::NV("ExitDispatchComparisons", DispatchComparisons)
              << ", checked-post-loops="
-             << ore::NV("CheckedPostLoops", CheckedPosts);
+             << ore::NV("CheckedPostLoops", CheckedPosts)
+             << ", nested-polls=" << ore::NV("NestedPolls", NestedPolls)
+             << ", unknown-poll-words="
+             << ore::NV("UnknownPollWords", UnknownPollWords);
     });
   }
   return PreservedAnalyses::all();

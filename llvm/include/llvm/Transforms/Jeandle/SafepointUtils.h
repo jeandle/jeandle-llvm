@@ -24,6 +24,7 @@ class Function;
 class BasicBlock;
 class Instruction;
 class CallInst;
+class LoadInst;
 class Loop;
 class LoopInfo;
 class MemorySSA;
@@ -38,6 +39,8 @@ class LazyValueInfo;
 namespace jeandle {
 
 bool isSafepointPoll(const Instruction &I);
+// Return the poll-word load only when the armed edge services requests.
+const LoadInst *getLoweredSafepointPoll(const BasicBlock &BB);
 bool isSafepoint(const Instruction &I);
 bool isGuaranteedSafepointCall(const Instruction &I);
 
@@ -70,6 +73,22 @@ public:
   bool checkDepth(Loop &L);
   bool exhausted() const { return Exhausted; }
 };
+
+// Capture every dedicated exit input before cloning, including repeated
+// edges from a switch. Both guard versioning and polling batches use this
+// plan to bound growth and repair LCSSA without rescanning shared exits.
+struct SafepointClonePlan {
+  struct ExitIncoming {
+    PHINode *Phi;
+    BasicBlock *ExitingBB;
+    Value *IncomingValue;
+  };
+  unsigned Cost;
+  SmallVector<ExitIncoming, 8> ExitPhiIncomings;
+};
+
+std::optional<SafepointClonePlan> planSafepointClone(Loop &L, unsigned Budget,
+                                                     SafepointWorkBudget &Work);
 
 class SafepointLoopAnalysis {
   struct Coverage {
@@ -134,9 +153,13 @@ bool isStripMinedPoll(const Instruction &I);
 // Locate a candidate nest; this attribute is not a bound proof.
 bool isMarkedStripMinedInner(Loop &L);
 
+// The configured interval or, in long counted mode, this inner loop's limit.
+// Zero means the loop has no applicable batch bound.
+uint64_t getBatchTripCountLimit(Loop &L);
+
 // Prove the current counted-clamp bound independently of poll placement.
 bool hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
-                              SafepointWorkBudget &Work);
+                              SafepointWorkBudget &Work, uint64_t Limit);
 
 constexpr unsigned StripMineStrideOverflowWidenBits = 64;
 

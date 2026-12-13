@@ -1,3 +1,10 @@
+; RUN: sed 's/i32 5999, i32 6001/i32 1, i32 9/' %s | opt -passes='loop-simplify,lcssa,jeandle-constrained-main-checks' -verify-each -S | FileCheck %s --check-prefix=TEN
+;
+; A 1 in 10 exit rate lies outside the short-loop window.
+; TEN-LABEL: define i32 @single(
+; TEN-NOT: @llvm.umin
+; TEN: }
+
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-constrained-main-checks' -jeandle-constrained-main-checks=false -verify-each -S %s | FileCheck %s --check-prefix=DISABLED
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-constrained-main-checks' -verify-each -S %s | FileCheck %s --check-prefix=PEEL
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-constrained-main-checks' -verify-each -S %s | FileCheck %s --check-prefix=RECOVERY
