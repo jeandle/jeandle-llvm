@@ -3,10 +3,10 @@
 ; Virtual Object[] (array klass 8888, element klass 4444) plus a
 ; virtual instance value whose exact klass (5555) is a subtype of the
 ; array's element klass. foldArrayStoreCheck queries
-; ArrayElementKlass(8888)=4444, then evalSubtypeRelation calls
-; IsSubtype(5555, 4444)=true and folds the check call to true. Both
-; allocations are otherwise unused, so the alloc, the value alloc and
-; the check call all disappear.
+; ArrayElementKlass(8888)=4444 and IsObjectKlass(4444)=false, then
+; evalSubtypeRelation calls IsSubtype(5555, 4444)=true and folds the
+; check call to true. Both allocations are otherwise unused, so the
+; alloc, the value alloc and the check call all disappear.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)

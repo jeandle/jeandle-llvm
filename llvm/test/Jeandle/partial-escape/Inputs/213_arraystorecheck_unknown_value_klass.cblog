@@ -4,3 +4,4 @@ RequiresStrictLockOrder = 1
 ElementBasicTypeOfArrayKlass 8888 = 8
 ArrayElementKlass 8888 = 4444
 IsObjectKlass 4444 = false
+GetKlassConstant 4444 = 4444

@@ -8,7 +8,8 @@ target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 @VMOptions.UseCompressedOops = constant i1 true
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @safepoint()
 declare void @sink(ptr addrspace(1))
 
@@ -296,9 +297,9 @@ exit:
 ; CHECK: %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance
 ; CHECK: store i32 7
 ; CHECK: cmpxchg
-; CHECK: @jeandle.check_if_value_based
+; CHECK: @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: ret i32
-define i32 @late_rejection(i32 %limit, i32 %expected) gc "hotspotgc" {
+define i32 @late_rejection(i32 %limit, i32 %expected, ptr addrspace(1) %held, ptr %lock) gc "hotspotgc" {
 entry:
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23457 to ptr), i32 24, i1 false)
   %p = getelementptr i8, ptr addrspace(1) %o, i64 12
@@ -312,7 +313,8 @@ loop:
   %more = icmp ult i32 %next, %limit
   br i1 %more, label %loop, label %exit
 exit:
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %o)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %o, ptr %lock)
   ret i32 %old
 }
 

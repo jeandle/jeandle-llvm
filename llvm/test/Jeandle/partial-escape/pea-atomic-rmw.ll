@@ -9,7 +9,8 @@ target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @sink(ptr addrspace(1))
 declare void @safepoint()
 
@@ -227,14 +228,15 @@ define i32 @unsupported_operation(i32 %mask) gc "hotspotgc" {
 ; CHECK: %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance
 ; CHECK: store i32 7
 ; CHECK: %old = atomicrmw add
-; CHECK: @jeandle.check_if_value_based
+; CHECK: @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: ret i32 %old
-define i32 @late_bailout() gc "hotspotgc" {
+define i32 @late_bailout(ptr addrspace(1) %held, ptr %lock) gc "hotspotgc" {
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23457 to ptr), i32 24, i1 false)
   %p = getelementptr i8, ptr addrspace(1) %o, i64 12
   store i32 7, ptr addrspace(1) %p, align 4
   %old = atomicrmw add ptr addrspace(1) %p, i32 17 seq_cst, align 4
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %o)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %o, ptr %lock)
   ret i32 %old
 }
 

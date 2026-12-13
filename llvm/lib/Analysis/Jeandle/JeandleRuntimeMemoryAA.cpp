@@ -23,14 +23,20 @@ static bool hasNoHeapWritesContract(const CallBase *Call) {
       Call->getCallingConv() != CallingConv::Hotspot_JIT ||
       Callee->getCallingConv() != CallingConv::Hotspot_JIT ||
       Call->getFunctionType() != Callee->getFunctionType() ||
-      !Callee->getReturnType()->isVoidTy() || Callee->isVarArg() ||
-      !Callee->hasFnAttribute(Attribute::NoUnwind) ||
+      Callee->isVarArg() || !Callee->hasFnAttribute(Attribute::NoUnwind) ||
       !Callee->hasFnAttribute("gc-leaf-function"))
     return false;
 
   Attribute Writes = Callee->getFnAttribute(jeandle::Attribute::JavaHeapWrite);
   if (!Writes.isStringAttribute() || Writes.getValueAsString() != "none")
     return false;
+
+  // A subtype search can write the Klass cache, never the Java heap.
+  if (!Callee->getReturnType()->isVoidTy()) {
+    auto Kind = jeandle::getJavaTypeCheckKind(Call);
+    return Kind == jeandle::JavaTypeCheckKind::NullableObject ||
+           Kind == jeandle::JavaTypeCheckKind::ArrayComponent;
+  }
 
   // The audited wrappers accept one oop/slot, or a slot and an oop. Do not
   // extend the ABI to arbitrary native runtime entries using this attribute.

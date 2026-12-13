@@ -41,10 +41,35 @@ class BatchAAResults;
 bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
                                BatchAAResults &AA);
 
-/// Prove non-nullness at a use without inferring it from JavaType, whose
-/// facts are conditional on the queried oop being non-null.
-bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
-                      const DataLayout &DL, LazyValueInfo &LVI);
+/// Whether removing this Java array length query can preserve call state.
+inline bool isFoldableArrayLength(const CallBase &CB) {
+  Function *Callee = CB.getCalledFunction();
+  return Callee && Callee->getName() == "jeandle.arraylength" &&
+         CB.getCallingConv() == Callee->getCallingConv() &&
+         !Callee->isVarArg() && CB.arg_size() == 1 &&
+         CB.getType()->isIntegerTy(32) &&
+         jeandle::isWideOopType(CB.getArgOperand(0)->getType()) &&
+         !CB.hasOperandBundles() && !CB.isMustTailCall() &&
+         isa<CallInst, InvokeInst>(CB);
+}
+
+/// Project an allocation operand through the merge graph of fresh objects:
+/// PHIs and selects whose incoming values are allocations or other merges of
+/// the receiver, including loop-carried cycles. Values supplied by GetProperty
+/// must be available at their allocation. Returns nullptr unless every leaf
+/// is an allocation and every merge denotes a property. A cycle containing
+/// selects must have one common external property. Each component counts
+/// once toward the maximum depth of 32 on a path to an allocation. The walk is
+/// bounded to 256 distinct nodes and 1024 input edges. StripWrapper may
+/// identify whole-object inputs when all leaves share a single property.
+/// After validating the graph, MapProperties may replace the distinct
+/// properties with values of the same type. It must leave IR untouched on
+/// failure. The result is available wherever the receiver is.
+Value *projectAllocationProperty(
+    Value *Receiver, Type *PropertyTy,
+    function_ref<Value *(CallBase *)> GetProperty,
+    function_ref<Value *(Value *)> StripWrapper = nullptr,
+    function_ref<bool(MutableArrayRef<Value *>)> MapProperties = nullptr);
 
 /// Append a PEA virtual-object (VO) descriptor for a never-escaping instance
 /// object into \p Args, the operand list of a "deopt" operand bundle. This is
@@ -306,6 +331,13 @@ uintptr_t getCurrentDeoptMethod(const CallBase &CB, uintptr_t RootMethod);
 //  when entering the invoke callee.
 /// \returns Pre called deoptimization operand bundle.
 OperandBundleDef createPreCallDeoptBundle(InvokeInst &CB);
+
+/// The stable nmethod oop slot for a VM-registered constant. The slot address
+/// may be projected through a PHI/select independently of the movable oop.
+GlobalVariable *getOrCreateOopHandle(Module &M, int OopId);
+
+/// Load a non-null managed oop from one of the registered slots.
+LoadInst *createOopHandleLoad(IRBuilder<> &Builder, Value *Handle);
 
 /// Build a GC-safe load of a constant JavaHeap oop from its oop-handle global
 /// `@oop_handle_<klass>_<id>`.

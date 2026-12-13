@@ -1,6 +1,6 @@
-# B5: Object[] (8888) with element klass 4444; virtual value of klass 7777
-# is provably incompatible with 4444. evalSubtypeRelation paths through
-# IsSubtype then areKlassesIncompatible (IsSubtype + IsInterface).
+# B5: an array of klass 8888 whose element klass is 4444, with a virtual value
+# of klass 7777 that is provably incompatible with 4444. evalSubtypeRelation
+# paths through IsSubtype then areKlassesIncompatible (IsSubtype + IsInterface).
 RequiresStrictLockOrder = 1
 # processAllocation(8888 — newarray) calls ElementBasicTypeOfArrayKlass.
 ElementBasicTypeOfArrayKlass 8888 = 8
@@ -14,3 +14,4 @@ ArrayElementKlass 8888 = 4444
 IsSubtype 7777 4444 = false
 IsSubtype 7777 4444 = false
 IsInterface 7777 = false
+IsObjectKlass 4444 = false

@@ -1,0 +1,7 @@
+GetJavaMirror 100 = 0
+GetJavaMirror 200 = 7
+GetJavaMirror 300 = -1
+GetOopHandleName 0 = "oop_handle_Class_0"
+GetOopHandleName 7 = "oop_handle_Class_7"
+IsInterface 300 = false
+GetSecondarySupers 300 = []

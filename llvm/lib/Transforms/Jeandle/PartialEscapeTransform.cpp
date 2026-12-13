@@ -71,6 +71,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/HeapAccess.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Metadata.h"
@@ -1400,17 +1401,35 @@ void jeandle::ReplaceCallEffect::apply(jeandle::TransformContext &Ctx) {
     IRBuilder<> Builder(Target);
     Repl = createConstOopLoad(*Ctx.F.getParent(), Builder, OopHandleId);
   }
-  if (KlassSubtype != 0) {
+  if (!CopyElements.empty()) {
+    auto *Copy = cast<CallBase>(Target);
+    IRBuilder<> B(Copy);
+    Value *Dest = CopyDestination;
+    assert(Dest && Dest == Copy->getArgOperand(2));
+    MDNode *Tag = getHeapAccessTag(B.getContext(), HeapAccess::PrimitiveArray);
+    const DataLayout &DL = Ctx.F.getDataLayout();
+    Align BaseAlign = Dest->getPointerAlignment(DL);
+    int64_t Offset = CopyDestOffset;
+    for (Value *Element : CopyElements) {
+      uint64_t Size = DL.getTypeStoreSize(Element->getType()).getFixedValue();
+      Value *Addr = B.CreateInBoundsGEP(B.getInt8Ty(), Dest, B.getInt64(Offset),
+                                        "pea.copy.dest");
+      Align A = std::max(Align(Size), commonAlignment(BaseAlign, Offset));
+      StoreInst *Store = B.CreateAlignedStore(Element, Addr, A);
+      Store->setAtomic(AtomicOrdering::Unordered);
+      Store->setMetadata(LLVMContext::MD_tbaa, Tag);
+      Offset += Size;
+    }
+  }
+  if (KlassPredicate) {
     auto *Check = cast<CallInst>(Target);
-    Function *Subtype =
-        Ctx.F.getParent()->getFunction("jeandle.check_klass_subtype");
-    Type *KlassTy = Check->getArgOperand(0)->getType();
+    Type *KlassTy = KlassPredicate->getFunctionType()->getParamType(0);
     const DataLayout &DL = Ctx.F.getDataLayout();
     Constant *Klass = ConstantExpr::getIntToPtr(
-        ConstantInt::get(DL.getIntPtrType(KlassTy), KlassSubtype), KlassTy);
+        ConstantInt::get(DL.getIntPtrType(KlassTy), ConstantKlass), KlassTy);
     IRBuilder<> Builder(Target);
-    auto *Call = Builder.CreateCall(Subtype, {Klass, Check->getArgOperand(0)},
-                                    "pea.subtype");
+    auto *Call = Builder.CreateCall(
+        KlassPredicate, {Klass, Check->getArgOperand(DynamicOperand)});
     Call->setCallingConv(Check->getCallingConv());
     Repl = Call;
   }

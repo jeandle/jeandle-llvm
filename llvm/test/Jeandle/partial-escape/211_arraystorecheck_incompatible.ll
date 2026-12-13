@@ -1,12 +1,7 @@
 ; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/211_arraystorecheck_incompatible.cblog %s | FileCheck %s
 
-; Virtual Object[] (array klass 8888, element klass 4444) plus a
-; virtual instance value whose exact klass (7777) is provably incompatible
-; with the array's element klass. evalSubtypeRelation returns false
-; (IsSubtype false, areKlassesIncompatible true via Exact=true). The check
-; SURVIVES in IR and — per the processJavaOp contract (a non-deleted
-; node materializes its virtual operands) — BOTH the array and the virtual value operand
-; materialize, so the surviving array_store_check observes real pointers.
+; Both allocation classes are exact. The false predicate selects the original
+; aastore failure edge without reading either object header.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
@@ -33,10 +28,9 @@ u:
 }
 
 ; CHECK-LABEL: define i1 @test_storecheck_incompat
-; The surviving array_store_check must observe REAL operands — both the
-; array and the (virtual) value materialize, never poison.
-; CHECK: jeandle.new_array
-; CHECK: jeandle.new_instance
-; CHECK: jeandle.array_store_check
+; CHECK-NOT: jeandle.new_array
+; CHECK-NOT: jeandle.new_instance
+; CHECK-NOT: jeandle.array_store_check
+; CHECK: ret i1 false
 
 !java-method-compilation = !{}

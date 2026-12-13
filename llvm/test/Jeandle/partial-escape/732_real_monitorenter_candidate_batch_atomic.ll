@@ -22,8 +22,10 @@ declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(
     ptr addrspace(1), ptr) nounwind
 declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(
     ptr addrspace(1), ptr) nounwind
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
-declare void @sink_i1(i1)
+; Exiting a different receiver at a balanced bytecode lock depth makes
+; that allocation ineligible after earlier effects have been recorded.
+@locked_object = external addrspace(1) global i8
+@lock_record = external global i64
 declare i32 @__gxx_personality_v0(...)
 
 define void @real_enter_candidate_batch(ptr addrspace(1) %c, i1 %late)
@@ -57,9 +59,8 @@ batch:
       ptr addrspace(1) %a, ptr %la)
   ret void
 late.exit:
-  %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(
-      ptr addrspace(1) %b)
-  call void @sink_i1(i1 %is.vb)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %b, ptr @lock_record)
   ret void
 unwind:
   %lp = landingpad i64 cleanup
@@ -80,8 +81,8 @@ unwind:
 ; CHECK-NEXT: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %la)
 ; CHECK-NEXT: ret void
 ; CHECK: late.exit:
-; CHECK-NEXT: %is.vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %b)
-; CHECK-NEXT: call void @sink_i1(i1 %is.vb)
+; CHECK-NEXT: call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+; CHECK-NEXT: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %b, ptr @lock_record)
 ; CHECK-NEXT: ret void
 ; CHECK-NOT: pea.matslot
 ; TRACE-NOT: PEA: LockReplay function=@real_enter_candidate_batch

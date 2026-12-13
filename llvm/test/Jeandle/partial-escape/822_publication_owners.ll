@@ -5,8 +5,12 @@
 target datalayout = "e-p:64:64"
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
 declare hotspotcc void @jeandle.membar_replay_publish(i32, ...)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
-declare void @sink_i1(i1)
+; Exiting a different receiver at a balanced bytecode lock depth makes
+; that allocation ineligible after earlier effects have been recorded.
+@locked_object = external addrspace(1) global i8
+@lock_record = external global i64
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 
 ; CHECK-LABEL: define void @mixed(
 ; CHECK-NOT: @jeandle.new_instance
@@ -23,15 +27,15 @@ define void @mixed(ptr addrspace(1) %real) gc "hotspotgc" {
 ; CHECK: %bad = call hotspotcc ptr addrspace(1) @jeandle.new_instance
 ; CHECK-NOT: %good =
 ; CHECK: call hotspotcc void (i32, ...) @jeandle.membar_replay_publish(i32 1, ptr addrspace(1){{[^,%]*}} %bad, i32 2)
-; CHECK-NEXT: %value = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %bad)
-; CHECK-NEXT: call void @sink_i1(i1 %value)
+; CHECK-NEXT: call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr{{( nonnull)?}} @lock_record)
+; CHECK-NEXT: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %bad, ptr{{( nonnull)?}} @lock_record)
 ; CHECK-NEXT: ret void
 define void @late_ineligible() gc "hotspotgc" {
   %bad = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 7777 to ptr), i32 24, i1 false)
   %good = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23456 to ptr), i32 24, i1 false)
   call hotspotcc void (i32, ...) @jeandle.membar_replay_publish(i32 2, ptr addrspace(1) %bad, i32 2, ptr addrspace(1) %good, i32 1)
-  %value = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %bad)
-  call void @sink_i1(i1 %value)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) @locked_object, ptr @lock_record)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %bad, ptr @lock_record)
   ret void
 }
 

@@ -409,18 +409,10 @@ enum class JeandleInlineReason : int {
 ///                         the element klass is otherwise unavailable.
 ///   IsValueBased         — Returns true iff the klass carries the
 ///                         jdk.internal.ValueBased annotation (HotSpot's
-///                         access_flags().is_value_based_class()). Used by
-///                         PEA's foldCheckIfValueBased to decide whether a
-///                         virtual receiver of jeandle.check_if_value_based
-///                         should force-materialize (klass IS value-based —
-///                         the runtime warning must fire on a real oop) or
-///                         elide the check (klass is NOT value-based). For
-///                         null/unresolved klass inputs the implementation
-///                         must return false (PEA already gates the query
-///                         on VObj.Klass != 0 and callback availability).
-///                         Therefore false for a queried exact Klass means it
-///                         is provably not value-based and the check is folded
-///                         away; the null case is only defensive API behavior.
+///                         access_flags().is_value_based_class()). PEA folds
+///                         the exact-class predicate. The diagnostic slow path
+///                         observes the real receiver when it takes the lock.
+///                         Null/unresolved klass inputs return false.
 ///   IsBoxed              — Returns the JBasicType integer of the boxed
 ///                         primitive if the klass is one of the eight
 ///                         autobox wrapper classes (java.lang.Boolean,

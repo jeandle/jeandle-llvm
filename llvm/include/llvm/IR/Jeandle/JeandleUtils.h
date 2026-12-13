@@ -15,6 +15,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
@@ -196,7 +197,25 @@ inline bool isJavaOopType(Type *Ty) {
   return isWideOopType(Ty) || isNarrowOopType(Ty);
 }
 
-enum class JavaTypeCheckKind { NonNullObject, ExactKlass, KlassSubtype };
+/// A non-throwing referent comparison. The caller checks the receiver.
+inline bool isReferenceRefersTo(const CallBase &CB) {
+  const Function *F = CB.getCalledFunction();
+  return F && F->getName() == "jeandle.reference_refers_to" &&
+         isa<CallInst>(CB) && !CB.hasOperandBundles() && !CB.isMustTailCall() &&
+         CB.getCallingConv() == CallingConv::Hotspot_JIT &&
+         F->getCallingConv() == CB.getCallingConv() && !F->isVarArg() &&
+         CB.arg_size() == 2 && CB.getType()->isIntegerTy(32) &&
+         isWideOopType(CB.getArgOperand(0)->getType()) &&
+         isWideOopType(CB.getArgOperand(1)->getType());
+}
+
+enum class JavaTypeCheckKind {
+  NonNullObject,
+  NullableObject,
+  ArrayComponent,
+  ExactKlass,
+  KlassSubtype
+};
 
 /// Recognize the complete signature of a boolean Java type-check helper.
 /// The preloaded-offset variants have the same semantics as their two-argument
@@ -213,6 +232,10 @@ getJavaTypeCheckKind(const Function *F) {
   if (Name == "jeandle.check_instanceof" ||
       Name == "jeandle.checkcast_nonnull_with_offset")
     Kind = JavaTypeCheckKind::NonNullObject;
+  else if (Name == "jeandle.check_nullable_value")
+    Kind = JavaTypeCheckKind::NullableObject;
+  else if (Name == "jeandle.check_array_component")
+    Kind = JavaTypeCheckKind::ArrayComponent;
   else if (Name == "jeandle.check_exact_klass")
     Kind = JavaTypeCheckKind::ExactKlass;
   else if (Name == "jeandle.check_klass_subtype" ||
@@ -228,9 +251,10 @@ getJavaTypeCheckKind(const Function *F) {
   Type *KlassTy = PointerType::get(F->getContext(), AddrSpace::CHeapAddrSpace);
   Type *ObjectTy =
       PointerType::get(F->getContext(), AddrSpace::JavaHeapAddrSpace);
+  bool TwoKlasses = Kind == JavaTypeCheckKind::ExactKlass ||
+                    Kind == JavaTypeCheckKind::KlassSubtype;
   if (Ty->getParamType(0) != KlassTy ||
-      Ty->getParamType(1) !=
-          (Kind == JavaTypeCheckKind::NonNullObject ? ObjectTy : KlassTy) ||
+      Ty->getParamType(1) != (TwoKlasses ? KlassTy : ObjectTy) ||
       (WithOffset && !Ty->getParamType(2)->isIntegerTy(32)))
     return std::nullopt;
   return Kind;

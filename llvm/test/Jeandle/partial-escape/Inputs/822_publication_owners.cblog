@@ -5,4 +5,3 @@ IsBoxed 23456 = 9
 HasFinalizer 7777 = false
 CanVirtualize 7777 = true
 IsBoxed 7777 = 9
-IsValueBased 7777 = true

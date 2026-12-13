@@ -5,7 +5,8 @@ target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 @instanceOopDesc.base_offset_in_bytes = constant i32 12
 @VMOptions.UseCompressedOops = constant i1 true
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @sink(ptr addrspace(1))
 declare void @safepoint()
 
@@ -95,9 +96,9 @@ join:
 ; CHECK-LABEL: @late_bailout_cross_owner(
 ; CHECK: store i32 7
 ; CHECK: cmpxchg
-; CHECK: @jeandle.check_if_value_based
+; CHECK: @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: ret i32
-define i32 @late_bailout_cross_owner() gc "hotspotgc" {
+define i32 @late_bailout_cross_owner(ptr addrspace(1) %held, ptr %lock) gc "hotspotgc" {
   %o = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23457 to ptr), i32 24, i1 false)
   %b = call hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr inttoptr (i64 23456 to ptr), i32 24, i1 false)
   %p = getelementptr i8, ptr addrspace(1) %o, i64 16
@@ -106,7 +107,8 @@ define i32 @late_bailout_cross_owner() gc "hotspotgc" {
   %pair = cmpxchg ptr addrspace(1) %p, i32 7, i32 11 seq_cst seq_cst, align 4
   %old = extractvalue {i32, i1} %pair, 0
   store i32 %old, ptr addrspace(1) %q, align 4
-  %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %o)
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %o, ptr %lock)
   %value = load i32, ptr addrspace(1) %q, align 4
   ret i32 %value
 }

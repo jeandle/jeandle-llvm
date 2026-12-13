@@ -1,16 +1,14 @@
 ; RUN: opt -S -verify-each \
 ; RUN:   -passes="require<partial-escape-analysis>,partial-escape-transform" \
-; RUN:   -jeandle-vm-callback-log=%S/Inputs/231_value_based_check_value_based.cblog \
 ; RUN:   %s | FileCheck %s
 ; RUN: opt -disable-output -verify-each \
 ; RUN:   -passes="require<partial-escape-analysis>" -jeandle-trace-pea \
 ; RUN:   -jeandle-dump-pea-stats \
-; RUN:   -jeandle-vm-callback-log=%S/Inputs/231_value_based_check_value_based.cblog \
 ; RUN:   %s 2>&1 | FileCheck %s --check-prefix=ATTEMPT \
 ; RUN:     --implicit-check-not='PEA stats @cfg_proof_retry: NeverEscapes=1 PartiallyEscapes=0 AlwaysEscapes=1'
 
 ; %is.null initially folds to false while %o is virtual. Later in the same
-; attempt, the supported value-based-class check makes %o ineligible so commit
+; attempt, an unmatched monitorexit on %o makes it ineligible, so commit
 ; drops the replacement that justified killing the edge. The analyzer must
 ; discard that attempt, suppress this stable CFG proof, and retry from untouched
 ; IR. A second virtual is used only by the provisionally dead arm: skipping
@@ -18,10 +16,10 @@
 ; The winning plan retains both allocations, the original condition, and paths.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc i1
-    @jeandle.check_if_value_based(ptr addrspace(1))
+@held_monitor = external global ptr addrspace(1)
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare void @observe(i32)
-declare void @observe_check(i1)
 declare void @escape(ptr addrspace(1))
 declare i32 @__gxx_personality_v0(...)
 
@@ -51,9 +49,10 @@ nonnull.path:
   br label %merge
 
 merge:
-  %is.value.based = call hotspotcc i1
-      @jeandle.check_if_value_based(ptr addrspace(1) %o)
-  call void @observe_check(i1 %is.value.based)
+  %lock = alloca i64, align 8
+  %held = load ptr addrspace(1), ptr @held_monitor
+  call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+  call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %o, ptr %lock)
   ret void
 
 alloc.unwind:
@@ -72,7 +71,7 @@ alloc.unwind:
 ; CHECK: nonnull.path:
 ; CHECK: call void @observe(i32 82)
 ; CHECK: merge:
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %[[O]])
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %[[O]], ptr %lock)
 ; CHECK: alloc.unwind:
 ; CHECK-NOT: poison
 

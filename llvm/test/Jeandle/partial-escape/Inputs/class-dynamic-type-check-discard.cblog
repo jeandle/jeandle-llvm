@@ -9,5 +9,3 @@ IsBoxed 5 = 9
 HasFinalizer 6 = false
 CanVirtualize 6 = true
 IsBoxed 6 = 9
-IsValueBased 5 = true
-IsValueBased 5 = true

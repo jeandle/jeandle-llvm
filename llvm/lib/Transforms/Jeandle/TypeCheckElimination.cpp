@@ -15,9 +15,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/TypeCheckElimination.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/JavaType.h"
@@ -26,40 +28,12 @@
 #include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Debug.h"
-#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 
 #define DEBUG_TYPE "type-check-elimination"
 
 using namespace llvm;
 
 namespace {
-
-/// The caller must establish non-nullness before querying JavaType.
-std::optional<bool> evaluateObjectCheck(Value *Obj, uintptr_t SuperKlass,
-                                        Instruction *Context,
-                                        const jeandle::VMCallbacks &CB,
-                                        DominatorTree &DT,
-                                        jeandle::IsNullEdgeOracle IsNullEdge) {
-  if (CB.IsObjectKlass(SuperKlass))
-    return true;
-
-  jeandle::JavaType ObjType =
-      jeandle::getJavaType(Obj, &DT, Context, IsNullEdge);
-  if ((ObjType.isKnown() && CB.IsSubtype(ObjType.Klass, SuperKlass)) ||
-      ObjType.Interfaces.contains(SuperKlass))
-    return true;
-
-  if (ObjType.isKnown() &&
-      jeandle::areKlassesIncompatible(ObjType.Klass, ObjType.Exact, SuperKlass))
-    return false;
-
-  // Excluding X also excludes every subtype of X.
-  for (uintptr_t Excluded : ObjType.ExcludedKlasses)
-    if (CB.IsSubtype(SuperKlass, Excluded))
-      return false;
-
-  return std::nullopt;
-}
 
 /// Match only the direct JavaOp, without crossing pointer wrappers or freeze.
 CallInst *getObjectKlassLoad(Value *Klass) {
@@ -78,18 +52,17 @@ CallInst *getObjectKlassLoad(Value *Klass) {
   return Load;
 }
 
-/// Replace a type-check call with a constant result and erase it. The check
+/// Replace a type-check call with its simplified result and erase it. The check
 /// helpers are only ever emitted as calls (never invokes): an invoke is a
 /// terminator, and erasing one would destroy the CFG — so this only accepts
 /// CallInst. An invoke-form check simply stays unfolded.
-[[nodiscard]] bool foldCheckToConstant(CallInst *Check, Constant *Result) {
+void replaceCheck(CallInst *Check, Value *Result) {
   assert(!isa<InvokeInst>(Check) &&
          "check helpers are never emitted as invokes");
-  LLVM_DEBUG(dbgs() << "TCE: replacing with constant " << *Result << ": "
-                    << *Check << "\n");
+  LLVM_DEBUG(dbgs() << "TCE: replacing with " << *Result << ": " << *Check
+                    << "\n");
   Check->replaceAllUsesWith(Result);
   Check->eraseFromParent();
-  return true;
 }
 
 } // namespace
@@ -112,19 +85,18 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
   Function *OffsetSubtypeFn =
       M->getFunction("jeandle.check_klass_subtype_with_offset");
   Function *SubtypeFn = M->getFunction("jeandle.check_klass_subtype");
-  if (!CheckFn && !OffsetCheckFn && !SubtypeFn && !OffsetSubtypeFn)
+  Function *NullableFn = M->getFunction("jeandle.check_nullable_value");
+  Function *ComponentFn = M->getFunction("jeandle.check_array_component");
+  if (!CheckFn && !OffsetCheckFn && !SubtypeFn && !OffsetSubtypeFn &&
+      !NullableFn && !ComponentFn)
     return PreservedAnalyses::all();
 
   DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
-  // The LVI snapshot stays safe for the whole pass because TCE only erases
-  // non-terminator CallInsts and never splits blocks: LVI's ValueHandles purge
-  // erased/RAUW'd values from its caches, and block-value state stays valid
-  // while the CFG is unchanged. A fold that touches terminators or blocks
-  // would need to drop the oracle first.
+  // All queries precede the replacements, so they share one LVI snapshot.
   LazyValueInfo &LVI = FAM.getResult<LazyValueAnalysis>(F);
   LVINullEdgeOracle IsNullEdge{LVI};
 
-  // Collect check_instanceof and check_klass_subtype calls. CallInst only:
+  // Collect object and Klass predicates. CallInst only:
   // the check helpers are never emitted as invokes, and an invoke must not be
   // erased like a call (it is a terminator) — an invoke-form check simply
   // stays unfolded.
@@ -135,7 +107,9 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
     if (!Check)
       continue;
     auto Kind = jeandle::getJavaTypeCheckKind(Check);
-    if (Kind == jeandle::JavaTypeCheckKind::NonNullObject)
+    if (Kind == jeandle::JavaTypeCheckKind::NonNullObject ||
+        Kind == jeandle::JavaTypeCheckKind::NullableObject ||
+        Kind == jeandle::JavaTypeCheckKind::ArrayComponent)
       Checks.push_back(Check);
     if (Kind == jeandle::JavaTypeCheckKind::KlassSubtype)
       SubtypeChecks.push_back(Check);
@@ -148,6 +122,7 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
   // order.
   struct FoldDecision {
     CallInst *Check;
+    // A null result means that only a null value passes the check.
     Constant *Result;
   };
   SmallVector<FoldDecision, 16> Folds;
@@ -168,32 +143,49 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
       // dominating null guard and query types only after proving its contract.
       if (DT.dominates(Load, SubCB) &&
           isKnownNonNullAt(Obj, Load, DT, M->getDataLayout(), LVI))
-        Result = evaluateObjectCheck(Obj, Super, SubCB, *CB, DT, IsNullEdge);
+        Result = evaluateObjectCheck(Obj, Super, SubCB, DT, IsNullEdge);
     }
     if (Result)
       Folds.push_back(
           {SubCB, ConstantInt::get(SubCB->getType(), *Result ? 1 : 0)});
   }
   for (CallInst *CheckCB : Checks) {
-    uintptr_t SuperKlass =
-        jeandle::extractKlassConstant(CheckCB->getArgOperand(0));
-    if (SuperKlass == 0)
+    uintptr_t Klass = jeandle::extractKlassConstant(CheckCB->getArgOperand(0));
+    Value *Obj = CheckCB->getArgOperand(1);
+    bool Nullable = CheckCB->getCalledFunction() == NullableFn;
+    if (Nullable && isa<ConstantPointerNull>(Obj)) {
+      Folds.push_back({CheckCB, ConstantInt::getTrue(F.getContext())});
+      continue;
+    }
+    if (Klass == 0)
       continue;
 
-    // Object-check helpers require a non-null oop at the call site.
-    if (auto Result = evaluateObjectCheck(CheckCB->getArgOperand(1), SuperKlass,
-                                          CheckCB, *CB, DT, IsNullEdge))
+    if (CheckCB->getCalledFunction() == ComponentFn) {
+      if (uintptr_t Element =
+              getExactArrayComponentKlass(Obj, CheckCB, DT, IsNullEdge))
+        Folds.push_back(
+            {CheckCB, ConstantInt::get(CheckCB->getType(),
+                                       CB->IsSubtype(Klass, Element))});
+      continue;
+    }
+
+    if (auto Result =
+            evaluateObjectCheck(Obj, Klass, CheckCB, DT, IsNullEdge)) {
+      bool TestNull =
+          Nullable && !*Result &&
+          !isKnownNonNullAt(Obj, CheckCB, DT, M->getDataLayout(), LVI);
       Folds.push_back(
-          {CheckCB, ConstantInt::get(CheckCB->getType(), *Result ? 1 : 0)});
+          {CheckCB,
+           TestNull ? nullptr : ConstantInt::get(CheckCB->getType(), *Result)});
+    }
   }
 
-  // --- Apply all folds ---
-  bool Changed = false;
-  for (const FoldDecision &F : Folds)
-    Changed |= foldCheckToConstant(F.Check, F.Result);
-
-  if (!Changed)
+  if (Folds.empty())
     return PreservedAnalyses::all();
+  for (auto [Check, Result] : Folds)
+    replaceCheck(Check, Result ? Result
+                               : IRBuilder<>(Check).CreateIsNull(
+                                     Check->getArgOperand(1)));
 
   PreservedAnalyses PA;
   PA.preserveSet<CFGAnalyses>();

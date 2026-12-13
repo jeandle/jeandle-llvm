@@ -7,7 +7,8 @@ declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i
 declare void @jeandle.string_copy_utf16(ptr addrspace(1), i32, ptr addrspace(1), i32, i32, i1)
 declare hotspotcc i16 @jeandle.string_getchar(ptr addrspace(1), i32) nounwind memory(read)
 declare void @escape(ptr addrspace(1))
-declare hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1))
+declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
+declare hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1), ptr) nounwind
 declare i32 @__gxx_personality_v0(...)
 !java-method-compilation = !{}
 
@@ -158,17 +159,17 @@ u:
  resume i64 %lp
 }
 
-; The synthetic callback marks this klass value-based to exercise late
-; eligibility cancellation. getChar's byte definition must survive an overwrite.
+; A monitorexit on an object with no matching acquisition revokes its
+; eligibility. getChar must still see the bytes from before the overwrite.
 ; CHECK-LABEL: @late_eligibility_cancellation(
 ; CHECK: @jeandle.new_array
 ; CHECK: store atomic i8 %lo
 ; CHECK: store atomic i8 %hi
 ; CHECK: %r = call hotspotcc i16 @jeandle.string_getchar
 ; CHECK: store atomic i8 %later
-; CHECK: call hotspotcc i1 @jeandle.check_if_value_based
+; CHECK: call hotspotcc void @jeandle.monitorexit_with_lightweight_lock
 ; CHECK: ret i16 %r
-define i16 @late_eligibility_cancellation(i8 %lo, i8 %hi, i8 %later) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
+define i16 @late_eligibility_cancellation(i8 %lo, i8 %hi, i8 %later, ptr addrspace(1) %held, ptr %lock) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
  %a = invoke hotspotcc ptr addrspace(1) @jeandle.new_array(ptr inttoptr (i64 10001 to ptr), i32 2, i32 24, i32 16, i32 100, i1 false, i1 false) to label %work unwind label %u
 work:
@@ -178,7 +179,8 @@ work:
  store atomic i8 %hi, ptr addrspace(1) %q unordered, align 1
  %r = call hotspotcc i16 @jeandle.string_getchar(ptr addrspace(1) %a, i32 0)
  store atomic i8 %later, ptr addrspace(1) %q unordered, align 1
- %vb = call hotspotcc i1 @jeandle.check_if_value_based(ptr addrspace(1) %a)
+ call hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1) %held, ptr %lock)
+ call hotspotcc void @jeandle.monitorexit_with_lightweight_lock(ptr addrspace(1) %a, ptr %lock)
  ret i16 %r
 u:
  %lp = landingpad i64 cleanup
