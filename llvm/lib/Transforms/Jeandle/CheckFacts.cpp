@@ -71,13 +71,43 @@ const char *llvm::jeandle::checkProofReasonName(CheckProofReason Reason) {
   llvm_unreachable("unknown check proof reason");
 }
 
+// ValueTracking changes the context to the incoming terminator at a PHI.
+// Reserve the recursive work by path, never by a set of distinct values.
+// Even repeated edges cost a visit. Leave the proof (including any facts
+// valid only on one edge) entirely to ValueTracking.
+static bool chargeDefinedness(Value *V, unsigned &Budget, unsigned Depth) {
+  if (!Budget)
+    return false;
+  --Budget;
+  if (Depth == MaxAnalysisRecursionDepth)
+    return true;
+  auto *Op = dyn_cast<Operator>(V);
+  if (!Op || isa<FreezeInst>(Op) || canCreateUndefOrPoison(Op))
+    return true;
+  if (auto *CB = dyn_cast<CallBase>(Op))
+    if (CB->hasRetAttr(llvm::Attribute::NoUndef))
+      return true;
+  for (Value *Input : Op->operands())
+    if (!chargeDefinedness(Input, Budget, Depth + 1))
+      return false;
+  return true;
+}
+
+bool llvm::jeandle::isCheckValueDefined(Value *V, AssumptionCache *AC,
+                                        Instruction *Point, DominatorTree *DT,
+                                        unsigned *Budget) {
+  unsigned LocalBudget = 512;
+  return chargeDefinedness(V, Budget ? *Budget : LocalBudget, 0) &&
+         isGuaranteedNotToBeUndefOrPoison(V, AC, Point, DT);
+}
+
 Value *llvm::jeandle::checkArrayIdentity(Value *V, Instruction *Point,
                                          DominatorTree &DT,
                                          AssumptionCache &AC) {
   for (unsigned Depth = 0; Depth != 16; ++Depth) {
     Value *Input = nullptr;
     if (auto *FI = dyn_cast<FreezeInst>(V)) {
-      if (isGuaranteedNotToBeUndefOrPoison(FI->getOperand(0), &AC, Point, &DT))
+      if (isCheckValueDefined(FI->getOperand(0), &AC, Point, &DT))
         Input = FI->getOperand(0);
     } else {
       Input = getJavaIdentityInput(V);
@@ -105,9 +135,9 @@ static bool isNonNullCoalescingSelect(SelectInst &SI, Instruction *Point,
     return false;
   Value *Y = SelectOnNull ? SI.getTrueValue() : SI.getFalseValue();
   if (X != (SelectOnNull ? SI.getFalseValue() : SI.getTrueValue()) ||
-      !isGuaranteedNotToBeUndefOrPoison(SI.getCondition(), &AC, Point, &DT) ||
-      !isGuaranteedNotToBeUndefOrPoison(X, &AC, Point, &DT) ||
-      !isGuaranteedNotToBeUndefOrPoison(Y, &AC, Point, &DT))
+      !isCheckValueDefined(SI.getCondition(), &AC, Point, &DT) ||
+      !isCheckValueDefined(X, &AC, Point, &DT) ||
+      !isCheckValueDefined(Y, &AC, Point, &DT))
     return false;
 
   auto *Node = DT.getNode(Point->getParent());
@@ -200,7 +230,7 @@ static bool proveOop(Value *V, OopFactPoint P, bool WantNull, DominatorTree &DT,
     return proveOop(Input, Where, WantNull, DT, AC, Budget, Depth + 1,
                     Facts);
   };
-  if (isGuaranteedNotToBeUndefOrPoison(V, &AC, P.Inst, &DT)) {
+  if (isCheckValueDefined(V, &AC, P.Inst, &DT, &Budget)) {
     if (P.Condition && testsNull(P.Condition, P.Outcome, V, WantNull))
       return true;
     auto *BB = P.Inst->getParent();
@@ -225,15 +255,14 @@ static bool proveOop(Value *V, OopFactPoint P, bool WantNull, DominatorTree &DT,
     if (Facts.usesCompressedOops())
       return Recurse(Input, P);
   if (auto *Freeze = dyn_cast<FreezeInst>(V))
-    if (isGuaranteedNotToBeUndefOrPoison(Freeze->getOperand(0), &AC, P.Inst,
-                                         &DT))
+    if (isCheckValueDefined(Freeze->getOperand(0), &AC, P.Inst, &DT, &Budget))
       return Recurse(Freeze->getOperand(0), P);
   if (auto *GEP = dyn_cast<GEPOperator>(V))
     if (GEP->hasAllZeroIndices())
       return Recurse(GEP->getPointerOperand(), P);
   if (auto *SI = dyn_cast<SelectInst>(V)) {
     Value *Cond = SI->getCondition();
-    if (!isGuaranteedNotToBeUndefOrPoison(Cond, &AC, P.Inst, &DT))
+    if (!isCheckValueDefined(Cond, &AC, P.Inst, &DT, &Budget))
       return false;
     std::optional<bool> Choice;
     if (auto *C = dyn_cast<ConstantInt>(Cond))
@@ -249,6 +278,8 @@ static bool proveOop(Value *V, OopFactPoint P, bool WantNull, DominatorTree &DT,
            Recurse(SI->getFalseValue(), {P.Inst, Cond, false});
   }
   if (auto *PN = dyn_cast<PHINode>(V)) {
+    if (PN->getNumIncomingValues() > Budget)
+      return false;
     bool Grounded = false;
     for (unsigned I = 0; I < PN->getNumIncomingValues(); ++I) {
       Value *Input = PN->getIncomingValue(I);
@@ -293,7 +324,7 @@ bool OopCheckFacts::isKnownNull(Use &U) {
     P = incomingPoint(*PN, U.getOperandNo());
   if (auto *SI = dyn_cast<SelectInst>(I))
     if (U.getOperandNo() &&
-        isGuaranteedNotToBeUndefOrPoison(SI->getCondition(), &AC, I, &DT))
+        isCheckValueDefined(SI->getCondition(), &AC, I, &DT))
       P = {I, SI->getCondition(), U.getOperandNo() == 1};
   return oopFact(U.get(), P, true, DT, AC, *this);
 }
@@ -323,9 +354,10 @@ CheckProof OopCheckFacts::knownDefinedNonNull(Value *V, Instruction *Point,
   // Test a guard on the merged value itself before examining its inputs.
   // At this point the guard describes the current dynamic SSA value.
   if (isa<SelectInst, PHINode>(V) &&
-      isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT) &&
-      isKnownNonZero(V, Q))
+      isCheckValueDefined(V, &AC, Point, &DT, &Budget) && isKnownNonZero(V, Q))
     return Result(CheckProofReason::Proven);
+  if (!Budget)
+    return Result(CheckProofReason::Budget);
   if (auto *SI = dyn_cast<SelectInst>(V))
     if (isNonNullCoalescingSelect(*SI, Point, DT, AC))
       return Result(CheckProofReason::Proven);
@@ -343,17 +375,20 @@ CheckProof OopCheckFacts::knownDefinedNonNull(Value *V, Instruction *Point,
           L = L->getParentLoop();
         CarrierLoops.insert(L);
       }
+      if (PN->getNumIncomingValues() > Budget)
+        return Result(CheckProofReason::Budget);
       append_range(Inputs, PN->incoming_values());
     } else if (auto *SI = dyn_cast<SelectInst>(Current)) {
-      if (!isGuaranteedNotToBeUndefOrPoison(SI->getCondition(), &AC, Point,
-                                            &DT))
-        return Result(CheckProofReason::Undefined);
+      if (!isCheckValueDefined(SI->getCondition(), &AC, Point, &DT, &Budget))
+        return Result(Budget ? CheckProofReason::Undefined
+                             : CheckProofReason::Budget);
       Conditions.push_back(SI->getCondition());
       Inputs.push_back(SI->getTrueValue());
       Inputs.push_back(SI->getFalseValue());
     } else {
-      if (!isGuaranteedNotToBeUndefOrPoison(Current, &AC, Point, &DT))
-        return Result(CheckProofReason::Undefined);
+      if (!isCheckValueDefined(Current, &AC, Point, &DT, &Budget))
+        return Result(Budget ? CheckProofReason::Undefined
+                             : CheckProofReason::Budget);
       if (!isKnownNonZero(Current, Q))
         return Result(CheckProofReason::Nullable);
       Sources.push_back(Current);
@@ -376,7 +411,7 @@ CheckProof OopCheckFacts::knownDefinedNonNull(Value *V, Instruction *Point,
       return Result(CheckProofReason::IrreducibleCFG);
   }
   for (Value *Condition : Conditions)
-    if (!isGuaranteedNotToBeUndefOrPoison(Condition))
+    if (!isCheckValueDefined(Condition))
       for (Loop *L : CarrierLoops)
         if (!L->isLoopInvariant(Condition))
           return Result(CheckProofReason::HistoricalReceiver);
@@ -384,8 +419,7 @@ CheckProof OopCheckFacts::knownDefinedNonNull(Value *V, Instruction *Point,
     // Context-free contracts apply to every dynamic instance. A guard at the
     // query point can describe an older carried receiver only if invariant.
     SimplifyQuery GlobalQ(Point->getModule()->getDataLayout());
-    if (isGuaranteedNotToBeUndefOrPoison(Source) &&
-        isKnownNonZero(Source, GlobalQ))
+    if (isCheckValueDefined(Source) && isKnownNonZero(Source, GlobalQ))
       continue;
     for (Loop *L : CarrierLoops)
       if (!L->isLoopInvariant(Source))
@@ -448,8 +482,8 @@ static bool isCircularIndex(PHINode *Phi, Value *Length, ScalarEvolution &SE,
   Instruction *Point = Entry->getTerminator();
   Value *Start = Phi->getIncomingValue(1 - Back);
   if (!DT.dominates(Length, Point) || !DT.dominates(Length, Phi) ||
-      !isGuaranteedNotToBeUndefOrPoison(Start, &AC, Point, &DT) ||
-      !isGuaranteedNotToBeUndefOrPoison(Length, &AC, Point, &DT) ||
+      !isCheckValueDefined(Start, &AC, Point, &DT) ||
+      !isCheckValueDefined(Length, &AC, Point, &DT) ||
       !SE.isKnownNonNegative(SE.getSCEV(Length)))
     return false;
   if (SE.isKnownPredicateAt(ICmpInst::ICMP_ULT, SE.getSCEV(Start),
@@ -623,7 +657,7 @@ class RangeProof {
       Limit = Cmp->getOperand(0);
     }
     if (!L->isLoopInvariant(Limit) ||
-        !isGuaranteedNotToBeUndefOrPoison(Limit, &AC, Point, &DT))
+        !isCheckValueDefined(Limit, &AC, Point, &DT, &Budget))
       return std::nullopt;
     return UnitLoopDomain{Start, Limit};
   }
@@ -658,7 +692,7 @@ class RangeProof {
       } else if (Rel.LHS != V) {
         continue;
       }
-      if (!isGuaranteedNotToBeUndefOrPoison(Other, &AC, Point, &DT))
+      if (!isCheckValueDefined(Other, &AC, Point, &DT, &Budget))
         continue;
       R = R.intersectWith(ConstantRange::makeAllowedICmpRegion(
           Pred, controlRange(Other, Depth + 1)));
@@ -770,7 +804,7 @@ class RangeProof {
 
 public:
   CheckProofReason Reason = CheckProofReason::MissingRelation;
-  bool budgetExhausted() const { return BudgetExhausted; }
+  bool budgetExhausted() const { return BudgetExhausted || !Budget; }
   RangeProof(Instruction *Point, DominatorTree &DT, AssumptionCache &AC,
              ScalarEvolution *SE)
       : Point(Point), DT(DT), AC(AC), SE(SE) {
@@ -870,12 +904,12 @@ public:
         continue;
       if (!spend() || Seen.size() > 64)
         return false;
-      if (isGuaranteedNotToBeUndefOrPoison(Current, &AC, Point, &DT)) {
+      if (isCheckValueDefined(Current, &AC, Point, &DT, &Budget)) {
         Sources.push_back(Current);
         continue;
       }
       auto *I = dyn_cast<Instruction>(Current);
-      if (!I || !flagsCannotPoison(I))
+      if (!Budget || !I || !flagsCannotPoison(I))
         return false;
       bool Supported =
           isa<PHINode, SelectInst>(I) ||
@@ -1184,12 +1218,11 @@ static bool isBoundedInduction(Value *Counter, Value *Offset, Value *Length,
   Value *Start = Phi->getIncomingValueForBlock(PH);
   Instruction *Point = PH->getTerminator();
   for (Value *V : {Start, Step, Limit, Length})
-    if (!DT.dominates(V, Point) ||
-        !isGuaranteedNotToBeUndefOrPoison(V, &AC, Point, &DT))
+    if (!DT.dominates(V, Point) || !isCheckValueDefined(V, &AC, Point, &DT))
       return false;
 
   if (Offset && (!L->isLoopInvariant(Offset) || !DT.dominates(Offset, Point) ||
-                 !isGuaranteedNotToBeUndefOrPoison(Offset, &AC, Point, &DT)))
+                 !isCheckValueDefined(Offset, &AC, Point, &DT)))
     return false;
 
   auto Guards = ScalarEvolution::LoopGuards::collect(L, SE);

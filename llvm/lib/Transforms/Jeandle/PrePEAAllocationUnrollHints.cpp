@@ -35,6 +35,7 @@ struct PrePEAUnrollBudget {
   uint64_t Cost = PrePEAFullUnrollFunctionBudget;
   uint64_t Instructions = 4096;
   uint64_t StateOperands = 16384;
+  bool IsRetry = false;
 };
 
 // Trip-count cap for the pre-PEA full-unroll pass. Aligned with
@@ -140,7 +141,11 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
     if (!HasArrayAccess && !MarkerPolicy)
       continue;
     uint64_t AddedIR = 0, AddedState = 0;
-    if (MarkerPolicy && !HasArrayAccess) {
+    // The first allocation pass has its own scalar replacement policy.
+    // An anchor anywhere in the function can trigger additional rounds.
+    // Charge every hint in those rounds, including newly exposed arrays.
+    bool AnchorHint = Remaining.IsRetry || !HasArrayAccess;
+    if (AnchorHint) {
       SmallVector<BasicBlock *, 8> ExitBlocks;
       L->getExitBlocks(ExitBlocks);
       // UnrollLoop clones the loop's blocks and extends existing exit PHIs.
@@ -186,7 +191,7 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
     LoopMetadata.push_back(
         MDNode::get(F.getContext(),
                     MDString::get(F.getContext(), "llvm.loop.unroll.full")));
-    if (MarkerPolicy && !HasArrayAccess)
+    if (AnchorHint)
       LoopMetadata.push_back(MDNode::get(
           F.getContext(),
           MDString::get(F.getContext(), "jeandle.loop.anchor.unroll-hint")));
@@ -238,6 +243,7 @@ PreservedAnalyses PrePEAFullUnroll::run(Function &F,
     if (!HasMarker || Loops >= PreviousLoops || !Loops)
       break;
     PreviousLoops = Loops;
+    Budget.IsRetry = true;
   }
   return Result;
 }

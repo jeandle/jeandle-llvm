@@ -25,8 +25,11 @@ declare hotspotcc void @jeandle.membar_full()
 ; ARM-NEXT: call void @llvm.aarch64.dmb(i32 10)
 ; LOWER-NEXT: fence syncscope("singlethread") seq_cst
 ; LOWER-NEXT: fence syncscope("singlethread") seq_cst
+; LOWER-NEXT: call void asm sideeffect "", "~{memory}"()
 ; LOWER-NEXT: fence acquire
+; LOWER-NEXT: call void asm sideeffect "", "~{memory}"()
 ; LOWER-NEXT: fence release
+; LOWER-NEXT: call void asm sideeffect "", "~{memory}"()
 ; LOWER-NEXT: fence seq_cst
 ; LOWER-NEXT: ret void
 define void @ordered(ptr addrspace(1) %p) {

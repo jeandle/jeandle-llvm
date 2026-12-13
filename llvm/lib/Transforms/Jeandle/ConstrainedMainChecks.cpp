@@ -21,10 +21,12 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Jeandle/CheckFacts.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Utils/LoopConstrainer.h"
@@ -118,8 +120,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
                                    SE.getSCEV(Limit)))
     return false;
   Instruction *Point = Preheader->getTerminator();
-  if (!isGuaranteedNotToBeUndefOrPoison(Start, &AC, Point, &DT) ||
-      !isGuaranteedNotToBeUndefOrPoison(Limit, &AC, Point, &DT))
+  if (!jeandle::isCheckValueDefined(Start, &AC, Point, &DT) ||
+      !jeandle::isCheckValueDefined(Limit, &AC, Point, &DT))
     return false;
 
   SmallVector<Check, 2> Checks;
@@ -127,6 +129,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   InstructionCost BodyCost = 0;
   unsigned Instructions = 0, HeaderPhis = 0, ExitPhis = 0, OutsideUses = 0;
   uint64_t StateOperands = 0;
+  bool HasAssumes = false;
   for (PHINode &Phi : Header->phis()) {
     (void)Phi;
     if (++HeaderPhis > 8)
@@ -154,6 +157,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (CB->isConvergent() || CB->cannotDuplicate())
           return false;
+        HasAssumes |= isa<AssumeInst>(CB);
         StateOperands += CB->getNumTotalBundleOperands();
         if (3 * StateOperands > 4096)
           return false;
@@ -176,7 +180,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
       return false;
     Value *Length = Test->getOperand(1);
     if (!L.isLoopInvariant(Length) ||
-        !isGuaranteedNotToBeUndefOrPoison(Length, &AC, Point, &DT) ||
+        !jeandle::isCheckValueDefined(Length, &AC, Point, &DT) ||
         !isKnownNonNegative(Length,
                             SimplifyQuery(F.getDataLayout(), &DT, &AC, Point)))
       return false;
@@ -234,6 +238,10 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   ValueToValueMapTy PeeledValues;
   if (!peelLoop(&L, 2, false, &LI, &SE, DT, &AC, true, PeeledValues))
     return true;
+  // The value map covers only the last iteration. Rediscover both copies
+  // lazily, including when the remaining loop cannot be constrained.
+  if (HasAssumes)
+    AC.clear();
   // Peeling leaves a suffix of the already proved ordered iteration space.
   // The recurrence, step and limit are unchanged; its entry value and the
   // dedicated latch exit are the only fields changed by the peeling utility.
@@ -255,7 +263,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
                               IV->getType(), Ranges);
   if (!Constrainer.run())
     return true;
-  remapClonedLoopScopes(Recovery->getBlocks(), "postloop");
+  finalizeClonedLoop(Recovery->getBlocks(), "postloop", AC);
   for (const Check &C : Checks)
     C.Branch->setCondition(ConstantInt::getTrue(F.getContext()));
   addStringMetadataToLoop(&L, "llvm.loop.jeandle.check.versioned", 1);

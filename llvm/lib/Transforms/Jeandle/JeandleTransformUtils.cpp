@@ -12,6 +12,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
@@ -20,6 +21,7 @@
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
@@ -36,9 +38,16 @@
 
 namespace llvm {
 
-void remapClonedLoopScopes(ArrayRef<BasicBlock *> Blocks, StringRef Suffix) {
+void finalizeClonedLoop(ArrayRef<BasicBlock *> Blocks, StringRef Suffix,
+                        AssumptionCache &AC) {
   SmallVector<MDNode *, 4> Scopes;
-  identifyNoAliasScopesToClone(Blocks, Scopes);
+  for (BasicBlock *BB : Blocks)
+    for (Instruction &I : *BB) {
+      if (auto *AI = dyn_cast<AssumeInst>(&I))
+        AC.registerAssumption(AI);
+      else if (auto *Decl = dyn_cast<NoAliasScopeDeclInst>(&I))
+        Scopes.push_back(Decl->getScopeList());
+    }
   if (!Scopes.empty())
     cloneAndAdaptNoAliasScopes(Scopes, Blocks, Blocks.front()->getContext(),
                                Suffix);

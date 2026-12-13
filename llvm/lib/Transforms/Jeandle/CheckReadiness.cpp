@@ -210,7 +210,7 @@ Value *accessIndex(Instruction &I, Loop &L, const DataLayout &DL) {
 // branch undefined, even when arithmetic on that input carries nowrap flags.
 bool definedIndex(Value *Index, Instruction &Point, Loop &L, DominatorTree &DT,
                   AssumptionCache &AC) {
-  if (isGuaranteedNotToBeUndefOrPoison(Index, &AC, &Point, &DT))
+  if (jeandle::isCheckValueDefined(Index, &AC, &Point, &DT))
     return true;
   auto *PN = dyn_cast<PHINode>(Index);
   BasicBlock *Latch = L.getLoopLatch();
@@ -221,8 +221,8 @@ bool definedIndex(Value *Index, Instruction &Point, Loop &L, DominatorTree &DT,
   int Entry = PN->getBasicBlockIndex(Preheader);
   int Backedge = PN->getBasicBlockIndex(Latch);
   if (Entry < 0 || Backedge < 0 ||
-      !isGuaranteedNotToBeUndefOrPoison(PN->getIncomingValue(Entry), &AC,
-                                        Preheader->getTerminator(), &DT))
+      !jeandle::isCheckValueDefined(PN->getIncomingValue(Entry), &AC,
+                                    Preheader->getTerminator(), &DT))
     return false;
   auto *BI = dyn_cast<BranchInst>(Latch->getTerminator());
   auto *Cmp = BI && BI->isConditional() ? dyn_cast<ICmpInst>(BI->getCondition())
@@ -277,6 +277,24 @@ bool matchingDataBase(Instruction &I, const LengthSource &Source,
   return DataOffset >= 0 && uint64_t(DataOffset) == HeaderSize &&
          jeandle::checkArrayIdentity(DataBase, &I, DT, AC) ==
              jeandle::checkArrayIdentity(LengthBase, &I, DT, AC);
+}
+
+// CFG cleanup may split the failure edge and sink computations used by the
+// deopt state onto it. Such an exit can still check the next iteration even
+// when the current access is proven safe. Stop at intervening Java effects.
+bool mayRecoverCheck(const BasicBlock *Exit) {
+  unsigned Budget = 128;
+  while (Exit) {
+    auto *Deopt = Exit->getTerminatingDeoptimizeCall();
+    for (const Instruction &I : *Exit) {
+      if (!Budget-- || &I == Deopt)
+        return true;
+      if (I.mayHaveSideEffects() || I.mayReadOrWriteMemory())
+        return false;
+    }
+    Exit = Exit->getSingleSuccessor();
+  }
+  return false;
 }
 
 Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
@@ -335,6 +353,11 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
     if (Branch && Branch->isConditional() && BB != Latch &&
         isJavaCheckBranch(*Branch))
       return {"Fail", "in-loop-check"};
+    if (Branch && Branch->isConditional() &&
+        !isa<Constant>(Branch->getCondition()))
+      for (BasicBlock *Succ : successors(BB))
+        if (!L.contains(Succ) && mayRecoverCheck(Succ))
+          return {"Unknown", "check-provenance-unknown"};
     if (Branch && Branch->isConditional() && BB != Latch && L.isLoopExiting(BB))
       for (const LengthSource &Source : Lengths) {
         auto Depends = dependsOn(Branch->getCondition(), Source.Length);
@@ -382,7 +405,7 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
                                                       DT, AC, &SE));
         bool Defined =
             definedIndex(Index, I, L, DT, AC) &&
-            isGuaranteedNotToBeUndefOrPoison(Source.Length, &AC, &I, &DT);
+            jeandle::isCheckValueDefined(Source.Length, &AC, &I, &DT);
         if (!Proven && Defined) {
           const SCEV *IndexS = SE.getSCEV(Index);
           const SCEV *LengthS = SE.getSCEV(Source.Length);
@@ -399,7 +422,7 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
                     L.isLoopInvariant(Bound)) {
                   const SCEV *BoundS = SE.getSCEV(Bound);
                   bool BoundDefined =
-                      isGuaranteedNotToBeUndefOrPoison(Bound, &AC, &I, &DT);
+                      jeandle::isCheckValueDefined(Bound, &AC, &I, &DT);
                   bool Bounded =
                       SE.isKnownPredicate(ICmpInst::ICMP_ULE, BoundS, LengthS);
                   if (auto *Min = dyn_cast<IntrinsicInst>(Bound))
@@ -407,8 +430,8 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
                         (Min->getArgOperand(0) == Source.Length ||
                          Min->getArgOperand(1) == Source.Length) &&
                         llvm::all_of(Min->args(), [&](const Use &Argument) {
-                          return isGuaranteedNotToBeUndefOrPoison(
-                              Argument.get(), &AC, &I, &DT);
+                          return jeandle::isCheckValueDefined(Argument.get(),
+                                                              &AC, &I, &DT);
                         })) {
                       BoundDefined = true;
                       Bounded = true;

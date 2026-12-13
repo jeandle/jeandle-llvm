@@ -14,6 +14,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/IVDescriptors.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -958,7 +959,7 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
                                Value *Init, Value *Limit,
                                const InclusiveRuntimeGuard &Guard,
                                StringRef Prefix, LoopInfo &LI,
-                               DominatorTree &DT) {
+                               DominatorTree &DT, AssumptionCache &AC) {
   Function *F = Shape.Header->getParent();
 
   BasicBlock *CheckBB = Shape.Preheader;
@@ -978,7 +979,7 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
       cloneLoopWithPreheader(FastPreheader, CheckBB, FastLoop, VMap,
                              "." + Prefix + ".slow", &LI, &DT, SlowBlocks);
   remapInstructionsInBlocks(SlowBlocks, VMap);
-  remapClonedLoopScopes(SlowBlocks, "slow");
+  finalizeClonedLoop(SlowBlocks, "slow", AC);
 
   auto *SlowPreheader = cast<BasicBlock>(VMap[FastPreheader]);
   for (const InclusiveExitPhiIncoming &Incoming : Guard.ExitPhiIncomings) {
@@ -1032,7 +1033,7 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
 // batching a long induction. The clone keeps the wrapping Java induction
 // and every original deopt state.
 bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
-                      unsigned &CloneBudget) {
+                      AssumptionCache &AC, unsigned &CloneBudget) {
   if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
       L.getLoopLatch()->getTerminator()->getMetadata(InclusiveSlowPathMD))
     return false;
@@ -1094,7 +1095,7 @@ bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
   InclusiveRuntimeGuard Guard{Pred, Shape->ContinuePredicate, std::move(Bound),
                               std::move(*ExitPhis)};
   versionLoopWithLimitGuard(&L, *Shape, Init, Limit, Guard, "loop_limit", A.LI,
-                            A.DT);
+                            A.DT, AC);
   Update->setHasNoSignedWrap(true);
   CloneBudget -= Cost;
   return true;
@@ -1382,6 +1383,21 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
     Value *KeepEnd = B.CreateICmp(Shape.ContinuePredicate, BatchEnd, Limit,
                                   "outer.cap.cond");
     InnerLimit = B.CreateSelect(KeepEnd, BatchEnd, Limit, "outer.inner.limit");
+  } else if (Shape.FirstIterationGuaranteed && !Shape.Inclusive &&
+             !Plan.L->getExitingBlock()) {
+    // A second exit can keep checks in the hot loop. Keep batch setup
+    // small: the signed outer guard proves a strictly positive distance
+    // that fits in the unsigned IV width, even across zero. The clamped
+    // advance fits in the signed width and cannot overshoot the limit.
+    Value *IV = Frame.OuterIV;
+    Value *Distance = Shape.Increasing
+                          ? B.CreateSub(Limit, IV, "outer.batch.dist")
+                          : B.CreateSub(IV, Limit, "outer.batch.dist");
+    Value *Chunk = B.CreateBinaryIntrinsic(Intrinsic::umin, Distance, StepN,
+                                           nullptr, "outer.batch.chunk");
+    InnerLimit = Shape.Increasing
+                     ? B.CreateNSWAdd(IV, Chunk, "outer.inner.limit")
+                     : B.CreateNSWSub(IV, Chunk, "outer.inner.limit");
   } else {
     InnerLimit = emitSignedInnerLimit(B, Frame.OuterIV, Limit, Plan.AbsStepN,
                                       Shape.Increasing);
@@ -1569,6 +1585,7 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
       break;
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+    auto &AC = AM.getResult<AssumptionAnalysis>(F);
     jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
     bool Versioned = false;
     auto Loops = LI.getLoopsInPreorder();
@@ -1577,7 +1594,7 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
         continue;
       if (!A.checkLoop(*L))
         break;
-      if (versionLoopLimit(*L, A, CloneBudget)) {
+      if (versionLoopLimit(*L, A, AC, CloneBudget)) {
         Versioned = true;
         break;
       }
@@ -1665,7 +1682,7 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
     if (Versioning)
       versionLoopWithLimitGuard(Plan->L, Plan->Shape, Plan->InitVal,
                                 Plan->Limit, *Plan->RuntimeGuard, "inclusive",
-                                LI, DT);
+                                LI, DT, AM.getResult<AssumptionAnalysis>(F));
     else
       applyStripMinePlan(*Plan, LI, DT, SE);
     Changed = true;

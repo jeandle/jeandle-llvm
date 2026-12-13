@@ -256,7 +256,11 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
     if (SE->getSmallConstantTripCount(L))
       continue;
     bool Counted = !isa<SCEVCouldNotCompute>(SE->getBackedgeTakenCount(L));
-    bool Short = *Trips <= 8 && Counted;
+    // With another exit (e.g. a retained bounds check), unrolling can
+    // replicate the exit test as well as the access. Avoid the dispatch
+    // and remainder for up to two groups of eight in that case.
+    bool Short =
+        Counted && (*Trips <= 8 || (*Trips <= 16 && !L->getExitingBlock()));
     if (!Short && (!LeafTraversal || *Trips < 16 || Counted))
       continue;
     // A short runtime loop otherwise pays for both unroll dispatch and an
@@ -386,8 +390,7 @@ public:
           auto *Point = L->getLoopPredecessor()->getTerminator();
           if (!L->getExitingBlock() && AR && AR->getLoop() == L &&
               AR->isAffine() && AR->getStepRecurrence(SE)->isOne() &&
-              DT.dominates(Limit, Point) &&
-              isGuaranteedNotToBeUndefOrPoison(Limit))
+              DT.dominates(Limit, Point) && jeandle::isCheckValueDefined(Limit))
             Rewrites.push_back(
                 {BI, Narrow, Limit,
                  ExitOnTrue ? ICmpInst::ICMP_UGE : ICmpInst::ICMP_ULT,
@@ -556,8 +559,16 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
       Known.emplace_back(Cmp, Cmp->getPredicate() == ICmpInst::ICMP_EQ);
       continue;
     }
-    if (Facts.knownDefinedNonNull(Pointer, Cmp, FAM.getResult<LoopAnalysis>(F)))
+    auto Proof =
+        Facts.knownDefinedNonNull(Pointer, Cmp, FAM.getResult<LoopAnalysis>(F));
+    if (Proof)
       Known.emplace_back(Cmp, Cmp->getPredicate() == ICmpInst::ICMP_NE);
+    else if (Proof.Reason == jeandle::CheckProofReason::Budget)
+      FAM.getResult<OptimizationRemarkEmitterAnalysis>(F).emit([&]() {
+        return OptimizationRemarkMissed("jeandle-check-facts", "NullBudget",
+                                        Cmp)
+               << "retained null check: budget";
+      });
   }
   SmallVector<std::pair<Use *, Value *>, 16> Replacements;
   // Give each candidate value a proof before spending more of the budget on
@@ -579,8 +590,8 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     Value *Original = Input ? jeandle::matchOopConversion(Input) : nullptr;
     if (Original && Original->getType() == V->getType() &&
         Facts.usesCompressedOops() &&
-        isGuaranteedNotToBeUndefOrPoison(Original, &NullAC,
-                                         cast<Instruction>(V), &NullDT))
+        jeandle::isCheckValueDefined(Original, &NullAC, cast<Instruction>(V),
+                                     &NullDT))
       Replacements.emplace_back(U, Original);
   }
   bool ChangedFacts = !Known.empty() || !Replacements.empty();
@@ -994,6 +1005,22 @@ static bool hasFaultingLoad(Value *Condition, BasicBlock &Pass) {
 }
 
 namespace {
+// IRCE's constrainer can create both pre- and post-loops without exposing
+// the cloned blocks. AssumptionCache survives ordinary invalidation, so let
+// its next user discover the copies when IRCE changed the function.
+struct CheckIRCE : PassInfoMixin<CheckIRCE> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+    PreservedAnalyses PA = IRCEPass().run(F, FAM);
+    if (!PA.areAllPreserved()) {
+      Function *Assume =
+          Intrinsic::getDeclarationIfExists(F.getParent(), Intrinsic::assume);
+      if (Assume && !Assume->use_empty())
+        FAM.getResult<AssumptionAnalysis>(F).clear();
+    }
+    return PA;
+  }
+};
+
 // Use the first successful iteration to make a conditional arraylength
 // available to the rest of a poll-free batch. The original checks keep
 // their exception order when the first iteration exits early.
@@ -1275,7 +1302,7 @@ PreservedAnalyses CheckOptimization::run(Function &F,
       PM.addPass(LoopSimplifyPass());
       PM.addPass(LCSSAPass());
     }
-    PM.addPass(IRCEPass());
+    PM.addPass(CheckIRCE());
     if (WithinBudget)
       PM.addPass(ConstrainedMainChecks());
     addCleanup(PM);

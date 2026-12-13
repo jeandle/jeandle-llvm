@@ -292,13 +292,13 @@ unsigned getGuardWidth(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
 // values already defined at the preheader.
 bool isDefinedAt(Value *V, Instruction *At, AssumptionCache &AC,
                  DominatorTree &DT) {
-  if (isGuaranteedNotToBeUndefOrPoison(V, &AC, At, &DT))
+  if (jeandle::isCheckValueDefined(V, &AC, At, &DT))
     return true;
   // ValueTracking conservatively rejects nneg extensions as poison producers.
   // A dominating Java loop-entry test can establish their non-negative input.
   auto *Ext = dyn_cast<ZExtInst>(V);
   if (!Ext || !Ext->hasNonNeg() ||
-      !isGuaranteedNotToBeUndefOrPoison(Ext->getOperand(0), &AC, At, &DT))
+      !jeandle::isCheckValueDefined(Ext->getOperand(0), &AC, At, &DT))
     return false;
   SimplifyQuery Q(At->getModule()->getDataLayout(), &DT, &AC, Ext);
   return isKnownNonNegative(Ext->getOperand(0), Q) ||
@@ -936,7 +936,7 @@ GuardProfile getGuardProfile(const VersionPlan &Plan, DominatorTree &DT,
 // with indices offset + i * scale, enter an unchecked prefix even when the
 // complete trip range would fail. The post loop resumes all original PHIs.
 bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
-                           DominatorTree &DT, LoopInfo &LI,
+                           DominatorTree &DT, LoopInfo &LI, AssumptionCache &AC,
                            const GuardProfile &Profile,
                            TargetTransformInfo &TTI, unsigned &CloneBudget) {
   Loop *L = Plan.L;
@@ -1070,7 +1070,7 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
     RecursivelyDeleteTriviallyDeadInstructions(End);
     return false;
   }
-  remapClonedLoopScopes(Post->getBlocks(), "postloop");
+  finalizeClonedLoop(Post->getBlocks(), "postloop", AC);
   if (PostCheck) {
     for (BasicBlock *BB : Post->blocks()) {
       auto *BI = dyn_cast<BranchInst>(BB->getTerminator());
@@ -1390,7 +1390,7 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   Loop *Slow = cloneLoopWithPreheader(FastPH, CheckBB, L, VMap, ".affine.slow",
                                       &LI, &DT, SlowBlocks);
   remapInstructionsInBlocks(SlowBlocks, VMap);
-  remapClonedLoopScopes(SlowBlocks, "slow");
+  finalizeClonedLoop(SlowBlocks, "slow", AC);
   for (BasicBlock *Exit : Plan.Exits)
     for (PHINode &Phi : Exit->phis()) {
       unsigned OriginalInputs = Phi.getNumIncomingValues();
@@ -1459,8 +1459,9 @@ PreservedAnalyses AffineCheckVersioning::run(Function &F,
       bool CanConstrain = Plan->CloneCost <= CloneBudget &&
                           Growth.fits(PrefixIR, Plan->StateOperands);
       GuardProfile Profile = getGuardProfile(*Plan, DT, FAM);
-      if ((!CanConstrain || !constrainAffinePrefix(*Plan, SE, DT, LI, Profile,
-                                                   TTI, CloneBudget)) &&
+      if ((!CanConstrain ||
+           !constrainAffinePrefix(*Plan, SE, DT, LI, AC, Profile, TTI,
+                                  CloneBudget)) &&
           !applyVersion(*Plan, SE, DT, LI, AC, TTI, ORE, Profile, Growth,
                         CloneBudget))
         continue;

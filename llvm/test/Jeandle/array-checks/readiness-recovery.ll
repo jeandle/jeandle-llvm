@@ -1,11 +1,22 @@
 ; RUN: opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output %s 2>&1 | FileCheck %s --check-prefix=BOTH
 ; RUN: sed '/^  br i1 %again/s/, !jeandle.range.check !3//' %s | opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output 2>&1 | FileCheck %s --check-prefix=PARTIAL
 ; RUN: sed '/^  %again = icmp/s/, !jeandle.range.check !3//' %s | opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output 2>&1 | FileCheck %s --check-prefix=PARTIAL
+; RUN: sed 's/, !jeandle.range.check !3$//' %s > %t.ll
+; RUN: opt -passes=jeandle-check-readiness -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -disable-output %t.ll 2>&1 | FileCheck %s --check-prefix=PARTIAL
+; RUN: opt -passes='function(jeandle-check-optimization),default<O3>,function(jeandle-check-readiness)' -jeandle-check-readiness -pass-remarks-analysis=jeandle-check-readiness -verify-each -S %t.ll -o %t.out.ll 2>&1 | FileCheck %s --check-prefix=PARTIAL
+; RUN: FileCheck %s --check-prefix=RECOVERY < %t.out.ll
 ;
 ; The current store is in bounds, but the latch checks the next index.
 ; Reconstructing a live value before deopt obscures the direct recovery edge.
 ; BOTH: range_latch: loop loop: structural=Pass (single-latch-affine), elimination=Fail (in-loop-check)
 ; PARTIAL: range_latch: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (check-provenance-unknown)
+
+; RECOVERY-LABEL: define void @range_latch(
+; RECOVERY: %again = icmp {{.*}}ult i32 %next, %len
+; RECOVERY-NEXT: br i1 %again, label %loop, label %fail
+; RECOVERY: fail:
+; RECOVERY-NEXT: %live = add
+; RECOVERY-NEXT: call void (...) @llvm.experimental.deoptimize.isVoid(i32 -26) {{.*}}i32 18, i32 18, {{.*}}i32 %live)
 
 declare void @llvm.experimental.deoptimize.isVoid(...)
 define void @range_latch(ptr addrspace(1) noundef nonnull %a) {
@@ -25,7 +36,7 @@ loop:
   br i1 %again, label %loop, label %fail, !jeandle.range.check !3
 fail:
   %live = add i32 %next, 2
-  call void (...) @llvm.experimental.deoptimize.isVoid(i32 -26) ["deopt"(i32 %next, i32 %live)]
+  call void (...) @llvm.experimental.deoptimize.isVoid(i32 -26) ["deopt"(i64 1, i32 18, i32 18, i64 12, ptr addrspace(1) %a, i64 4294967306, i32 %next, i64 8589934602, i32 %live)]
   ret void
 exit:
   ret void

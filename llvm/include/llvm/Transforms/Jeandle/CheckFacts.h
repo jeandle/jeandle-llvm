@@ -50,6 +50,12 @@ struct CheckProof {
 const char *checkProofReasonName(CheckProofReason Reason);
 
 // Read-only queries. No state or cached evidence survives a query or mutation.
+// Bound the operand paths explored by ValueTracking, including repeated
+// visits to the same definition through different PHI predecessors.
+bool isCheckValueDefined(Value *V, AssumptionCache *AC = nullptr,
+                         Instruction *Point = nullptr,
+                         DominatorTree *DT = nullptr,
+                         unsigned *Budget = nullptr);
 Value *matchOopConversion(Value *V);
 // Reuse the compilation's encoding mode across queries in one function.
 // Each proof still uses its own program point and traversal budget.

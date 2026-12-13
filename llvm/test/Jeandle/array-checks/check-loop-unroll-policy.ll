@@ -45,7 +45,55 @@ loop:
 latch:
   %next = add i32 %i, 1
   %more = icmp ult i32 %next, %n
-  br i1 %more, label %loop, label %exit, !prof !2
+  br i1 %more, label %loop, label %exit, !prof !5
+exit:
+  %result = phi i32 [ 0, %entry ], [ %added, %latch ]
+  ret i32 %result
+}
+
+define i32 @checked_short(ptr %a, i32 %length, i32 %n) {
+; CHECK-LABEL: define i32 @checked_short(
+; CHECK: !llvm.loop ![[CHECKED:[0-9]+]]
+entry:
+  %positive = icmp sgt i32 %n, 0
+  br i1 %positive, label %loop, label %exit
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %sum = phi i32 [ 0, %entry ], [ %added, %latch ]
+  %v = load i32, ptr %a, align 4, !jeandle.array.access !0
+  %added = add i32 %sum, %v
+  %ok = icmp ult i32 %i, %length
+  br i1 %ok, label %latch, label %fail
+fail:
+  ret i32 -1
+latch:
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit, !prof !5
+exit:
+  %result = phi i32 [ 0, %entry ], [ %added, %latch ]
+  ret i32 %result
+}
+
+define i32 @checked_long(ptr %a, i32 %length, i32 %n) {
+; CHECK-LABEL: define i32 @checked_long(
+; CHECK-NOT: !llvm.loop
+entry:
+  %positive = icmp sgt i32 %n, 0
+  br i1 %positive, label %loop, label %exit
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %sum = phi i32 [ 0, %entry ], [ %added, %latch ]
+  %v = load i32, ptr %a, align 4, !jeandle.array.access !0
+  %added = add i32 %sum, %v
+  %ok = icmp ult i32 %i, %length
+  br i1 %ok, label %latch, label %fail
+fail:
+  ret i32 -1
+latch:
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit, !prof !6
 exit:
   %result = phi i32 [ 0, %entry ], [ %added, %latch ]
   ret i32 %result
@@ -210,6 +258,7 @@ exit:
 
 ; CHECK: ![[SHORT]] = distinct !{![[SHORT]], ![[DISABLE:[0-9]+]]}
 ; CHECK: ![[DISABLE]] = !{!"llvm.loop.unroll.runtime.disable"}
+; CHECK: ![[CHECKED]] = distinct !{![[CHECKED]], ![[DISABLE]]}
 ; CHECK: ![[WALK]] = distinct !{![[WALK]], ![[COUNT:[0-9]+]]}
 ; CHECK: ![[COUNT]] = !{!"llvm.loop.unroll.count", i32 2}
 ; CHECK: ![[EXPLICIT]] = distinct !{![[EXPLICIT]], ![[USER:[0-9]+]]}
@@ -222,3 +271,5 @@ exit:
 !3 = distinct !{!3, !4}
 !4 = !{!"llvm.loop.unroll.count", i32 8}
 !java-method-compilation = !{}
+!5 = !{!"branch_weights", i32 13, i32 1}
+!6 = !{!"branch_weights", i32 16, i32 1}

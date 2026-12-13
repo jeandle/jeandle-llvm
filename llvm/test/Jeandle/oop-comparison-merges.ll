@@ -2,6 +2,17 @@
 ; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!2}/' %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefixes=COMMON,BASE
 ; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!3}/' %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefixes=COMMON,ZERO
 ; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!1, !2}/' %s | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefixes=COMMON,ZERO
+; RUN: sed 's/^!java-method-compilation = !{!1}/!java-method-compilation = !{!2}/' %s | opt -passes='function(print<assumptions>),jeandle-oop-comparisons,function(print<assumptions>)' -verify-each -disable-output 2>&1 | FileCheck %s --check-prefix=CACHE
+
+; The second dump must include the new nonnull bundles for retained decodes.
+; CACHE-COUNT-2: Cached assumptions for function: walk_rotated
+; CACHE-NEXT: i1 true
+; CACHE-NEXT: Cached assumptions for function: walk_mined
+; CACHE-NEXT: i1 true
+; CACHE: Cached assumptions for function: nested_restored
+; CACHE-NEXT: Cached assumptions for function: nested_kept
+; CACHE-NEXT: i1 true
+; CACHE-NEXT: Cached assumptions for function: nested_blocks
 
 ; References merged from decoded values keep the narrow representation across
 ; the merge when that takes a decode away. The decode of the merged reference

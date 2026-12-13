@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/OopComparisons.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
@@ -832,7 +833,7 @@ public:
     return false;
   }
 
-  bool run() {
+  bool run(AssumptionCache *AC) {
     bool Changed = false;
     // Merges come first: their comparisons become candidates once they read
     // a decode.
@@ -921,10 +922,15 @@ public:
     for (ICmpInst *Cmp : Cmps)
       Changed |= fold(*Cmp);
     retireLeftovers();
-    // A decode that left afterwards needs no fact.
-    for (Merge &M : Merges)
-      if (M.Assume && Retired.count(M.Decode))
+    // Publish facts only for decodes that survived the final folds.
+    for (Merge &M : Merges) {
+      if (!M.Assume)
+        continue;
+      if (Retired.count(M.Decode))
         M.Assume->eraseFromParent();
+      else if (AC)
+        AC->registerAssumption(cast<AssumeInst>(M.Assume));
+    }
     return Changed;
   }
 };
@@ -946,7 +952,7 @@ PreservedAnalyses OopComparisons::run(Module &M, ModuleAnalysisManager &MAM) {
       continue;
     OopComparisonFolder Folder(F, FAM.getResult<DominatorTreeAnalysis>(F),
                                FAM.getResult<LoopAnalysis>(F), ZeroBased);
-    if (!Folder.run())
+    if (!Folder.run(FAM.getCachedResult<AssumptionAnalysis>(F)))
       continue;
     // The control flow is untouched, so the CFG analyses remain valid.
     PreservedAnalyses PA;

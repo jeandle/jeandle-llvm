@@ -32,12 +32,14 @@
 
 namespace llvm {
 
+class AssumptionCache;
 class LoopInfo;
 class BatchAAResults;
 
-/// Give loop-local alias scopes fresh identities in a cloned region.
-/// Declarations outside the clone continue to describe the original scopes.
-void remapClonedLoopScopes(ArrayRef<BasicBlock *> Blocks, StringRef Suffix);
+/// After operand remapping, register cloned assumptions and give loop-local
+/// alias scopes fresh identities. Scopes declared outside the clone are shared.
+void finalizeClonedLoop(ArrayRef<BasicBlock *> Blocks, StringRef Suffix,
+                        AssumptionCache &AC);
 
 /// Profitability query for bounded element expansion. Local allocations and
 /// oop-handle loads can expose scalar replacement or stable-content folding;

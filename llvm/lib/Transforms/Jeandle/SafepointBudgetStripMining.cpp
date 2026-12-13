@@ -11,6 +11,7 @@
 #include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
@@ -231,7 +232,8 @@ planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
 }
 
 void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
-                           LoopInfo &LI, DominatorTree &DT) {
+                           LoopInfo &LI, DominatorTree &DT,
+                           AssumptionCache &AC) {
   Loop &L = *Plan.Source;
   BasicBlock *Header = L.getHeader();
   BasicBlock *Latch = L.getLoopLatch();
@@ -260,7 +262,7 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
   cloneLoopWithPreheader(Header, Outer, &L, VMap, ".fast", &LI, &DT,
                          ClonedBlocks);
   remapInstructionsInBlocks(ClonedBlocks, VMap);
-  remapClonedLoopScopes(ClonedBlocks, "fast");
+  finalizeClonedLoop(ClonedBlocks, "fast", AC);
   auto Mapped = [&](Value *V) -> Value * {
     auto It = VMap.find(V);
     return It == VMap.end() ? V : static_cast<Value *>(It->second);
@@ -399,7 +401,8 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
     if (Poll) {
       wrapLoop(*Candidate, *Poll, Budget);
     } else {
-      clonePollingIteration(*ClonePlan, Budget, LI, DT);
+      clonePollingIteration(*ClonePlan, Budget, LI, DT,
+                            AM.getResult<AssumptionAnalysis>(F));
       ClonedInstructions += ClonePlan->Instructions;
       F.setMetadata(
           CloneCostMetadata,
