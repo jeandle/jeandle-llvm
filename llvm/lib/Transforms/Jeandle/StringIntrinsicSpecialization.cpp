@@ -180,7 +180,9 @@ public:
 
 bool specialize(CallBase &CB, bool PreserveScalarConversions) {
   auto Op = decodeStringIntrinsic(CB);
-  if (!Op || !Op->canElideBundles(CB) ||
+  // Bundles may carry independent frame-state obligations. Keep such calls
+  // for the existing lowering/materialization machinery.
+  if (!Op || CB.hasOperandBundles() ||
       (isa<CallInst>(CB) && cast<CallInst>(CB).isMustTailCall()))
     return false;
   auto N = [&](unsigned I) { return stringConstantInt(CB.getArgOperand(I)); };
@@ -276,10 +278,11 @@ StringIntrinsicSpecialization::run(Function &F, FunctionAnalysisManager &FAM) {
       }
   for (Instruction &I : instructions(F)) {
     auto *CB = dyn_cast<CallBase>(&I);
-    if (!CB || (isa<CallInst>(CB) && cast<CallInst>(CB)->isMustTailCall()))
+    if (!CB || CB->hasOperandBundles() ||
+        (isa<CallInst>(CB) && cast<CallInst>(CB)->isMustTailCall()))
       continue;
     auto Op = decodeStringIntrinsic(*CB);
-    if (!Op || !Op->canElideBundles(*CB))
+    if (!Op)
       continue;
     Plan P{CB, false, {}};
     for (unsigned Arg = 0; Arg != CB->arg_size(); ++Arg) {

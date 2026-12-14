@@ -128,7 +128,7 @@ exit: ret void
 ;--- unrolled.ll
 ; With an unknown base, the merged IV start obscures SCEV's constant maximum.
 ; Both incoming edges must supply the same remainder-adjusted start.
-define void @unrolled(i64 %base, i64 %n, ptr %out) "java-method" {
+define void @unrolled(i64 noundef %base, i64 noundef %n, ptr %out) "java-method" {
 entry:
   %chunk = and i64 %n, 511
   %end = add i64 %base, %chunk

@@ -755,9 +755,9 @@ buildStripMinePlan(Loop *L, FunctionAnalysisManager &AM,
                    SafepointStripMiningMode Mode, unsigned CloneBudget) {
   auto &SE = A.SE;
   auto &DT = A.DT;
-  if (!L->isInnermost() || A.hasBatchedIntrinsic(*L)) {
+  if (!L->isInnermost()) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                      << ": not innermost or has batched intrinsic\n");
+                      << ": not innermost\n");
     return std::nullopt;
   }
   ICmpInst *Cmp = L->getLatchCmpInst();
@@ -1047,8 +1047,7 @@ std::optional<LoopLimitPlan> planLoopLimit(Loop &L,
                                            jeandle::SafepointLoopAnalysis &A,
                                            FunctionAnalysisManager &AM,
                                            unsigned CloneBudget) {
-  if (!L.isInnermost() || A.hasBatchedIntrinsic(L) || !L.isLoopSimplifyForm() ||
-      !L.isLCSSAForm(A.DT) ||
+  if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
       L.getLoopLatch()->getTerminator()->getMetadata(InclusiveSlowPathMD))
     return std::nullopt;
   auto *Cmp = L.getLatchCmpInst();

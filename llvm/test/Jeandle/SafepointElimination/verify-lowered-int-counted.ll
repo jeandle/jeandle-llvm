@@ -107,3 +107,37 @@ exit: ret void
 !0 = distinct !{!0, !1}
 !1 = !{!"jeandle.int.counted", i32 1}
 !java-method-compilation = !{}
+
+; Unrolled by two with a separate exit for every lane. The length can
+; be odd. Removing the first exit would make those targets unreachable.
+; CHECK-NOT: in function 'both_lanes'
+; CHECK: in function 'skips_odd'
+define void @both_lanes(i32 noundef range(i32 1, 1000) %length, ptr %out) "java-method" {
+entry:
+  %end = zext nneg i32 %length to i64
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  store volatile i64 %i, ptr %out
+  %odd = or disjoint i64 %i, 1
+  %first = icmp eq i64 %odd, %end
+  br i1 %first, label %exit, label %latch
+latch:
+  %next = add nuw nsw i64 %i, 2
+  %done = icmp eq i64 %next, %end
+  br i1 %done, label %exit, label %loop, !llvm.loop !0
+exit: ret void
+}
+
+define void @skips_odd(i32 noundef range(i32 1, 1000) %length, ptr %out) "java-method" {
+entry:
+  %end = zext nneg i32 %length to i64
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  store volatile i64 %i, ptr %out
+  %next = add nuw nsw i64 %i, 2
+  %done = icmp eq i64 %next, %end
+  br i1 %done, label %exit, label %loop, !llvm.loop !0
+exit: ret void
+}

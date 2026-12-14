@@ -38,8 +38,6 @@ class LazyValueInfo;
 
 namespace jeandle {
 
-inline constexpr char BatchedIntrinsicLoop[] = "jeandle.batched.intrinsic.loop";
-
 bool isSafepointPoll(const Instruction &I);
 // Return the poll-word load only when the armed edge services requests.
 const LoadInst *getLoweredSafepointPoll(const BasicBlock &BB);
@@ -102,8 +100,8 @@ class SafepointLoopAnalysis {
   DenseMap<Loop *, bool> EmptyCache;
   DenseMap<Loop *, uint64_t> NestWorkCache;
   RequiredPolls PendingPolls;
-  std::optional<SmallPtrSet<Loop *, 4>> BatchedIntrinsicLoops;
   LazyValueInfo *LoweredLVI;
+  bool isNativeIntrinsicLoop(const Loop &L) const;
   uint64_t getBoundedNestWork(Loop &L);
   Coverage &getCoverage(Loop &L);
 
@@ -120,8 +118,8 @@ public:
   bool hasCoverage(Loop &L, bool CallsOnly = false);
   // Numerical exemptions and all-path coverage use the current loop shape.
   bool isExempt(Loop &L);
-  // The intrinsic may consume a whole batch before its first optional poll.
-  bool hasBatchedIntrinsic(Loop &L);
+  // After lowering, native scans do not add a Java nesting level.
+  bool isInnermostJavaLoop(Loop &L) const;
   bool hasIntCountedSource(Loop &L) const {
     return !getLoopStripMiningIter() && !LoweredLVI &&
            ShortLoopCache.lookup(&L);
@@ -168,7 +166,10 @@ bool isMarkedStripMinedInner(Loop &L);
 // Zero means the loop has no applicable batch bound.
 uint64_t getBatchTripCountLimit(Loop &L);
 
-// Prove the current counted-clamp bound independently of poll placement.
+// A count or base used by separate tests must not vary between uses.
+bool hasStableBatchBase(Value *Base, SafepointWorkBudget &Work);
+
+// Prove the current counted-clamp bound for an innermost Java loop.
 bool hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
                               SafepointWorkBudget &Work, uint64_t Limit);
 

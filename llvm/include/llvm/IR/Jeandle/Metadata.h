@@ -56,6 +56,10 @@ public:
 
   // Maximum iterations of the bounded inner loop of a Java long counted loop.
   static constexpr const char *LongCountedInner = "jeandle.long.counted.inner";
+  // A terminating loop explicitly marked by a native intrinsic template.
+  static constexpr const char *NativeIntrinsicLoop =
+      "jeandle.native.intrinsic.loop";
+
   static constexpr const char *LeafIntrinsicLoop =
       "jeandle.leaf.intrinsic.loop";
 

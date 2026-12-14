@@ -19,6 +19,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -113,6 +114,34 @@ static void reportOopInlineFailure(Function &Caller, Function &Callee,
     Caller.getContext().emitError(Message);
 }
 
+// SimplifyCFG may merge an unmarked Java backedge with a native scan's
+// exit and leave the scan's loop ID on the caller after full unrolling.
+// Give Java latches their own nonempty ID before inlining. Preserve any
+// existing directives, even on loops with differently annotated latches.
+static bool preserveJavaLoopIDs(Function &F, LoopInfo &LI) {
+  LLVMContext &C = F.getContext();
+  auto *Java = MDNode::get(
+      C, {MDString::get(C, jeandle::Metadata::NativeIntrinsicLoop),
+          ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), 0))});
+  bool Changed = false;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    MDNode *ID = nullptr;
+    SmallVector<BasicBlock *, 4> Latches;
+    L->getLoopLatches(Latches);
+    for (BasicBlock *BB : Latches) {
+      Instruction *Br = BB->getTerminator();
+      MDNode *Old = Br->getMetadata(LLVMContext::MD_loop);
+      if (Old && Old->getNumOperands() > 1)
+        continue;
+      if (!ID)
+        ID = makePostTransformationMetadata(C, nullptr, {}, {Java});
+      Br->setMetadata(LLVMContext::MD_loop, ID);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 static bool
 runImpl(Module &M, int Phase, std::string *Diagnostic,
         FunctionAnalysisManager *FAM,
@@ -149,6 +178,11 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
       Changed = true;
     }
     Calls.clear();
+
+    if (FAM && jeandle::shouldVerifyLoweredSafepoints())
+      for (Function &F : M)
+        if (jeandle::isRootJavaMethodFunction(F))
+          Changed |= preserveJavaLoopIDs(F, FAM->getResult<LoopAnalysis>(F));
   }
 
   auto shouldInline = [Phase](const Function &F) -> bool {

@@ -62,7 +62,7 @@ declare void @jeandle.string_inflate(ptr addrspace(1), i32, ptr addrspace(1), i3
 ; CHECK-NOT: call
 ; CHECK: ret i32
  define i32 @substring(ptr addrspace(1) %a, ptr addrspace(1) %b) {
- %r = call i32 @jeandle.string_indexof(ptr addrspace(1) %a, i32 4, ptr addrspace(1) %b, i32 2, i32 1, i32 1) [ "deopt"(ptr addrspace(1) %a, ptr addrspace(1) %b) ]
+ %r = call i32 @jeandle.string_indexof(ptr addrspace(1) %a, i32 4, ptr addrspace(1) %b, i32 2, i32 1, i32 1)
  ret i32 %r
 }
 
@@ -136,4 +136,12 @@ unwind:
  %lp = landingpad i64 cleanup
  call void @caught()
  resume i64 %lp
+}
+
+; A search that carries frame state cannot be replaced by scalar loads.
+; CHECK-LABEL: @search_with_state(
+; CHECK: call i32 @jeandle.string_indexof_char({{.*}}) [ "deopt"(i32 42) ]
+define i32 @search_with_state(ptr addrspace(1) %a, i32 %ch) {
+  %r = call i32 @jeandle.string_indexof_char(ptr addrspace(1) %a, i32 %ch, i32 3, i32 5, i1 true) [ "deopt"(i32 42) ]
+  ret i32 %r
 }

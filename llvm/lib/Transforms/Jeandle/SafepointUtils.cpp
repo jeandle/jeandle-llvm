@@ -433,8 +433,8 @@ static bool isProgressFrom(Value *V, Value *Base, bool Signed, bool Increasing,
 // The limit and the prologue must observe the same batch base. Follow
 // loop-carried integer arithmetic through LCSSA PHIs, checking every seed.
 // Poison propagates to the branch, whereas undef can vary between uses.
-static bool hasStableBatchBase(Value *Base,
-                               jeandle::SafepointWorkBudget &Work) {
+bool llvm::jeandle::hasStableBatchBase(Value *Base,
+                                       jeandle::SafepointWorkBudget &Work) {
   SmallVector<Value *, 8> Pending{Base};
   SmallPtrSet<Value *, 16> Seen;
   while (!Pending.empty()) {
@@ -448,6 +448,11 @@ static bool hasStableBatchBase(Value *Base,
       if (!Work.spend(I->getNumOperands()))
         return false;
       append_range(Pending, I->operands());
+    } else if (auto *MinMax = dyn_cast<MinMaxIntrinsic>(V)) {
+      if (!Work.spend(2))
+        return false;
+      Pending.push_back(MinMax->getArgOperand(0));
+      Pending.push_back(MinMax->getArgOperand(1));
     } else if (!isGuaranteedNotToBeUndef(V)) {
       return false;
     }
@@ -509,7 +514,7 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
                           m_c_UMin(m_Intrinsic<Intrinsic::uadd_sat>(
                                        m_Value(Base), m_Value(Distance)),
                                    m_Value()))) {
-    if (!hasStableBatchBase(Base, Work))
+    if (!jeandle::hasStableBatchBase(Base, Work))
       return nullptr;
     if (Ext) {
       if (match(Start, m_ZExt(m_Specific(Base))))
@@ -564,7 +569,7 @@ bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
                                              DominatorTree &DT,
                                              SafepointWorkBudget &Work,
                                              uint64_t TripLimit) {
-  if (!TripLimit || !L.isInnermost() || !Work.spend(L.getNumBlocks()))
+  if (!TripLimit || !Work.spend(L.getNumBlocks()))
     return false;
   BasicBlock *Latch = L.getLoopLatch();
   BasicBlock *Preheader = L.getLoopPredecessor();
@@ -834,6 +839,18 @@ static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
 
   auto Trips = [&](Value *Count) -> uint64_t {
     ConstantRange R = LVI.getConstantRangeOnEdge(Count, Pred, L.getHeader());
+    // The entry comparison may guard the original index before widening.
+    if (auto *Ext = dyn_cast<ZExtInst>(Count)) {
+      auto Narrow =
+          LVI.getConstantRangeOnEdge(Ext->getOperand(0), Pred, L.getHeader());
+      R = R.intersectWith(Narrow.zeroExtend(R.getBitWidth()));
+    }
+    // InstCombine can remove high mask bits known zero on this edge.
+    if (Count == Source && Bits != -Stride) {
+      APInt Mask = Bits | (Stride - 1);
+      if (!Mask.isMask() || R.getUnsignedMax().ugt(Mask))
+        return 0;
+    }
     // The zero-trip guard can be outside a containing loop, with the
     // unroll threshold on the local entry edge. Both facts constrain Count.
     if (R.contains(APInt::getZero(R.getBitWidth())) &&
@@ -863,9 +880,8 @@ static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
     APInt Trips = End.udiv(Stride);
     return Trips.getActiveBits() <= 64 ? Trips.getZExtValue() : 0;
   };
-  if (Bits == -Stride)
-    if (uint64_t N = Trips(Source))
-      return N;
+  if (uint64_t N = Trips(Source))
+    return N;
   // InstCombine distributes successive masks onto the same source. A
   // guarded count that retains the same high bits rounds down to Limit.
   for (User *U : Source->users()) {
@@ -881,6 +897,27 @@ static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
         return N;
   }
   return 0;
+}
+
+// Native scans are part of a single leaf operation. Only the post-lowering
+// verifier sees them. They neither service a request nor multiply the Java
+// trip count used to decide whether a caller needs a backedge poll.
+bool jeandle::SafepointLoopAnalysis::isNativeIntrinsicLoop(
+    const Loop &L) const {
+  if (!LoweredLVI ||
+      getIntLoopAttribute(&L, jeandle::Metadata::NativeIntrinsicLoop) != 1)
+    return false;
+  // An exit from a nested scan may also be a backedge of its caller.
+  // Its loop annotation belongs to the innermost loop owning that branch.
+  return llvm::all_of(predecessors(L.getHeader()), [&](const BasicBlock *BB) {
+    return !L.contains(BB) || LI.getLoopFor(BB) == &L;
+  });
+}
+
+bool jeandle::SafepointLoopAnalysis::isInnermostJavaLoop(Loop &L) const {
+  return llvm::all_of(L.getSubLoops(), [&](const Loop *Child) {
+    return isNativeIntrinsicLoop(*Child);
+  });
 }
 
 // In a reducible nest a parent iteration can enter each direct child at
@@ -901,6 +938,8 @@ uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
   if (Trips && Trips <= Budget) {
     uint64_t PerIteration = 1;
     for (Loop *Child : L.getSubLoops()) {
+      if (isNativeIntrinsicLoop(*Child))
+        continue;
       uint64_t ChildWork = getBoundedNestWork(*Child);
       if (!ChildWork || ChildWork > Budget / Trips - PerIteration) {
         PerIteration = 0;
@@ -1149,46 +1188,10 @@ static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
   return false;
 }
 
-// String JavaOps are expanded after loop poll elimination. A successful
-// first batch can use the entire interval without polling, even for a
-// comparison whose remaining batches always poll. Do not multiply that
-// work by the enclosing Java trip count. Visit only direct users in this
-// function, once per analysis, including enclosing loops of nested calls.
-bool jeandle::SafepointLoopAnalysis::hasBatchedIntrinsic(Loop &L) {
-  if (findOptionMDForLoop(&L, BatchedIntrinsicLoop))
-    return true;
-  if (!BatchedIntrinsicLoops) {
-    BatchedIntrinsicLoops.emplace();
-    Function *F = L.getHeader()->getParent();
-    for (StringRef Name :
-         {"jeandle.string_equals", "jeandle.string_compare",
-          "jeandle.string_indexof", "jeandle.string_indexof_char"}) {
-      Function *Op = F->getParent()->getFunction(Name);
-      if (!Op)
-        continue;
-      for (User *U : Op->users()) {
-        if (!Work.spend(1))
-          return true;
-        auto *CB = dyn_cast<CallBase>(U);
-        if (!CB || CB->getCaller() != F || CB->getCalledFunction() != Op)
-          continue;
-        for (Loop *P = LI.getLoopFor(CB->getParent()); P;
-             P = P->getParentLoop()) {
-          if (!BatchedIntrinsicLoops->insert(P).second)
-            break;
-          if (!Work.spend(1))
-            return true;
-        }
-      }
-    }
-  }
-  return Work.exhausted() || BatchedIntrinsicLoops->contains(&L);
-}
-
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
-  if (hasBatchedIntrinsic(L))
-    return false;
-  if (isMarkedStripMinedInner(L) &&
+  if (isNativeIntrinsicLoop(L))
+    return true;
+  if (isMarkedStripMinedInner(L) && isInnermostJavaLoop(L) &&
       hasBoundedBatchTripCount(L, SE, DT, Work, getBatchTripCountLimit(L)))
     return true;
   if (!getLoopStripMiningIter()) {
@@ -1197,7 +1200,7 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
       return false;
     // A counted leaf can run without a fixed interval. For a nest, also
     // bound the total header visits so the individual limits cannot multiply.
-    if (!L.isInnermost() && !getBoundedNestWork(L))
+    if (!isInnermostJavaLoop(L) && !getBoundedNestWork(L))
       return false;
     auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
     if (Inserted && checkLoop(L)) {
@@ -1205,11 +1208,12 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
       It->second =
           isIntCountedLoop(L, *this, LoweredLVI != nullptr, LoweredInt) ||
           (LoweredInt &&
-           getAlignedPrefixTrips(L, *LoweredLVI, *this, UINT32_MAX));
+           (loopWithinPollBudget(L, SE) ||
+            getAlignedPrefixTrips(L, *LoweredLVI, *this, UINT32_MAX)));
     }
     return It->second;
   }
-  if (!L.isInnermost())
+  if (!isInnermostJavaLoop(L))
     return getBoundedNestWork(L) != 0;
   auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
   if (Inserted && checkLoop(L))

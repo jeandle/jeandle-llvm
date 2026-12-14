@@ -8244,7 +8244,7 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
   using namespace jeandle;
   using namespace jeandle::pea;
   auto Op = decodeStringIntrinsic(*CB);
-  if (!Op || !Op->canElideBundles(*CB))
+  if (!Op || CB->hasOperandBundles())
     return false;
   auto A = [&](unsigned I) { return CB->getArgOperand(I); };
   auto N = [&](unsigned I) {

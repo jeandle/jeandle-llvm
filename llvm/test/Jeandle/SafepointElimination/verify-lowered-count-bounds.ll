@@ -3,7 +3,7 @@
 ; RUN: sed 's/%end.wide = sext i32 %limit to i64/%end.wide = add i64 %wide, 0/' %t/clamp.ll > %t/wrap.ll
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/wrap.ll 2>&1 | FileCheck %s --check-prefix=WRAP
 ; RUN: opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/truncated.ll
-; RUN: sed -e 's/i64 %raw, ptr/i64 range(i64 4294967296, 4294967808) %raw, ptr/' -e 's/trunc nuw i64 %cap/trunc i64 %raw/' -e 's/icmp uge i64 %cap/icmp uge i64 %raw/' %t/truncated.ll > %t/high-bits.ll
+; RUN: sed -e 's/i64 noundef %raw, ptr/i64 noundef range(i64 4294967296, 4294967808) %raw, ptr/' -e 's/trunc nuw i64 %cap/trunc i64 %raw/' -e 's/icmp uge i64 %cap/icmp uge i64 %raw/' %t/truncated.ll > %t/high-bits.ll
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal %t/high-bits.ll 2>&1 | FileCheck %s --check-prefix=WIDTH
 ; RUN: not --crash opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-safepoint-max-work=146 %t/budget.ll 2>&1 | FileCheck %s --check-prefix=BUDGET
 ; RUN: opt -disable-output -passes='verify<jeandle-lowered-safepoint-coverage>' -jeandle-verify-safepoint-coverage=warn %t/budget.ll 2>&1 | FileCheck %s --check-prefix=FULL
@@ -38,7 +38,7 @@ exit: ret void
 ;--- truncated.ll
 declare i64 @llvm.smin.i64(i64, i64)
 declare i32 @llvm.umax.i32(i32, i32)
-define void @truncated(i64 %base, i64 %raw, ptr %out) "java-method" {
+define void @truncated(i64 noundef %base, i64 noundef %raw, ptr %out) "java-method" {
 entry:
   %cap = call i64 @llvm.smin.i64(i64 %raw, i64 511)
   %count = trunc nuw i64 %cap to i32

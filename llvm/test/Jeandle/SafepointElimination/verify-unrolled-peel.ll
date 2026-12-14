@@ -8,7 +8,7 @@
 ; O3 peels a single iteration for an odd batch, then compares the original
 ; source IV against 31 instead of comparing the clamped count against two.
 declare i64 @llvm.umin.i64(i64, i64)
-define void @peeled(i32 %base, ptr %out) "java-method" {
+define void @peeled(i32 noundef %base, ptr %out) "java-method" {
 entry:
   %nonempty = icmp slt i32 %base, 32
   br i1 %nonempty, label %dispatch, label %exit

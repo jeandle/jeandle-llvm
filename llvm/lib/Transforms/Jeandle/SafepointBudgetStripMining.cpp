@@ -59,9 +59,8 @@ bool hasRedirectableEdges(Loop &L) {
 CallInst *findMovablePoll(Loop &L, LoopInfo &LI, DominatorTree &DT,
                           ScalarEvolution &SE, FunctionAnalysisManager &AM,
                           jeandle::SafepointLoopAnalysis &A) {
-  if (!L.isInnermost() || A.hasBatchedIntrinsic(L) || !L.isLoopSimplifyForm() ||
-      !L.isLCSSAForm(DT) || !hasRedirectableEdges(L) ||
-      jeandle::isMarkedStripMinedInner(L) ||
+  if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(DT) ||
+      !hasRedirectableEdges(L) || jeandle::isMarkedStripMinedInner(L) ||
       jeandle::loopWithinPollBudget(L, SE) || A.hasCoverage(L, true))
     return nullptr;
 
@@ -192,8 +191,8 @@ struct PollingIterationPlan {
 std::optional<PollingIterationPlan>
 planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
                      unsigned RemainingCloneBudget) {
-  if (!L.isInnermost() || A.hasBatchedIntrinsic(L) || !L.isLoopSimplifyForm() ||
-      !L.isLCSSAForm(A.DT) || !hasRedirectableEdges(L) || !L.isSafeToClone() ||
+  if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
+      !hasRedirectableEdges(L) || !L.isSafeToClone() ||
       jeandle::isMarkedStripMinedInner(L) || A.isExempt(L) ||
       A.hasCoverage(L, true) || !A.hasCoverage(L) || A.isEmptyLoopCandidate(L))
     return std::nullopt;
