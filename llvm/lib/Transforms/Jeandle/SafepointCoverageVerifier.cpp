@@ -331,6 +331,77 @@ bool excludesBatchValue(Value *Base, const APInt &Bad, Instruction *At,
   });
 }
 
+// O3 folds a decreasing clamp with a nonnegative endpoint B to
+// usub.sat(base, cap + B) + B. Its distance is at most cap, including
+// when subtraction saturates. A signed countdown past zero can instead
+// use base + ~umin(base, cap - 1).
+static bool hasDecreasingBatch(Loop &L, jeandle::SafepointLoopAnalysis &A,
+                               LazyValueInfo &LVI, uint64_t Budget) {
+  auto *Pred = L.getLoopPredecessor();
+  auto *Cmp = L.getLatchCmpInst();
+  if (!Pred || !Cmp)
+    return false;
+  auto *Br = cast<BranchInst>(L.getLoopLatch()->getTerminator());
+  if (Br->getSuccessor(0) == Br->getSuccessor(1))
+    return false;
+  auto P = Br->getSuccessor(0) == L.getHeader() ? Cmp->getPredicate()
+                                                : Cmp->getInversePredicate();
+  Value *Next = Cmp->getOperand(0), *Limit = Cmp->getOperand(1), *Counter;
+  const APInt *Step;
+  if ((P != ICmpInst::ICMP_SGT && P != ICmpInst::ICMP_UGT) ||
+      !L.isLoopInvariant(Limit) ||
+      !match(Next, m_Add(m_Value(Counter), m_APInt(Step))) ||
+      !Step->isNegative() || Step->isMinSignedValue())
+    return false;
+  auto *IV = dyn_cast<PHINode>(Counter);
+  if (!IV || IV->getParent() != L.getHeader() ||
+      IV->getIncomingValueForBlock(L.getLoopLatch()) != Next)
+    return false;
+  Value *Base = IV->getIncomingValueForBlock(Pred);
+  if (!jeandle::hasStableBatchBase(Base, A.Work))
+    return false;
+  bool Signed = P == ICmpInst::ICMP_SGT || Cmp->hasSameSign();
+  if (Signed) {
+    if (!cast<BinaryOperator>(Next)->hasNoSignedWrap())
+      return false;
+  } else if (!Step->isAllOnes() ||
+             !excludesBatchValue(Base, APInt::getZero(Step->getBitWidth()), Cmp,
+                                 A.SE, LVI, A.Work)) {
+    return false;
+  }
+  unsigned Width = Step->getBitWidth() + 64;
+  APInt Allowed = Step->abs().zext(Width) * APInt(Width, Budget);
+  const APInt *Cap;
+  if (Signed &&
+      match(Limit, m_c_NSWAdd(m_Specific(Base),
+                              m_Not(m_c_UMin(m_Specific(Base), m_APInt(Cap))))))
+    return Cap->zext(Width).ult(Allowed);
+
+  const APInt *Bias;
+  Value *Sat;
+  bool Offset = match(Limit, m_Add(m_Value(Sat), m_APInt(Bias)));
+  if (!match(Offset ? Sat : Limit, m_Intrinsic<Intrinsic::usub_sat>(
+                                       m_Specific(Base), m_APInt(Cap))) ||
+      Cap->isNegative() || (Offset && Bias->ugt(*Cap)))
+    return false;
+  return (Offset ? *Cap - *Bias : *Cap).zext(Width).ule(Allowed);
+}
+
+// A trunc nuw excludes negative values of its source on defined executions.
+// SCEV sometimes only retains the signed upper bound of a clamped distance.
+static APInt getChunkUpperBound(Value *Chunk, ScalarEvolution &SE) {
+  Value *V = Chunk;
+  bool AtLeastOne = match(Chunk, m_c_UMax(m_Value(V), m_One()));
+  auto Max = SE.getUnsignedRangeMax(SE.getSCEV(Chunk));
+  if (auto *T = dyn_cast<TruncInst>(AtLeastOne ? V : Chunk);
+      T && T->hasNoUnsignedWrap()) {
+    auto Wide = SE.getSignedRangeMax(SE.getSCEV(T->getOperand(0)));
+    if (Wide.isIntN(Max.getBitWidth()))
+      Max = APIntOps::umin(Max, Wide.trunc(Max.getBitWidth()));
+  }
+  return AtLeastOne && Max.isZero() ? Max + 1 : Max;
+}
+
 // O3 widens the array index but can leave the batch limit and the latch
 // test in i32. A unit step cannot cross INT_MAX on the first update or
 // after a successful signed less-than test.
@@ -348,23 +419,57 @@ bool hasWidenedBatch(Loop &L, jeandle::SafepointLoopAnalysis &A,
   Value *Index = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
   if (P == ICmpInst::ICMP_SGT)
     std::swap(Index, Limit);
-  else if (P != ICmpInst::ICMP_SLT)
+  else if (P != ICmpInst::ICMP_SLT && P != ICmpInst::ICMP_ULT)
     return false;
-  Value *Next, *Counter, *Base, *Chunk;
-  if (!Index->getType()->isIntegerTy(32) ||
-      !match(Index, m_Trunc(m_Value(Next))) ||
-      !match(Next, m_Add(m_Value(Counter), m_One())))
+  Value *Next, *Counter, *Base, *Chunk, *Sum;
+  bool Widened = match(Limit, m_ZExt(m_Value(Sum)));
+  if (Widened)
+    Next = Index;
+  else if (P == ICmpInst::ICMP_ULT || !Index->getType()->isIntegerTy(32) ||
+           !match(Index, m_Trunc(m_Value(Next))))
+    return false;
+  const APInt *Step;
+  if (!match(Next, m_Add(m_Value(Counter), m_APInt(Step))) ||
+      !Step->isStrictlyPositive() || !Step->isSignedIntN(32))
     return false;
   auto *IV = dyn_cast<PHINode>(Counter);
   if (!IV || IV->getParent() != L.getHeader() ||
       IV->getIncomingValueForBlock(L.getLoopLatch()) != Next ||
       !match(IV->getIncomingValueForBlock(Pred), m_ZExt(m_Value(Base))) ||
-      !match(Limit, m_c_NSWAdd(m_Specific(Base), m_Value(Chunk))) ||
-      !L.isLoopInvariant(Limit))
+      !Base->getType()->isIntegerTy(32) || !L.isLoopInvariant(Limit) ||
+      !match(Widened ? Sum : Limit,
+             m_c_NSWAdd(m_Specific(Base), m_Value(Chunk))) ||
+      !jeandle::hasStableBatchBase(Base, A.Work))
     return false;
-  if (!jeandle::hasStableBatchBase(Base, A.Work) ||
-      !A.SE.getUnsignedRangeMax(A.SE.getSCEV(Chunk)).ule(Budget))
+  APInt Allowed = Step->zext(Step->getBitWidth() + 64) *
+                  APInt(Step->getBitWidth() + 64, Budget);
+  if (getChunkUpperBound(Chunk, A.SE).zext(Allowed.getBitWidth()).ugt(Allowed))
     return false;
+  if (Widened)
+    return cast<BinaryOperator>(Next)->hasNoUnsignedWrap() &&
+           cast<BinaryOperator>(Sum)->hasNoUnsignedWrap();
+  if (!Step->isOne()) {
+    auto Last = APInt::getSignedMaxValue(32) - Step->trunc(32);
+    if (A.SE.getSignedRangeMax(A.SE.getSCEV(Base)).sle(Last) &&
+        A.SE.getSignedRangeMax(A.SE.getSCEV(Limit)).sle(Last + 1))
+      return true;
+    // A single-exit widened loop with a nonnegative start and limit cannot
+    // cross INT_MAX on a defined execution. All subsequent truncations
+    // would be negative until trunc nuw produced poison at the latch.
+    auto *Init = dyn_cast<ZExtInst>(IV->getIncomingValueForBlock(Pred));
+    if (!Init || !Init->hasNonNeg() ||
+        !cast<TruncInst>(Index)->hasNoUnsignedWrap() ||
+        !cast<BinaryOperator>(Next)->hasNoUnsignedWrap() ||
+        getChunkUpperBound(Chunk, A.SE).ugt(INT32_MAX) || !L.isInnermost() ||
+        L.getExitingBlock() != L.getLoopLatch())
+      return false;
+    for (BasicBlock *BB : L.blocks()) {
+      if (!A.Work.spend(BB->size()) ||
+          llvm::any_of(*BB, [](Instruction &I) { return isa<CallBase>(I); }))
+        return false;
+    }
+    return true;
+  }
   if (excludesBatchValue(Base, APInt::getSignedMaxValue(32), Cmp, A.SE, LVI,
                          A.Work))
     return true;
@@ -395,6 +500,59 @@ bool isPostTestedCount(Value *Count, ScalarEvolution &SE, LazyValueInfo &LVI,
              Base,
              APInt::getSignedMaxValue(Base->getType()->getIntegerBitWidth()),
              cast<Instruction>(Count), SE, LVI, Work);
+}
+
+// An unsigned post-tested batch ends at max(min(base +sat cap, limit),
+// base + 1). On defined executions its count is in [1, cap] for cap >= 1.
+// O3 folds the short-batch test into base - end >u -step.
+static bool isUnsignedBatchGuard(ICmpInst &Test, BranchInst &Guard, Loop &L,
+                                 Value *End, ConstantInt *Step, Value *&Base,
+                                 ScalarEvolution &SE, LazyValueInfo &LVI,
+                                 jeandle::SafepointWorkBudget &Work,
+                                 uint64_t Budget) {
+  if (Guard.getSuccessor(0) == Guard.getSuccessor(1))
+    return false;
+  auto P = Guard.getSuccessor(0) == L.getHeader() ? Test.getPredicate()
+                                                  : Test.getInversePredicate();
+  const APInt *Threshold;
+  Value *Cap;
+  if (P != ICmpInst::ICMP_ULE ||
+      !match(Test.getOperand(1), m_APInt(Threshold)) ||
+      !APInt::isSameValue(*Threshold, -Step->getValue()) ||
+      !match(Test.getOperand(0), m_Sub(m_Value(Base), m_Specific(End))) ||
+      !jeandle::hasStableBatchBase(End, Work))
+    return false;
+  if (match(End, m_c_UMax(m_c_UMin(m_Intrinsic<Intrinsic::uadd_sat>(
+                                       m_Specific(Base), m_Value(Cap)),
+                                   m_Value()),
+                          m_NUWAdd(m_Specific(Base), m_One()))))
+    return SE.getUnsignedRangeMax(SE.getSCEV(Cap)).ule(Budget);
+
+  // Widening both ends of a signed batch preserves its distance only
+  // inside the nonnegative domain. The outer PHI starts nonnegative.
+  // Taking max with base + 1 preserves this invariant on every backedge
+  // once INT_MAX is excluded. The clamped difference reconstructs the
+  // original signed endpoint exactly or advances by at most the cap.
+  Value *Start, *Last, *Distance, *Limit;
+  const APInt *Bound;
+  if (!match(Base, m_ZExt(m_Value(Start))) ||
+      !match(End, m_ZExt(m_Value(Last))) ||
+      !Start->getType()->isIntegerTy(32) ||
+      !match(Last, m_c_SMax(m_c_Add(m_Specific(Start), m_Value(Distance)),
+                            m_Add(m_Specific(Start), m_One()))) ||
+      !match(Distance,
+             m_Trunc(m_SMin(m_Sub(m_Value(Limit), m_SExt(m_Specific(Start))),
+                            m_APInt(Bound)))) ||
+      Bound->isNegative() || Bound->ugt(Budget) ||
+      SE.getSignedRange(SE.getSCEV(Limit)).getMinSignedBits() > 32 ||
+      !excludesBatchValue(Start, APInt::getSignedMaxValue(32), &Test, SE, LVI,
+                          Work))
+    return false;
+  auto *Phi = dyn_cast<PHINode>(Start);
+  return Phi && Work.spend(Phi->getNumIncomingValues()) &&
+         llvm::all_of(Phi->incoming_values(), [&](Value *V) {
+           return V == Last || SE.isKnownNonNegative(SE.getSCEV(V));
+         });
 }
 
 // A runtime-unrolled loop can start after a separate remainder loop. Recover
@@ -457,16 +615,24 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
     auto *Ext = dyn_cast<ZExtInst>(Limit);
     auto *Sum = dyn_cast<BinaryOperator>(Ext ? Ext->getOperand(0) : Limit);
     Value *Delta = nullptr, *BatchBase = nullptr;
-    if (!LastLane && !Ext && isa<IntrinsicInst>(Limit)) {
+    bool ReverseDelta = false;
+    if (!LastLane && isa<IntrinsicInst>(Ext ? Ext->getOperand(0) : Limit)) {
       auto *Guard = dyn_cast<BranchInst>(Pred->getTerminator());
       auto *Test = Guard && Guard->isConditional()
                        ? dyn_cast<ICmpInst>(Guard->getCondition())
                        : nullptr;
-      if (!Test ||
-          !match(Test->getOperand(0), m_Add(m_Value(Delta), m_AllOnes())) ||
-          !match(Delta, m_Sub(m_Specific(Limit), m_Value(BatchBase))) ||
-          !isPostTestedCount(Delta, SE, LVI, Work, Budget))
+      if (!Test)
         continue;
+      if (isUnsignedBatchGuard(*Test, *Guard, L, Limit, Step, BatchBase, SE,
+                               LVI, Work, Budget)) {
+        ReverseDelta = true;
+        Delta = Test->getOperand(0);
+      } else if (!match(Test->getOperand(0),
+                        m_Add(m_Value(Delta), m_AllOnes())) ||
+                 !match(Delta, m_Sub(m_Specific(Limit), m_Value(BatchBase))) ||
+                 !isPostTestedCount(Delta, SE, LVI, Work, Budget)) {
+        continue;
+      }
     } else if (!Sum || Sum->getOpcode() != Instruction::Add ||
                !jeandle::hasStableBatchBase(Sum, Work) ||
                (Ext && !Sum->hasNoUnsignedWrap() &&
@@ -482,6 +648,8 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
       const SCEV *Base = InCompareType(Delta ? BatchBase : Sum->getOperand(I));
       Value *Count = Delta ? Delta : Sum->getOperand(1 - I);
       const SCEV *Chunk = InCompareType(Count);
+      if (ReverseDelta)
+        Chunk = SE.getNegativeSCEV(Chunk);
       // Match the prologue's widened umax even if O3 narrowed the final
       // chunk calculation before adding it to the outer IV.
       Value *A, *B;
@@ -509,8 +677,9 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
           LastLane ? SE.getAddExpr(Chunk, SE.getOne(Chunk->getType())) : Chunk;
       // Compute the remainder in the original type when the guard masks
       // the unextended count. SCEV may distribute the extension over umin.
-      const SCEV *Rem = SE.getURemExpr(TripCount, S);
-      if (Ext && !LastLane &&
+      const SCEV *WideRem = SE.getURemExpr(TripCount, S);
+      const SCEV *Rem = WideRem;
+      if (Ext && !Delta && !LastLane &&
           Step->getValue().isIntN(Count->getType()->getIntegerBitWidth()))
         Rem = SE.getZeroExtendExpr(
             SE.getURemExpr(SE.getSCEV(Count),
@@ -518,7 +687,8 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
             Limit->getType());
       auto *MinCount =
           ConstantInt::get(Step->getContext(), Step->getValue() - LastLane);
-      if (!SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_UGE, Chunk,
+      if (!ReverseDelta &&
+          !SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_UGE, Chunk,
                                        InCompareType(MinCount)) &&
           !hasMinimumClampedCount(Count, Limit->getType(), MinCount, Pred,
                                   L.getHeader(), LVI, SE, Work)) {
@@ -588,7 +758,10 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
               }
             }
             V = SE.getTruncateOrZeroExtend(V, Limit->getType());
-            if (V == SE.getAddExpr(Base, Rem))
+            // The prologue may form umax before or after widening. Both
+            // forms agree on the low bits used by the power-of-two step.
+            if (V == SE.getAddExpr(Base, Rem) ||
+                V == SE.getAddExpr(Base, WideRem))
               return true;
             // For a singly peeled prologue the adjustment can be a
             // constant. Query the actual remainder on this PHI edge.
@@ -616,6 +789,10 @@ bool isBoundedUnrolledLoop(Loop &L, LoopInfo &LI, ScalarEvolution &SE,
               auto *Diff = dyn_cast<SCEVConstant>(SE.getMinusSCEV(
                   SE.getTruncateOrZeroExtend(Rem, LowTy),
                   SE.getTruncateOrZeroExtend(SE.getSCEV(Tested), LowTy)));
+              if (!Diff && Rem != WideRem)
+                Diff = dyn_cast<SCEVConstant>(SE.getMinusSCEV(
+                    SE.getTruncateOrZeroExtend(WideRem, LowTy),
+                    SE.getTruncateOrZeroExtend(SE.getSCEV(Tested), LowTy)));
               if (!Diff)
                 continue;
               APInt EdgeRem =
@@ -667,6 +844,11 @@ bool hasBoundedRemainder(Loop &L, ScalarEvolution &SE, LazyValueInfo &LVI,
       !match(Phi->getIncomingValueForBlock(Pred), m_Zero()))
     return false;
 
+  // An epilogue preheader may carry an assume instead of a conditional
+  // edge. A finite SCEV bound on this exact remainder recurrence also
+  // proves that it cannot take the wraparound path through zero.
+  if (jeandle::backedgeCountProvablyLessThan(L, Budget, SE))
+    return true;
   auto *Guard = dyn_cast<BranchInst>(Pred->getTerminator());
   auto *Test = Guard && Guard->isConditional()
                    ? dyn_cast<ICmpInst>(Guard->getCondition())
@@ -756,11 +938,75 @@ bool hasLoweredIntExit(Loop &L, jeandle::SafepointLoopAnalysis &A,
   return false;
 }
 
+// Unrolling may retain a range exit for each lane and use a separate
+// unroll counter for the latch. A single equality is insufficient: every
+// residue class must exit at the same ordered, stable int-sized endpoint.
+static bool hasUnrolledRangeExit(Loop &L, jeandle::SafepointLoopAnalysis &A) {
+  auto *Pred = L.getLoopPredecessor();
+  auto *Latch = L.getLoopLatch();
+  if (!Pred || !Latch)
+    return false;
+  for (PHINode &IV : L.getHeader()->phis()) {
+    if (!A.Work.spend())
+      return false;
+    if (!IV.getType()->isIntegerTy(64))
+      continue;
+    auto Step =
+        jeandle::getConstantAddStep(IV.getIncomingValueForBlock(Latch), &IV);
+    if (!Step || !Step->isPowerOf2() || Step->isOne() || Step->ugt(64))
+      continue;
+    Value *Start = IV.getIncomingValueForBlock(Pred);
+    if (!isGuaranteedNotToBeUndef(Start, nullptr, Pred->getTerminator(), &A.DT))
+      continue;
+    DenseMap<Value *, uint64_t> Lanes;
+    for (BasicBlock *BB : L.blocks()) {
+      if (!A.Work.spend())
+        return false;
+      auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+      if (!Br || !Br->isConditional() || !A.DT.dominates(BB, Latch))
+        continue;
+      auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!Cmp || !Cmp->isEquality() ||
+          L.contains(
+              Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_NE)))
+        continue;
+      Value *Index = Cmp->getOperand(0), *End = Cmp->getOperand(1);
+      if (!L.isLoopInvariant(End))
+        continue;
+      const APInt *Offset;
+      unsigned Lane = 0;
+      if (Index != &IV) {
+        if (!match(Index, m_AddLike(m_Specific(&IV), m_APInt(Offset))) ||
+            Offset->uge(*Step))
+          continue;
+        Lane = Offset->getZExtValue();
+      }
+      uint64_t &Mask = Lanes[End];
+      Mask |= uint64_t(1) << Lane;
+      if (Mask != maskTrailingOnes<uint64_t>(Step->getZExtValue()))
+        continue;
+      auto *Limit = A.SE.getSCEV(End);
+      Value *Narrow;
+      bool Ordered =
+          A.SE.isKnownPredicate(ICmpInst::ICMP_ULE, A.SE.getSCEV(Start),
+                                Limit) ||
+          (match(Start, m_ZExt(m_Value(Narrow))) &&
+           match(End, m_ZExt(m_c_UMax(m_Specific(Narrow), m_Value()))));
+      if (Ordered && A.SE.getUnsignedRangeMax(Limit).ule(UINT32_MAX) &&
+          jeandle::hasStableBatchBase(End, A.Work))
+        return true;
+    }
+  }
+  return false;
+}
+
 bool hasBoundedLoweredLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
                            LazyValueInfo &LVI) {
   uint64_t Budget = jeandle::getBatchTripCountLimit(L);
   if (!Budget)
     return hasLoweredIntExit(L, A, LVI) ||
+           hasBoundedRemainder(L, A.SE, LVI, A.Work, UINT32_MAX) ||
+           hasUnrolledRangeExit(L, A) ||
            (getIntLoopAttribute(&L, jeandle::Metadata::LeafIntrinsicLoop) ==
                 1 &&
             jeandle::loopWithinPollBudget(L, A.SE));
@@ -768,6 +1014,7 @@ bool hasBoundedLoweredLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
       jeandle::backedgeCountProvablyLessThan(L, Budget, A.SE))
     return true;
   return hasWidenedBatch(L, A, LVI, Budget) ||
+         hasDecreasingBatch(L, A, LVI, Budget) ||
          hasBoundedRemainder(L, A.SE, LVI, A.Work, Budget) ||
          jeandle::hasBoundedBatchTripCount(L, A.SE, A.DT, A.Work, Budget) ||
          isBoundedUnrolledLoop(L, A.LI, A.SE, A.DT, LVI, A.Work, Budget);

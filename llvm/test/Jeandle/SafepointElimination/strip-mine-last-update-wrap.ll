@@ -1,4 +1,4 @@
-; RUN: opt -passes='loop-simplify,lcssa,loop(indvars),safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
+; RUN: opt -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,loop(indvars),safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
 
 ; The header recurrence never signed-wraps, but the last side-exiting update
 ; legally produces INT_MIN and stores it. Preserve that modular update.

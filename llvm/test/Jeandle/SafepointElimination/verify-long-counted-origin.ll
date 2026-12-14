@@ -28,3 +28,33 @@ exit:
 !1 = !{!"jeandle.long.counted.inner", i32 2147483645}
 
 !java-method-compilation = !{}
+
+; SIBLING-NOT: in function 'bounded'
+; SIBLING: in function 'forged_long' has an uncovered backedge
+; A valid origin still requires a fresh, finite trip bound.
+define void @bounded() "java-method" {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%next, %loop]
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 4294967295
+  br i1 %done, label %exit, label %loop, !llvm.loop !2
+exit:
+  ret void
+}
+
+define void @forged_long() "java-method" {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%next, %loop]
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 4294967296
+  br i1 %done, label %exit, label %loop, !llvm.loop !2
+exit:
+  ret void
+}
+
+!2 = distinct !{!2, !3}
+!3 = !{!"jeandle.bounded.long", i32 1}

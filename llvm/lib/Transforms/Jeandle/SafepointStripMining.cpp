@@ -92,6 +92,71 @@ struct IVInfo {
   const SCEVAddRecExpr *AR;
 };
 
+// InstCombine can move a constant latch comparison back through the
+// increment. Restore a strict comparison of the carried value, including
+// the last iteration where the old increment might have been unused.
+static bool normalizeLatch(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
+                           bool LongCounted) {
+  auto *Cmp = L.getLatchCmpInst();
+  if (!Cmp || !Cmp->hasOneUse() || !L.isInnermost() ||
+      !L.isLoopSimplifyForm() || Cmp->getParent() != L.getLoopLatch())
+    return false;
+  auto *Phi = dyn_cast<PHINode>(Cmp->getOperand(0));
+  auto *Bound = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+  if (!Phi || Phi->getParent() != L.getHeader() || !Bound ||
+      !(Phi->getType()->isIntegerTy(64) ||
+        (!LongCounted && Phi->getType()->isIntegerTy(32))))
+    return false;
+  auto *Latch = L.getLoopLatch();
+  auto *Br = cast<BranchInst>(Latch->getTerminator());
+  bool ExitOnTrue = !L.contains(Br->getSuccessor(0));
+  if (ExitOnTrue == !L.contains(Br->getSuccessor(1)))
+    return false;
+  auto *Next = dyn_cast<BinaryOperator>(Phi->getIncomingValueForBlock(Latch));
+  if (!Next)
+    return false;
+  auto Step = getConstantAddStep(Next, Phi);
+  if (!Step || Next->hasNoUnsignedWrap())
+    return false;
+
+  auto Pred = ExitOnTrue ? Cmp->getInversePredicate() : Cmp->getPredicate();
+  if (Cmp->hasSameSign())
+    Pred = ICmpInst::getSignedPredicate(Pred);
+  bool Increasing = Step->isStrictlyPositive();
+  auto Strict = Increasing ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_SGT;
+  auto Inclusive = ICmpInst::getNonStrictPredicate(Strict);
+  if (Pred != Strict && Pred != Inclusive &&
+      !(Pred == ICmpInst::ICMP_NE && Step->abs().isOne()))
+    return false;
+
+  unsigned BW = Step->getBitWidth();
+  APInt Shifted = Bound->getValue().sext(BW + 2) + Step->sext(BW + 2);
+  APInt Unit(BW + 2, 1);
+  if (Pred == Inclusive)
+    Shifted += Increasing ? Unit : -Unit;
+  // The first header IV and each subsequent one satisfy IV < Shifted
+  // (or IV > Shifted). The most extreme final update must fit as well.
+  APInt Last = Shifted + Step->sext(BW + 2) + (Increasing ? -Unit : Unit);
+  if (!Shifted.isSignedIntN(BW) || !Last.isSignedIntN(BW))
+    return false;
+  Value *Start = Phi->getIncomingValueForBlock(L.getLoopPreheader());
+  Constant *Limit = ConstantInt::get(Phi->getType(), Shifted.trunc(BW));
+  if (!isGuaranteedNotToBeUndef(Start, nullptr, Cmp, &DT) ||
+      !SE.isLoopEntryGuardedByCond(&L, Strict, SE.getSCEV(Start),
+                                   SE.getSCEV(Limit)))
+    return false;
+
+  SE.forgetLoop(&L);
+  Cmp->moveBefore(Br->getIterator());
+  Cmp->setSameSign(false);
+  Cmp->setOperand(0, Next);
+  Cmp->setOperand(1, Limit);
+  Cmp->setPredicate(ExitOnTrue ? ICmpInst::getInversePredicate(Strict)
+                               : Strict);
+  Next->setHasNoSignedWrap();
+  return true;
+}
+
 // The integer induction phi whose latch-carried next value ExitCmp compares
 // directly against a loop-invariant limit, with a compile-time non-zero
 // constant step. LoopRotate delivers this latch-exit (post-increment) shape;
@@ -160,7 +225,8 @@ struct StripMineShape {
 std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
                                                   ICmpInst *ExitCmp,
                                                   ScalarEvolution &SE,
-                                                  DominatorTree &DT) {
+                                                  DominatorTree &DT,
+                                                  bool GuardNE = false) {
   // LoopSimplify form is defined as having a preheader, a single latch, and
   // dedicated exits, so getLoopPreheader()/getLoopLatch() are non-null here.
   if (!L->isLoopSimplifyForm())
@@ -293,7 +359,7 @@ std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
   // entry order and unit step prove that the IV reaches the limit without
   // passing it. A post-tested skeleton preserves the mandatory first
   // iteration, but it cannot supply that reachability proof.
-  if (CanonicalizedNE && !FirstIterationGuaranteed) {
+  if (CanonicalizedNE && !FirstIterationGuaranteed && !GuardNE) {
     // IRCE can constrain the limit to umin(length, count), with each
     // operand known positive on a different dominating entry edge.
     auto UnsignedPred = ICmpInst::getUnsignedPredicate(ContinuePred);
@@ -781,7 +847,7 @@ buildStripMinePlan(Loop *L, FunctionAnalysisManager &AM,
   }
   // A loop whose symbolic maximum backedge count is below the shared budget
   // already meets the short-loop policy and needs no outer loop.
-  if (!LongCounted && jeandle::loopWithinPollBudget(*L, SE)) {
+  if (LongCounted ? A.isExempt(*L) : jeandle::loopWithinPollBudget(*L, SE)) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                       << ": within budget (short loop)\n");
     return std::nullopt;
@@ -1051,17 +1117,20 @@ std::optional<LoopLimitPlan> planLoopLimit(Loop &L,
       L.getLoopLatch()->getTerminator()->getMetadata(InclusiveSlowPathMD))
     return std::nullopt;
   auto *Cmp = L.getLatchCmpInst();
-  if (!Cmp || !Cmp->isSigned() || !Cmp->getOperand(0)->getType()->isIntegerTy())
+  if (!Cmp || !Cmp->getOperand(0)->getType()->isIntegerTy())
     return std::nullopt;
   unsigned Width = Cmp->getOperand(0)->getType()->getIntegerBitWidth();
-  if (Width != 32 && Width != 64)
+  // A unit-step != reaches its target without signed wrap on the ordered
+  // path. Keep the original modular test and its poll on the other path.
+  bool GuardNE = Width == 32 && Cmp->isEquality();
+  if ((!Cmp->isSigned() && !GuardNE) || (Width != 32 && Width != 64))
     return std::nullopt;
   auto IV = findIntInduction(&L, Cmp, A.SE);
   if (!IV || (Width == 64 ? !jeandle::getLongCountedLoopIterations(IV->Step)
                           : IV->Step.abs().ugt(INT32_MAX / 2)))
     return std::nullopt;
-  auto Shape = checkStripMineShape(&L, *IV, Cmp, A.SE, A.DT);
-  if (!Shape || (!Shape->Inclusive && IV->Step.abs().isOne()))
+  auto Shape = checkStripMineShape(&L, *IV, Cmp, A.SE, A.DT, GuardNE);
+  if (!Shape || (!GuardNE && !Shape->Inclusive && IV->Step.abs().isOne()))
     return std::nullopt;
   auto *Update = cast<BinaryOperator>(Shape->ResumeIV);
   Value *Limit = Cmp->getOperand(Shape->LimitOperandIdx);
@@ -1260,6 +1329,7 @@ struct OuterLoopFrame {
   SmallVector<PHINode *, 4> OuterReducNext;
   BranchInst *OuterBr = nullptr;
   Value *InnerLimit = nullptr;
+  Value *BatchTrips = nullptr;
 };
 
 // Create the four outer-loop blocks, reroute the inner preheader into the new
@@ -1337,9 +1407,11 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
                                   "outer.cap.cond");
     InnerLimit = B.CreateSelect(KeepEnd, BatchEnd, Limit, "outer.inner.limit");
   } else if (Shape.FirstIterationGuaranteed && !Shape.Inclusive &&
-             !Plan.L->getExitingBlock()) {
-    // A second exit can keep checks in the hot loop. Keep batch setup
-    // small: the signed outer guard proves a strictly positive distance
+             (Ty->isIntegerTy(64) || !Plan.L->getExitingBlock() ||
+              (Ty->isIntegerTy(32) && Plan.AbsStepN == Plan.ChunkIters &&
+               !isa<Constant>(Plan.InitVal)))) {
+    // Avoid i128 arithmetic for long inductions. Keep setup small for
+    // multi-exit loops too. The outer guard proves a positive distance
     // that fits in the unsigned IV width, even across zero. The clamped
     // advance fits in the signed width and cannot overshoot the limit.
     Value *IV = Frame.OuterIV;
@@ -1348,9 +1420,24 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
                           : B.CreateSub(IV, Limit, "outer.batch.dist");
     Value *Chunk = B.CreateBinaryIntrinsic(Intrinsic::umin, Distance, StepN,
                                            nullptr, "outer.batch.chunk");
-    InnerLimit = Shape.Increasing
-                     ? B.CreateNSWAdd(IV, Chunk, "outer.inner.limit")
-                     : B.CreateNSWSub(IV, Chunk, "outer.inner.limit");
+    // The strict outer guard proves the distance is at least one. For
+    // unit-stride array loops expose that fact directly to SCEV. A positive
+    // trip counter can then control a descending scan without a second
+    // loop exit for the final element.
+    if (Ty->isIntegerTy(32) && Plan.AbsStepN == Plan.ChunkIters &&
+        (!Shape.Increasing ||
+         (Plan.L->getExitingBlock() && !isa<Constant>(Plan.InitVal)))) {
+      Chunk = B.CreateBinaryIntrinsic(Intrinsic::umax, Chunk,
+                                      ConstantInt::get(Ty, 1), nullptr,
+                                      "outer.batch.trips");
+      Frame.BatchTrips = Chunk;
+    }
+    if (Frame.BatchTrips && !Shape.Increasing)
+      InnerLimit = Frame.BatchTrips;
+    else
+      InnerLimit = Shape.Increasing
+                       ? B.CreateNSWAdd(IV, Chunk, "outer.inner.limit")
+                       : B.CreateNSWSub(IV, Chunk, "outer.inner.limit");
   } else {
     InnerLimit = emitSignedInnerLimit(B, Frame.OuterIV, Limit, Plan.AbsStepN,
                                       Shape.Increasing);
@@ -1378,8 +1465,27 @@ static void rewireInnerHeaderForBatch(StripMinePlan &Plan,
     LiftedHeaderPhis[I]->setIncomingValue(Ix, Frame.OuterReducPhis[I]);
   }
 
-  Plan.ExitCmp->setOperand(Shape.LimitOperandIdx, Frame.InnerLimit);
+  Value *Bound = Frame.InnerLimit;
   auto Pred = Shape.ContinuePredicate;
+  if (Frame.BatchTrips) {
+    // The endpoint is reachable exactly, including the final partial
+    // batch. Keep the original induction for addressing and deopt state.
+    Pred = ICmpInst::ICMP_NE;
+    Plan.ExitCmp->setSameSign(false);
+    if (!Shape.Increasing) {
+      Type *Ty = Plan.IVPhi->getType();
+      auto *Tick = PHINode::Create(Ty, 2, "inner.tick", Shape.Header->begin());
+      Tick->addIncoming(ConstantInt::get(Ty, 0), Frame.InnerEntry);
+      IRBuilder<> B(Plan.ExitCmp);
+      Value *Next =
+          B.CreateAdd(Tick, ConstantInt::get(Ty, 1), "inner.tick.next",
+                      /*HasNUW=*/true, /*HasNSW=*/true);
+      Tick->addIncoming(Next, Shape.Latch);
+      Plan.ExitCmp->setOperand(1 - Shape.LimitOperandIdx, Next);
+      Bound = Frame.BatchTrips;
+    }
+  }
+  Plan.ExitCmp->setOperand(Shape.LimitOperandIdx, Bound);
   if (Shape.LimitOperandIdx == 0)
     Pred = CmpInst::getSwappedPredicate(Pred);
   if (Shape.ExitSuccessorIdx == 0)
@@ -1468,7 +1574,6 @@ void applyStripMinePlan(StripMinePlan &Plan) {
   Loop *L = Plan.L;
   StripMineShape &Shape = Plan.Shape;
   CallInst *PollToMove = Plan.PollToMove;
-  const APInt &AbsStepN = Plan.AbsStepN;
   uint64_t N = Plan.ChunkIters;
   Value *InitVal = Plan.InitVal;
   Value *Limit = Plan.Limit;
@@ -1541,7 +1646,7 @@ void applyStripMinePlan(StripMinePlan &Plan) {
 
   LLVM_DEBUG(dbgs() << "  strip-mine: wrapped loop " << Shape.Header->getName()
                     << " (N=" << N << ", inclusive=" << Shape.Inclusive
-                    << ", batch-stride=" << AbsStepN.getLimitedValue()
+                    << ", batch-stride=" << Plan.AbsStepN.getLimitedValue()
                     << ", relocated poll to outer back-edge)\n");
 }
 
@@ -1631,13 +1736,20 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
     return PreservedAnalyses::all();
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  bool Changed = false;
+  auto Loops = LI.getLoopsInPreorder();
+  if (!Versioning && jeandle::getLoopStripMiningIter() != 1)
+    for (Loop *L : Loops) {
+      if (!Work.spend() || !Work.checkDepth(*L))
+        break;
+      Changed |= normalizeLatch(*L, SE, DT, LongCounted);
+    }
   jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
 
   // Collect proofs before editing the CFG. Innermost loops are disjoint and
   // in LCSSA with dedicated exits. An exit can be a sibling's preheader, but
   // the exit PHIs keep their identity and each plan edits only its own edges.
   SmallVector<StripMinePlan, 4> Plans;
-  auto Loops = LI.getLoopsInPreorder();
   for (Loop *L : llvm::reverse(Loops)) {
     if (!A.checkLoop(*L))
       break;
@@ -1673,5 +1785,6 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
     else
       applyStripMinePlan(Plan);
   }
-  return Plans.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
+  return !Changed && Plans.empty() ? PreservedAnalyses::all()
+                                   : PreservedAnalyses::none();
 }

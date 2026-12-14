@@ -45,7 +45,7 @@ fail:
 
 
 def emit(name, check=ordinary, *, offset=12, element="i8", entry="", before="", after="",
-         expected="true", load="atomic i32, ptr addrspace(1) %addr unordered, align 4"):
+         expected="true", result="%value", load="atomic i32, ptr addrspace(1) %addr unordered, align 4"):
     print(f'''
 define i32 @{name}(ptr addrspace(1) %arg, i64 %index) {{
 entry:
@@ -62,7 +62,7 @@ pass:
   %addr = getelementptr {element}, ptr addrspace(1) %arg, i64 {offset}
   %value = load {load}
   {after}
-  ret i32 %value
+  ret i32 {result}
 }}''')
 
 
@@ -112,10 +112,22 @@ emit("forwarded", after="call void @opaque(ptr addrspace(1) %arg)")
 # CHECK-LABEL: @two_reads(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
 emit("two_reads", after="%other = load i32, ptr addrspace(1) %addr")
+# Both reads use the non-null fact from the first field check.
 # CHECK-LABEL: @two_fields(
+# CHECK: br i1 true, label %check, label %speculate
+# CLEAN-LABEL: @two_fields(
+# CLEAN: %test = icmp ne ptr addrspace(1) %arg, null
+# CLEAN: %sum = add i32
+second = """%addr2 = getelementptr i8, ptr addrspace(1) %arg, i64 16
+  %other = load i32, ptr addrspace(1) %addr2
+  %sum = add i32 %value, %other"""
+emit("two_fields", after=second, result="%sum")
+# CHECK-LABEL: @handle_fields(
+# CHECK: br i1 true, label %check, label %speculate
+emit("handle_fields", synthetic, after=second, result="%sum")
+# CHECK-LABEL: @volatile_second(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
-emit("two_fields", after="""%addr2 = getelementptr i8, ptr addrspace(1) %arg, i64 16
-  %other = load i32, ptr addrspace(1) %addr2""")
+emit("volatile_second", after=second.replace("load i32", "load volatile i32"), result="%sum")
 # CHECK-LABEL: @boolean_use(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
 emit("boolean_use", after="""%b = zext i1 %test to i32

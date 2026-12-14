@@ -572,6 +572,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
       createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
   StatepointsAndLowering.addPass(
       createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  StatepointsAndLowering.addPass(DropLoweredRangeAssumes());
   PM.addPass(CheckedOopPipeline(std::move(BeforeStatepoints),
                                 std::move(StatepointsAndLowering), Diagnostic));
   return PM;

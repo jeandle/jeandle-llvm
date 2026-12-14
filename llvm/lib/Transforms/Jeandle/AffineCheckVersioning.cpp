@@ -232,6 +232,13 @@ unsigned getGuardWidth(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
   bool Signed = !ICmpInst::isUnsigned(Plan.Predicate);
   MathRange Init = MathRange::get(Plan.Init, Signed, Q);
   MathRange Limit = MathRange::get(Plan.Limit, Signed, Q);
+  // LFTR often leaves an unsigned latch below a signed positive entry
+  // test. The preheader edge bounds the limit even if KnownBits does not.
+  if (!Signed && Limit.Max.getActiveBits() == Plan.Step.getBitWidth() &&
+      isImpliedByDomCondition(ICmpInst::ICMP_SGE, Plan.Limit,
+                              ConstantInt::get(Plan.Limit->getType(), 0),
+                              Q.CxtI, Q.DL) == true)
+    Limit.Max = APInt::getSignedMaxValue(Plan.Step.getBitWidth()).zext(128);
   IncludeRange(Init);
   IncludeRange(Limit);
   APInt Step = Plan.Step.sext(128);
@@ -711,15 +718,12 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   if (!L->isInnermost() || !L->isLoopSimplifyForm() || !L->isLCSSAForm(DT) ||
       findOptionMDForLoop(L, VersionedMD))
     return std::nullopt;
-  // LoopConstrainer marks its checked pre/post clones on the latch. Leave
-  // those deliberately small residual ranges alone; other loops may still
-  // need versioning even when their index and controller have equal steps.
-  if (L->getLoopLatch()->getTerminator()->getMetadata(
-          "loop_constrainer.loop.clone"))
-    return std::nullopt;
   unsigned Size = 0, StateOperands = 0;
   for (BasicBlock *BB : L->blocks()) {
-    if (BB->isEHPad() || BB->hasAddressTaken())
+    // Strip mining may replace the latch of an IRCE pre/post loop. The
+    // original marked exit still identifies a checked residual range.
+    if (BB->isEHPad() || BB->hasAddressTaken() ||
+        BB->getTerminator()->getMetadata("loop_constrainer.loop.clone"))
       return std::nullopt;
     for (Instruction &I : *BB) {
       if (++Size + StateOperands > 200 || isa<IndirectBrInst, CallBrInst>(I) ||
@@ -898,6 +902,32 @@ void widenCheckedIndexUses(const VersionPlan &Plan,
   Cleaner.markResultUsed();
   for (auto [Cast, Replacement] : Replacements)
     Cast->replaceAllUsesWith(Replacement);
+
+  // A unit controller starting at zero is the same mathematical recurrence
+  // as its truncated array index. Only the fast copy proves every value fits
+  // a nonnegative Java int. Expose that fact to InstCombine even when it
+  // already folded sext(trunc(IV)) and an element scale into a shift pair.
+  if (Plan.UsesTripCount || !Plan.IV->getType()->isIntegerTy(64) ||
+      !match(Plan.Init, m_Zero()) || !Plan.Step.isOne())
+    return;
+  for (const RangeCheck &Check : Plan.Checks) {
+    auto *Trunc = dyn_cast<TruncInst>(Check.Index);
+    if (!Trunc || !Trunc->getType()->isIntegerTy(32) ||
+        Trunc->getOperand(0) != Plan.IV || !L->contains(Trunc) ||
+        !Check.Start->isZero() || !Check.Step->isOne())
+      continue;
+    Trunc->setHasNoUnsignedWrap(true);
+    Trunc->setHasNoSignedWrap(true);
+    for (User *U : Plan.IV->users()) {
+      auto *Shift = dyn_cast<BinaryOperator>(U);
+      if (Shift && L->contains(Shift) &&
+          match(Shift, m_Shl(m_Specific(Plan.IV), m_ConstantInt<32>()))) {
+        Shift->setHasNoUnsignedWrap();
+        Shift->setHasNoSignedWrap();
+      }
+    }
+    break;
+  }
 }
 
 void removeProvedConditions(const VersionPlan &Plan) {

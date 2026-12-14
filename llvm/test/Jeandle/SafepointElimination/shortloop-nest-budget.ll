@@ -1,5 +1,5 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=480 -S %s | FileCheck %s --check-prefix=SHORT
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=479 -S %s | FileCheck %s --check-prefix=LONG
+; RUN: opt -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=480 -S %s | FileCheck %s --check-prefix=SHORT
+; RUN: opt -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=479 -S %s | FileCheck %s --check-prefix=LONG
 ; SHORT-LABEL: define i32 @boundedNest(
 ; SHORT-NOT: call hotspotcc void @jeandle.safepoint_poll
 ; SHORT: done:

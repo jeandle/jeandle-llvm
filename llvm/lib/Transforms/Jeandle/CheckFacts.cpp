@@ -1300,6 +1300,89 @@ CheckProof llvm::jeandle::proveUnsignedLessThan(Value *Index, Value *Length,
           Length};
 }
 
+// IRCE ends the main loop at min(limit, length). On the edge to recovery
+// the same next IV is below limit, so it must be at or above length. Test
+// the actual exit value, without reconstructing it from a step or trip count.
+static bool isExhaustedLength(PHINode &Index, Value *Length, ICmpInst *Check,
+                              LoopInfo &LI, DominatorTree &DT,
+                              AssumptionCache &AC) {
+  BasicBlock *Header = Index.getParent();
+  Loop *Post = LI.getLoopFor(Header);
+  auto *Branch = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!Post || Post->getHeader() != Header || Check->getParent() != Header ||
+      Check->getPredicate() != ICmpInst::ICMP_ULT || !Branch ||
+      !Branch->isConditional() || Branch->getCondition() != Check ||
+      !Post->contains(Branch->getSuccessor(0)) ||
+      Post->contains(Branch->getSuccessor(1)) ||
+      Index.getNumIncomingValues() != 2 || !Post->getLoopPreheader() ||
+      !Post->getLoopLatch() ||
+      !Post->getLoopLatch()->getTerminator()->getMetadata(
+          "loop_constrainer.loop.clone"))
+    return false;
+
+  BasicBlock *PH = Post->getLoopPreheader();
+  auto *Start = dyn_cast<PHINode>(Index.getIncomingValueForBlock(PH));
+  if (!Start || Start->getParent() != PH ||
+      Start->getNumIncomingValues() != 2 || !DT.dominates(Length, Start) ||
+      !jeandle::isCheckValueDefined(Length))
+    return false;
+  for (unsigned I = 0; I < 2; ++I) {
+    BasicBlock *From = Start->getIncomingBlock(I);
+    auto *Br = dyn_cast<BranchInst>(From->getTerminator());
+    if (!Br || !Br->isConditional() || Br->getSuccessor(0) != PH ||
+        Br->getSuccessor(1) == PH)
+      return false;
+    // Empty arrays bypass the main loop entirely.
+    if (isa<ConstantInt>(Start->getIncomingValue(I)) &&
+        match(
+            Br->getCondition(),
+            m_c_SpecificICmp(ICmpInst::ICMP_EQ, m_Specific(Length), m_Zero())))
+      continue;
+
+    auto *Exit = dyn_cast<PHINode>(Start->getIncomingValue(I));
+    auto *More = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Exit || Exit->getParent() != From ||
+        Exit->getNumIncomingValues() != 1 || !More ||
+        More->getOperand(0) != Exit)
+      return false;
+    Value *Limit = More->getOperand(1);
+    BasicBlock *Latch = Exit->getIncomingBlock(0);
+    auto *Back = dyn_cast<BranchInst>(Latch->getTerminator());
+    auto *Test = Back && Back->isConditional()
+                     ? dyn_cast<ICmpInst>(Back->getCondition())
+                     : nullptr;
+    Value *Next = Exit->getIncomingValue(0);
+    if (!Test || Back->getSuccessor(1) != From ||
+        Test->getPredicate() != More->getPredicate() ||
+        Test->getOperand(0) != Next || !DT.dominates(Length, Test) ||
+        !DT.dominates(Limit, Test) || !jeandle::isCheckValueDefined(Limit))
+      return false;
+    // A constant-step recurrence from a constant seed cannot be undef.
+    // Poison from flags on its update would already reach the latch branch.
+    Value *Base;
+    if (!match(Next, m_c_Add(m_Value(Base), m_ConstantInt())))
+      return false;
+    auto *IV = dyn_cast<PHINode>(Base);
+    if (!IV || IV->getParent() != Back->getSuccessor(0) ||
+        IV->getNumIncomingValues() != 2)
+      return false;
+    int Backedge = IV->getBasicBlockIndex(Latch);
+    if (Backedge < 0 || IV->getIncomingValue(Backedge) != Next ||
+        !isa<ConstantInt>(IV->getIncomingValue(1 - Backedge)))
+      return false;
+    Value *End = Test->getOperand(1);
+    if (More->getPredicate() == ICmpInst::ICMP_ULT) {
+      if (!match(End, m_c_UMin(m_Specific(Length), m_Specific(Limit))))
+        return false;
+    } else if (More->getPredicate() != ICmpInst::ICMP_SLT ||
+               !match(End, m_c_SMin(m_Specific(Length), m_Specific(Limit))) ||
+               !isKnownNonNegative(Length, SimplifyQuery(Check->getDataLayout(),
+                                                         &DT, &AC, Test)))
+      return false;
+  }
+  return true;
+}
+
 bool llvm::jeandle::foldResidualCheckFacts(Function &F,
                                            FunctionAnalysisManager &FAM) {
   if (F.getInstructionCount() > 10000)
@@ -1379,7 +1462,13 @@ bool llvm::jeandle::foldResidualCheckFacts(Function &F,
   auto &AC = FAM.getResult<AssumptionAnalysis>(F);
   auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
   auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
   for (auto [Cmp, Index, Length, Result] : Candidates) {
+    if (auto *Phi = dyn_cast<PHINode>(Index);
+        Phi && isExhaustedLength(*Phi, Length, Cmp, LI, DT, AC)) {
+      Folded.emplace_back(Cmp, false);
+      continue;
+    }
     CheckProof Proof = proveUnsignedLessThan(Index, Length, Cmp, DT, AC, &SE);
     if (Proof) {
       Folded.emplace_back(Cmp, Result);

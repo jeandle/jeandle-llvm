@@ -144,8 +144,8 @@ return:
 ; CHECK:         %cond = icmp sgt i64 %iv.next, %outer.inner.limit
 ; CHECK:       body.outer:
 ; CHECK:         %outer.cond = icmp sgt i64 %outer.iv, %n
-; CHECK:         %outer.batch.dist = sub nsw i128
-; CHECK:         call i128 @llvm.smin.i128
+; CHECK:         %outer.batch.dist = sub i64
+; CHECK:         call i64 @llvm.umin.i64
 ; CHECK:         %outer.inner.limit = sub nsw i64 %outer.iv, %outer.batch.chunk
 
 define void @header_ne_swapped(i64 noundef %n) "java-method" {
@@ -214,7 +214,7 @@ return:
 ; CHECK:         br i1 %cond, label %header, label %header.outer.latch
 ; CHECK:       header.outer:
 ; CHECK:         %outer.cond = icmp sgt i64 %outer.iv, %n
-; CHECK:         %outer.batch.dist = sub nsw i128
-; CHECK:         call i128 @llvm.smin.i128
+; CHECK:         %outer.batch.dist = sub i64
+; CHECK:         call i64 @llvm.umin.i64
 ; CHECK:         %outer.inner.limit = sub nsw i64 %outer.iv, %outer.batch.chunk
 !java-method-compilation = !{}

@@ -35,9 +35,10 @@ exit:
 
 define i32 @checked_reverse(i32 noundef %from, i32 noundef %end, ptr %a) "java-method" {
 ; CHECK-LABEL: define i32 @checked_reverse(
+; CHECK: %more = icmp ne i32 %inner.tick.next, %outer.batch.trips
 ; CHECK: %outer.batch.dist = sub i32 %outer.iv, %end
 ; CHECK: call i32 @llvm.umin.i32(i32 %outer.batch.dist, i32 1000)
-; CHECK: %outer.inner.limit = sub nsw i32
+; CHECK: %outer.batch.trips = call i32 @llvm.umax.i32
 ; CHECK: loop.outer.latch:
 ; CHECK: call hotspotcc void @jeandle.safepoint_poll()
 entry:

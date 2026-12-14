@@ -138,7 +138,7 @@ exit:
 ; CHECK: call hotspotcc void @jeandle.safepoint_poll
 ; CHECK: ret void
 
-; Widening the Java bound in a real long loop does not change the controller.
+; The positive int bound proves that the native long induction is short.
 define void @native_long_with_int_bound(i32 noundef %n) "java-method" {
 entry:
   %entered = icmp sgt i32 %n, 0
@@ -154,7 +154,7 @@ exit:
   ret void
 }
 ; CHECK-LABEL: @native_long_with_int_bound(
-; CHECK: call hotspotcc void @jeandle.safepoint_poll
+; CHECK-NOT: call hotspotcc void @jeandle.safepoint_poll
 ; CHECK: ret void
 
 ; The guarded limit leaves room for the potential two-step overshoot.

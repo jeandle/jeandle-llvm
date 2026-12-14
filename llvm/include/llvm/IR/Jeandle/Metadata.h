@@ -54,6 +54,9 @@ public:
   // A verified Java int loop lost its last owned poll before O3.
   static constexpr const char *IntCounted = "jeandle.int.counted";
 
+  // A native long induction had a bounded trip count before O3.
+  static constexpr const char *BoundedLong = "jeandle.bounded.long";
+
   // Maximum iterations of the bounded inner loop of a Java long counted loop.
   static constexpr const char *LongCountedInner = "jeandle.long.counted.inner";
   // A terminating loop explicitly marked by a native intrinsic template.

@@ -97,6 +97,7 @@ class SafepointLoopAnalysis {
   };
   DenseMap<Loop *, Coverage> CoverageCache;
   DenseMap<Loop *, bool> ShortLoopCache;
+  SmallPtrSet<Loop *, 4> BoundedLongLoops;
   DenseMap<Loop *, bool> EmptyCache;
   DenseMap<Loop *, uint64_t> NestWorkCache;
   RequiredPolls PendingPolls;
@@ -120,10 +121,7 @@ public:
   bool isExempt(Loop &L);
   // After lowering, native scans do not add a Java nesting level.
   bool isInnermostJavaLoop(Loop &L) const;
-  bool hasIntCountedSource(Loop &L) const {
-    return !getLoopStripMiningIter() && !LoweredLVI &&
-           ShortLoopCache.lookup(&L);
-  }
+  const char *getCountedSourceTag(Loop &L) const;
   bool hasIndependentCoverage(Loop &L, const RequiredPolls &Excluded);
   // Ancestor proofs must not depend on a poll another plan will move.
   void excludePlannedPolls(Loop &L);

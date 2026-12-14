@@ -1,6 +1,6 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,loop(loop-rotate,indvars,loop-unroll-full),verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -disable-output %s
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=18446744073709551615 -verify-each -S %s | FileCheck %s --check-prefix=MAX
+; RUN: opt -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
+; RUN: opt -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,loop(loop-rotate,indvars,loop-unroll-full),verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -disable-output %s
+; RUN: opt -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=18446744073709551615 -verify-each -S %s | FileCheck %s --check-prefix=MAX
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

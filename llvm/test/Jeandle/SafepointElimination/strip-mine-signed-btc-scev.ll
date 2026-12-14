@@ -8,7 +8,7 @@
 ; sadd_sat, which ScalarEvolution does NOT model, so the inner (poll-free) loop's
 ; backedge-taken count came back as ***COULD NOT COMPUTE*** — defeating the
 ; unroll/vectorize that strip mining exists to enable. The clamp now uses a
-; residual-distance chunk (smax/smin/sub over a 2*BW wide type), every op of
+; residual-distance chunk (umin/sub in the original IV type), every op of
 ; which SCEV models, so the inner trip count must stay analyzable.
 
 declare hotspotcc void @jeandle.safepoint_poll()
@@ -36,17 +36,16 @@ exit:
 
 !java-method-compilation = !{}
 
-; The signed clamp uses the wide residual-distance form, never sadd_sat/ssub_sat.
-; IR: %outer.batch.dist = sub nsw i128
-; IR: @llvm.smax.i128
-; IR: @llvm.smin.i128
+; The outer entry guard lets us compute the unsigned distance in i64.
+; IR: %outer.batch.dist = sub i64
+; IR: @llvm.umin.i64
 ; IR: %outer.inner.limit = add nsw i64 %outer.iv, %outer.batch.chunk
 ; IR-NOT: sadd.sat
 ; IR-NOT: ssub.sat
 
 ; The inner loop's backedge-taken count is a computable symbolic expression
-; (built from smax/smin over the clamped chunk) — NOT CouldNotCompute. The outer
+; (built from smax/umin over the clamped chunk) — NOT CouldNotCompute. The outer
 ; loop is correctly Unpredictable (its trip count depends on %n).
-; SCEV: backedge-taken count is {{.*}}smax{{.*}}smin
+; SCEV: backedge-taken count is {{.*}}smax{{.*}}umin
 ; SCEV-NOT: ***COULD NOT COMPUTE***
 ; SCEV: Unpredictable backedge-taken count

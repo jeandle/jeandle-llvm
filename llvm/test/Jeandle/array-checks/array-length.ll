@@ -262,3 +262,56 @@ exit:
   ret void
 }
 !java-method-compilation = !{}
+
+; The same nonnull parameter is read by two conditional loop copies.
+; Neither read dominates the other.
+define i32 @sibling_lengths(ptr addrspace(1) noundef nonnull "java-klass"="101" %a, i1 noundef %run) {
+; CHECK-LABEL: define i32 @sibling_lengths(
+; CHECK: entry:
+; CHECK: %first = call i32 @jeandle.arraylength
+; CHECK-NOT: call i32 @jeandle.arraylength
+; CHECK: ret i32
+entry:
+  br i1 %run, label %read, label %next
+read:
+  %first = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %next
+next:
+  %x = phi i32 [ %first, %read ], [ 0, %entry ]
+  call void @opaque(ptr addrspace(1) %a)
+  br i1 %run, label %read2, label %exit
+read2:
+  %second = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  %sum = add i32 %second, %x
+  br label %exit
+exit:
+  %result = phi i32 [ %sum, %read2 ], [ 0, %next ]
+  ret i32 %result
+}
+
+; A nonnull fact confined to the taken edge must not enable speculation.
+define i32 @nullable_siblings(ptr addrspace(1) noundef "java-klass"="101" %a) {
+; CHECK-LABEL: define i32 @nullable_siblings(
+; CHECK: entry:
+; CHECK-NEXT: %run = icmp ne
+; CHECK-NEXT: br i1 %run
+; CHECK: read:
+; CHECK-NEXT: %first = call i32 @jeandle.arraylength
+entry:
+  %run = icmp ne ptr addrspace(1) %a, null
+  br i1 %run, label %read, label %next
+read:
+  %first = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %next
+next:
+  %x = phi i32 [ %first, %read ], [ 0, %entry ]
+  call void @opaque(ptr addrspace(1) %a)
+  br i1 %run, label %read2, label %exit
+read2:
+  %second = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  %sum = add i32 %second, %x
+  br label %exit
+exit:
+  %result = phi i32 [ %sum, %read2 ], [ 0, %next ]
+  ret i32 %result
+}

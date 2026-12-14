@@ -118,6 +118,48 @@ exit:
   ret i32 %last
 }
 
+define i32 @ne_up(i32 noundef %start, i32 noundef %limit) "java-method" {
+; CHECK-LABEL: @ne_up(
+; CHECK: %loop_limit.first_iteration = icmp slt i32 %start, %limit
+; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, 1
+; CHECK: call void @jeandle.safepoint_poll() [ "deopt"(i32 %next.loop_limit.slow) ]
+; CHECK: %next = add nsw i32 %iv, 1
+; CHECK-NOT: call void @jeandle.safepoint_poll()
+; CHECK: ret i32
+entry:
+  br label %loop
+loop:
+  %iv = phi i32 [ %start, %entry ], [ %next, %loop ]
+  %next = add i32 %iv, 1
+  call void @jeandle.safepoint_poll() [ "deopt"(i32 %next) ]
+  %done = icmp eq i32 %next, %limit
+  br i1 %done, label %exit, label %loop
+exit:
+  %last = phi i32 [ %next, %loop ]
+  ret i32 %last
+}
+
+define i32 @ne_down(i32 noundef %start, i32 noundef %limit) "java-method" {
+; CHECK-LABEL: @ne_down(
+; CHECK: %loop_limit.first_iteration = icmp sgt i32 %start, %limit
+; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, -1
+; CHECK: call void @jeandle.safepoint_poll() [ "deopt"(i32 %next.loop_limit.slow) ]
+; CHECK: %next = add nsw i32 %iv, -1
+; CHECK-NOT: call void @jeandle.safepoint_poll()
+; CHECK: ret i32
+entry:
+  br label %loop
+loop:
+  %iv = phi i32 [ %start, %entry ], [ %next, %loop ]
+  %next = add i32 %iv, -1
+  call void @jeandle.safepoint_poll() [ "deopt"(i32 %next) ]
+  %done = icmp eq i32 %next, %limit
+  br i1 %done, label %exit, label %loop
+exit:
+  %last = phi i32 [ %next, %loop ]
+  ret i32 %last
+}
+
 ; Exercise the last safe limit and the first unsafe limit for each strict
 ; stride. The side exits also check wrapping and an unordered first iteration.
 define i32 @main() {
@@ -126,6 +168,8 @@ define i32 @main() {
   %b = call i32 @inclusive_down(i32 -2147483646, i32 -2147483647)
   %c = call i32 @exclusive_up(i32 2147483644, i32 2147483645)
   %d = call i32 @exclusive_down(i32 -2147483645, i32 -2147483646)
+  %up = call i32 @ne_up(i32 -2, i32 2)
+  %down = call i32 @ne_down(i32 2, i32 -2)
   %safe.polls = load volatile i32, ptr @polls
   %a.ok = icmp eq i32 %a, 2147483647
   %b.ok = icmp eq i32 %b, -2147483648
@@ -142,8 +186,10 @@ define i32 @main() {
   %g.ok = icmp eq i32 %g, 2147483647
   %h = call i32 @exclusive_down(i32 -2147483645, i32 -2147483647)
   %h.ok = icmp eq i32 %h, -2147483648
+  %wrap.up = call i32 @ne_up(i32 2147483646, i32 -2147483648)
+  %wrap.down = call i32 @ne_down(i32 -2147483647, i32 2147483647)
   %slow.polls = load volatile i32, ptr @polls
-  %slow.ok = icmp eq i32 %slow.polls, 6
+  %slow.ok = icmp eq i32 %slow.polls, 10
   %ab = and i1 %a.ok, %b.ok
   %cd = and i1 %c.ok, %d.ok
   %ef = and i1 %e.ok, %f.ok

@@ -18,15 +18,17 @@ define i32 @copy(ptr addrspace(1) noundef nonnull %src, ptr addrspace(1) noundef
 ; CHECK-NOT: br i1
 ; CHECK: [[MORE:%.*]] = icmp {{.*}}i32 {{.*}}, [[MAIN]]
 ; CHECK-NEXT: br i1 [[MORE]], label %read, label %main.exit.selector
-; CHECK: fail:
-; CHECK: [[I:%.*]] = phi i32 [ [[POSTIV:%.*]], %read.postloop ]
-; CHECK: [[X:%.*]] = phi i32 [ [[POSTX:%.*]], %read.postloop ]
-; CHECK: call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 [[I]], i32 [[X]]) ]
+; CHECK: main.exit.selector:
+; CHECK: [[NEXT:%.*]] = phi i32
 ; CHECK: read.postloop:
-; CHECK: [[POSTX]] = load atomic i32
-; CHECK: [[OK:%.*]] = icmp {{.*}}ult i32 [[POSTIV]], %length
-; CHECK-NEXT: br i1 [[OK]], label %latch.postloop, label %fail
-; CHECK: store atomic i32 [[POSTX]]
+; CHECK: [[I:%.*]] = phi i32 [ 0, %read.lr.ph ], [ [[NEXT]], %main.exit.selector ]
+; CHECK-NOT: br i1
+; CHECK: [[X:%.*]] = load atomic i32
+; CHECK-NEXT: [[RET:%.*]] = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -26) [ "deopt"(i32 [[I]], i32 [[X]]) ]
+; CHECK-NEXT: ret i32 [[RET]]
+; CHECK-NOT: store atomic
+; CHECK-NOT: call void @jeandle.safepoint_poll
+; CHECK: }
 entry:
   %n = call i32 @jeandle.arraylength(ptr addrspace(1) %src)
   %length = call i32 @jeandle.arraylength(ptr addrspace(1) %dst)

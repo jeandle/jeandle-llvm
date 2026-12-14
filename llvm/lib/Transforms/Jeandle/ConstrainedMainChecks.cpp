@@ -91,8 +91,7 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
   auto *BI = dyn_cast<BranchInst>(Latch->getTerminator());
   auto *Cmp = BI && BI->isConditional() ? dyn_cast<ICmpInst>(BI->getCondition())
                                         : nullptr;
-  if (!Cmp || !Cmp->isEquality() ||
-      BI->getMetadata("loop_constrainer.loop.clone"))
+  if (!Cmp || !Cmp->isEquality())
     return false;
   unsigned Continue = Cmp->getPredicate() == ICmpInst::ICMP_NE ? 0 : 1;
   if (BI->getSuccessor(Continue) != Header ||
@@ -154,7 +153,8 @@ bool constrain(Loop &L, FunctionAnalysisManager &FAM) {
         return false;
     }
   for (BasicBlock *BB : L.blocks()) {
-    if (BB->hasAddressTaken())
+    if (BB->hasAddressTaken() ||
+        BB->getTerminator()->getMetadata("loop_constrainer.loop.clone"))
       return false;
     for (Instruction &I : *BB) {
       if (++Instructions > 48 || I.isEHPad() || I.getType()->isTokenTy())

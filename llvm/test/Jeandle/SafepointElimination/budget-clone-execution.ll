@@ -1,10 +1,10 @@
 ; REQUIRES: native
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s -o %t
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s -o %t
 ; RUN: FileCheck %s < %t
 ; RUN: lli %t
 ; RUN: opt -verify-each -passes='java-operation-lower<phase=1>,default<O3>' -S %t -o %t.o3
 ; RUN: lli %t.o3
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=2 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s -o %t.two
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=2 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s -o %t.two
 ; RUN: lli %t.two two
 
 ; Execute every boundary around several batches, both poll branches, and both

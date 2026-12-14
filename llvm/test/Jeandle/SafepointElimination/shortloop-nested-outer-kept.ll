@@ -2,8 +2,8 @@
 ; RUN: sed 's/%j.next, %m/%j.next, 99/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=SHORT
 ; RUN: sed 's/%j.next, %m/%j.next, 100/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s
 
-; The counted leaf may run without a poll. The outer loop also qualifies
-; when all header visits fit the short-loop budget: 10 * (1 + 99) = 1000.
+; With periodic strip mining off both levels are counted, regardless of
+; whether the combined header visits fit a default 1000-iteration budget.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -38,7 +38,8 @@ exit:
 ; CHECK:       inner.header:
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
 ; CHECK:       outer.latch:
-; CHECK-NEXT:  call hotspotcc void @jeandle.safepoint_poll
+; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; CHECK:       ret void
 ; SHORT-LABEL: @nested_outer(
 ; SHORT-NOT:   call hotspotcc void @jeandle.safepoint_poll
 ; SHORT:       ret void

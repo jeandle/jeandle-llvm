@@ -1,5 +1,5 @@
 ; RUN: opt -jeandle-loop-strip-mining-iter=4 \
-; RUN:   -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
+; RUN:   -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
 ; RUN:   -verify-each -S < %s | FileCheck %s
 
 ; Target-aware induction-variable widening can leave an i32 Java loop result

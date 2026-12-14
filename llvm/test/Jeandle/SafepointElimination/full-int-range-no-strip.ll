@@ -1,5 +1,5 @@
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -passes="safepoint-poll-elimination,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1 -passes="safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s --check-prefix=PER-ITER
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -passes="safepoint-poll-elimination,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1 -jeandle-verify-safepoint-coverage=fatal -passes="safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s --check-prefix=PER-ITER
 ; CHECK-LABEL: define void @whole_int_range(
 ; CHECK-NOT: call hotspotcc void @jeandle.safepoint_poll
 ; CHECK: ret void

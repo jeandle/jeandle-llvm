@@ -1,4 +1,4 @@
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare void @llvm.experimental.noalias.scope.decl(metadata)

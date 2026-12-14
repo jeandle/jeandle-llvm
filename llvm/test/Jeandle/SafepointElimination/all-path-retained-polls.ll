@@ -1,5 +1,5 @@
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-work=0 -passes='safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s --check-prefix=EXHAUSTED
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes="safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes="safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>" -S < %s | FileCheck %s
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare hotspotcc void @java_method()

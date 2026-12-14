@@ -11,6 +11,7 @@
 
 #include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopedHashTable.h"
@@ -140,6 +141,109 @@ static bool isGuardedArrayField(Value *Array, BasicBlock *Preheader,
   uintptr_t Field = CB->GetFieldType(HolderKlass, Offset.getSExtValue());
   return Field && !CB->IsUnverifiedInterface(Field) &&
          jeandle::elementTypeForArrayKlass(Field) != jeandle::JBasicType::Count;
+}
+
+static void moveLength(CallInst *CI, Instruction *InsertPt) {
+  // Only the JavaOp contract and the receiver proof hold here. A
+  // conditional read may have stronger bounds, alignment and alias
+  // information than a read on a path that skips the loop body.
+  CI->dropUBImplyingAttrsAndUnknownMetadata();
+  CI->dropPoisonGeneratingReturnAttributes();
+  CI->removeParamAttr(0, Attribute::Alignment);
+  CI->removeParamAttr(0, Attribute::NoAlias);
+  CI->removeFnAttr(Attribute::Memory);
+  CI->moveBefore(InsertPt->getIterator());
+}
+
+// A later copy entered under the same defined condition also entered the
+// first one. Its endpoint check must have succeeded to reach this copy.
+// Only fold the branch, leaving any other uses of the comparison intact.
+static void foldRepeatedBounds(BranchInst *Guard, CallInst *First,
+                               ArrayRef<CallInst *> Reads, DominatorTree &DT) {
+  auto Bound = [](CallInst *Length) -> Value * {
+    auto *Br = dyn_cast<BranchInst>(Length->getParent()->getTerminator());
+    auto *Cmp = Br && Br->isConditional()
+                    ? dyn_cast<ICmpInst>(Br->getCondition())
+                    : nullptr;
+    if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_UGT ||
+        Cmp->getOperand(1) != Length ||
+        !Br->getSuccessor(0)->getTerminatingDeoptimizeCall())
+      return nullptr;
+    return Cmp->getOperand(0);
+  };
+  Value *End = Bound(First);
+  if (!End || !DT.dominates(End, Guard) || !jeandle::isCheckValueDefined(End) ||
+      !jeandle::isCheckValueDefined(Guard->getCondition()))
+    return;
+  for (CallInst *Read : Reads)
+    if (Read != First && Bound(Read) == End)
+      cast<BranchInst>(Read->getParent()->getTerminator())
+          ->setCondition(ConstantInt::getFalse(Read->getContext()));
+}
+
+// Outer-loop unrolling can leave several inner loops guarded by the same
+// zero-trip test. No single read dominates the others on the skipped path.
+// Speculate one read at the first test only for a proven array parameter.
+static bool hoistRepeatedLengths(Function &F, FunctionAnalysisManager &FAM,
+                                 DominatorTree &DT, LoopInfo &LI,
+                                 AssumptionCache &AC) {
+  Function *Length = F.getParent()->getFunction("jeandle.arraylength");
+  if (!Length || Length->hasOneUse())
+    return false;
+  struct Group {
+    BranchInst *Guard;
+    CallInst *Read;
+    SmallVector<CallInst *, 4> Reads;
+  };
+  SmallMapVector<std::pair<Argument *, Value *>, Group, 8> Groups;
+  unsigned Budget = 128;
+  for (User *U : Length->users()) {
+    if (!Budget--)
+      return false;
+    auto *CI = dyn_cast<CallInst>(U);
+    if (!CI || CI->getFunction() != &F || !getArrayLength(*CI))
+      continue;
+    auto *Array = dyn_cast<Argument>(CI->getArgOperand(0));
+    BasicBlock *BB = CI->getParent();
+    BasicBlock *Pred = BB->getSinglePredecessor();
+    if (!Array || !Pred || LI.getLoopFor(BB) || LI.getLoopFor(Pred) ||
+        !DT.isReachableFromEntry(Pred))
+      continue;
+    // Keep a dedicated preheader until loop predication has had a chance
+    // to put a bounds guard there. Otherwise SimplifyCFG bypasses it.
+    if (auto *Succ = BB->getSingleSuccessor(); Succ && LI.isLoopHeader(Succ))
+      continue;
+    auto *Guard = dyn_cast<BranchInst>(Pred->getTerminator());
+    if (!Guard || !Guard->isConditional() || Guard->getSuccessor(0) != BB)
+      continue;
+    auto [It, Inserted] = Groups.try_emplace(
+        std::make_pair(Array, Guard->getCondition()), Group{Guard, CI, {CI}});
+    Group &G = It->second;
+    if (Inserted || G.Guard == Guard)
+      continue;
+    if (DT.dominates(Guard, G.Guard)) {
+      G.Guard = Guard;
+      G.Read = CI;
+    } else if (!DT.dominates(G.Guard, Guard))
+      continue;
+    G.Reads.push_back(CI);
+  }
+  bool Changed = false;
+  for (auto &[Key, G] : Groups) {
+    Argument *Array = Key.first;
+    if (G.Reads.size() < 2 ||
+        !jeandle::knownDefinedNonNull(Array, G.Guard, DT, AC, LI))
+      continue;
+    LVINullEdgeOracle IsNullEdge{FAM.getResult<LazyValueAnalysis>(F)};
+    auto Type = jeandle::getJavaType(Array, &DT, G.Guard, IsNullEdge);
+    if (jeandle::elementTypeForArrayKlass(Type.Klass) ==
+        jeandle::JBasicType::Count)
+      continue;
+    foldRepeatedBounds(G.Guard, G.Read, G.Reads, DT);
+    moveLength(G.Read, G.Guard);
+    Changed = true;
+  }
+  return Changed;
 }
 
 // Length belongs to the array's identity, not its mutable element storage.
@@ -567,19 +671,13 @@ PreservedAnalyses ArrayLengthOptimization::run(Function &F,
           if (!It->second)
             continue;
         }
-        // Only the JavaOp contract and the receiver proof hold here. A
-        // conditional read may have stronger bounds, alignment and alias
-        // information than a read on a path that skips the loop body.
-        CI->dropUBImplyingAttrsAndUnknownMetadata();
-        CI->dropPoisonGeneratingReturnAttributes();
-        CI->removeParamAttr(0, Attribute::Alignment);
-        CI->removeParamAttr(0, Attribute::NoAlias);
-        CI->removeFnAttr(Attribute::Memory);
-        CI->moveBefore(InsertPt->getIterator());
+        moveLength(CI, InsertPt);
         Changed = true;
       }
     }
   }
+  if (CanQueryTypes)
+    Changed |= hoistRepeatedLengths(F, FAM, DT, LI, AC);
   Changed |= LengthCSE(DT, LI, AC).visit(DT.getRootNode());
   if (!Changed)
     return PreservedAnalyses::all();

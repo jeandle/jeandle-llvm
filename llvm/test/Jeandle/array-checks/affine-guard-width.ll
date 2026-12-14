@@ -1,4 +1,5 @@
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning' -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,jeandle-affine-check-versioning,instcombine' -verify-each -S %s | FileCheck %s --check-prefix=FOLDED
 
 declare void @effect(i64)
 
@@ -153,3 +154,77 @@ exit:
 }
 
 !java-method-compilation = !{}
+
+; InstCombine has folded the extension and element scaling into shifts.
+; Only the fast loop proves that truncating the original IV is lossless.
+define i64 @wide_address(i64 noundef %end, i32 noundef range(i32 0, -2147483648) %len) {
+; FOLDED-LABEL: define i64 @wide_address(
+; FOLDED: %addr.affine.slow = ashr exact i64
+; FOLDED: body:
+; FOLDED-NEXT: %addr = shl nuw nsw i64 %iv, 2
+; FOLDED-NEXT: call void @effect(i64 %addr)
+; CHECK-LABEL: define i64 @wide_address(
+; CHECK: loop.affine.check:
+; CHECK-NOT: i128
+; CHECK: br i1 {{.*}}, label %loop.affine.fast, label %{{.*}}affine.slow
+; CHECK: %addr.affine.slow = ashr exact i64
+; CHECK: loop:
+; CHECK: br i1 true
+; CHECK: body:
+; CHECK: %high = shl nuw nsw i64 %iv, 32
+; CHECK: call void @effect(i64 %{{.*}})
+entry:
+  %enter = icmp sgt i64 %end, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  br label %loop
+loop:
+  %iv = phi i64 [ 0, %preheader ], [ %next, %body ]
+  %index = trunc i64 %iv to i32
+  %ok = icmp ult i32 %index, %len
+  br i1 %ok, label %body, label %fail
+body:
+  %high = shl i64 %iv, 32
+  %addr = ashr exact i64 %high, 30
+  call void @effect(i64 %addr)
+  %next = add nuw nsw i64 %iv, 1
+  %again = icmp ult i64 %next, %end
+  br i1 %again, label %loop, label %exit
+fail:
+  ret i64 -1
+exit:
+  ret i64 42
+}
+
+; The same truncated seed can also come from an OSR value outside the int
+; domain. Even when its low 32 bits start at zero, the i64 IV does not.
+define i64 @wide_high_seed(i64 noundef %end, i32 noundef range(i32 0, -2147483648) %len) {
+; CHECK-LABEL: define i64 @wide_high_seed(
+; CHECK: loop.affine.fast:
+; CHECK: loop:
+; CHECK: %index = trunc i64 %iv to i32
+; CHECK: br i1 true
+; CHECK: %high = shl i64 %iv, 32
+; CHECK: %addr = ashr exact i64 %high, 30
+entry:
+  %enter = icmp sgt i64 %end, 4294967296
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  br label %loop
+loop:
+  %iv = phi i64 [ 4294967296, %preheader ], [ %next, %body ]
+  %index = trunc i64 %iv to i32
+  %ok = icmp ult i32 %index, %len
+  br i1 %ok, label %body, label %fail
+body:
+  %high = shl i64 %iv, 32
+  %addr = ashr exact i64 %high, 30
+  call void @effect(i64 %addr)
+  %next = add nuw nsw i64 %iv, 1
+  %again = icmp ult i64 %next, %end
+  br i1 %again, label %loop, label %exit
+fail:
+  ret i64 -1
+exit:
+  ret i64 42
+}

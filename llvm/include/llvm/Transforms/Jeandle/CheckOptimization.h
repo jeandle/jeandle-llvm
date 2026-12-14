@@ -60,6 +60,11 @@ bool foldProfiledLoopRangeChecks(Function &F, FunctionAnalysisManager &FAM,
 
 bool markFullyInitializedArrayLoads(Function &F, FunctionAnalysisManager &FAM);
 
+class DropLoweredRangeAssumes : public PassInfoMixin<DropLoweredRangeAssumes> {
+public:
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+};
+
 class InitializedArrayLoads : public PassInfoMixin<InitializedArrayLoads> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);

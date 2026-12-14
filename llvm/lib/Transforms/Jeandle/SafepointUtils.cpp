@@ -444,15 +444,20 @@ bool llvm::jeandle::hasStableBatchBase(Value *Base,
     auto *I = dyn_cast<Instruction>(V);
     if (I && (isa<PHINode, TruncInst, ZExtInst, SExtInst>(I) ||
               I->getOpcode() == Instruction::Add ||
-              I->getOpcode() == Instruction::Sub)) {
+              I->getOpcode() == Instruction::Sub ||
+              I->getOpcode() == Instruction::Xor ||
+              I->getOpcode() == Instruction::And)) {
       if (!Work.spend(I->getNumOperands()))
         return false;
       append_range(Pending, I->operands());
-    } else if (auto *MinMax = dyn_cast<MinMaxIntrinsic>(V)) {
+    } else if (auto *II = dyn_cast<IntrinsicInst>(V);
+               II && (isa<MinMaxIntrinsic>(II) ||
+                      II->getIntrinsicID() == Intrinsic::uadd_sat ||
+                      II->getIntrinsicID() == Intrinsic::usub_sat)) {
       if (!Work.spend(2))
         return false;
-      Pending.push_back(MinMax->getArgOperand(0));
-      Pending.push_back(MinMax->getArgOperand(1));
+      Pending.push_back(II->getArgOperand(0));
+      Pending.push_back(II->getArgOperand(1));
     } else if (!isGuaranteedNotToBeUndef(V)) {
       return false;
     }
@@ -797,6 +802,65 @@ bool jeandle::SafepointLoopAnalysis::hasCoverage(Loop &L, bool CallsOnly) {
   return !Work.exhausted() && (CallsOnly ? C.Calls : C.Covered);
 }
 
+// A countdown can test (remaining + 1) > 1 on the edge that carries
+// remaining into the next batch. Exclude zero on every incoming edge.
+static bool excludesZeroOnEntry(Value *V, LazyValueInfo &LVI,
+                                jeandle::SafepointLoopAnalysis &A) {
+  auto *Phi = dyn_cast<PHINode>(V);
+  if (!Phi || !A.Work.spend(Phi->getNumIncomingValues()))
+    return false;
+  APInt Zero = APInt::getZero(V->getType()->getIntegerBitWidth());
+  for (const Use &U : Phi->incoming_values()) {
+    auto *From = Phi->getIncomingBlock(U);
+    if (!LVI.getConstantRangeOnEdge(U.get(), From, Phi->getParent())
+             .contains(Zero))
+      continue;
+    auto *Br = dyn_cast<BranchInst>(From->getTerminator());
+    auto *Test = Br && Br->isConditional()
+                     ? dyn_cast<ICmpInst>(Br->getCondition())
+                     : nullptr;
+    if (!Test || Br->getSuccessor(0) == Br->getSuccessor(1) ||
+        Test->getOperand(0)->getType() != V->getType())
+      return false;
+    auto *Offset = dyn_cast<SCEVConstant>(A.SE.getMinusSCEV(
+        A.SE.getSCEV(Test->getOperand(0)), A.SE.getSCEV(U.get())));
+    if (!Offset)
+      return false;
+    auto P = Br->getSuccessor(0) == Phi->getParent()
+                 ? Test->getPredicate()
+                 : Test->getInversePredicate();
+    auto Range = A.SE.getSignedRange(A.SE.getSCEV(Test->getOperand(1)));
+    if (ConstantRange::makeAllowedICmpRegion(P, Range).contains(
+            Offset->getAPInt()))
+      return false;
+  }
+  return true;
+}
+
+// An unsigned array-bounds check below a nonnegative length also proves
+// that the widened start index is nonnegative in the original signed type.
+static bool hasNonNegativeStart(Loop &L, Value *Start,
+                                jeandle::SafepointLoopAnalysis &A) {
+  auto *S = A.SE.getSCEV(Start);
+  if (A.SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_SGE, S,
+                                    A.SE.getZero(Start->getType())))
+    return true;
+  for (User *U : Start->users()) {
+    if (!A.Work.spend())
+      break;
+    auto *Test = dyn_cast<ICmpInst>(U);
+    if (!Test || Test->getOperand(0) != Start ||
+        Test->getPredicate() != ICmpInst::ICMP_ULT)
+      continue;
+    auto *Length = A.SE.getSCEV(Test->getOperand(1));
+    if (A.SE.isAvailableAtLoopEntry(Length, &L) &&
+        A.SE.isKnownNonNegative(Length) &&
+        A.SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_ULT, S, Length))
+      return true;
+  }
+  return false;
+}
+
 // Runtime unrolling with an epilogue starts the main loop at zero and
 // exits on equality with the full-chunk prefix. A zero or misaligned prefix
 // could require wraparound or be unreachable.
@@ -830,7 +894,9 @@ static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
       IV->getIncomingValueForBlock(Latch) != Next ||
       !match(IV->getIncomingValueForBlock(Pred), m_Zero()) ||
       !Step->getValue().isPowerOf2() || Step->isOne() ||
-      !isGuaranteedNotToBeUndef(Source, nullptr, Pred->getTerminator(), &A.DT))
+      (!isGuaranteedNotToBeUndef(Source, nullptr, Pred->getTerminator(),
+                                 &A.DT) &&
+       !jeandle::hasStableBatchBase(Source, A.Work)))
     return 0;
   const APInt &Stride = Step->getValue();
   const APInt &Bits = Mask->getValue();
@@ -845,36 +911,69 @@ static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
           LVI.getConstantRangeOnEdge(Ext->getOperand(0), Pred, L.getHeader());
       R = R.intersectWith(Narrow.zeroExtend(R.getBitWidth()));
     }
+    // Reverse loops can count (zext(lastIndex) + 1) iterations and
+    // guard the last index directly, before the widening operation.
+    Value *Index;
+    if (match(Count, m_NUWAdd(m_ZExt(m_Value(Index)), m_One()))) {
+      auto Last = LVI.getConstantRangeOnEdge(Index, Pred, L.getHeader());
+      R = R.intersectWith(Last.zeroExtend(R.getBitWidth())
+                              .add(ConstantRange(APInt(R.getBitWidth(), 1))));
+    }
+    // Preserve LVI's possibly disjoint interval around zero for the
+    // lower-bound proof. Intersect the upper bounds separately.
+    APInt MaxCount = APIntOps::umin(
+        R.getUnsignedMax(), A.SE.getUnsignedRangeMax(A.SE.getSCEV(Count)));
     // InstCombine can remove high mask bits known zero on this edge.
     if (Count == Source && Bits != -Stride) {
       APInt Mask = Bits | (Stride - 1);
-      if (!Mask.isMask() || R.getUnsignedMax().ugt(Mask))
+      if (!Mask.isMask() || MaxCount.ugt(Mask))
         return 0;
     }
     // The zero-trip guard can be outside a containing loop, with the
     // unroll threshold on the local entry edge. Both facts constrain Count.
+    Value *Base;
+    const APInt *Cap;
     if (R.contains(APInt::getZero(R.getBitWidth())) &&
-        A.SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_NE,
-                                      A.SE.getSCEV(Count),
-                                      A.SE.getZero(Count->getType())))
+        (A.SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_NE,
+                                       A.SE.getSCEV(Count),
+                                       A.SE.getZero(Count->getType())) ||
+         (match(Count, m_c_UMin(m_Value(Base), m_APInt(Cap))) &&
+          !Cap->isZero() && excludesZeroOnEntry(Base, LVI, A))))
       R = R.difference(ConstantRange(APInt::getZero(R.getBitWidth())));
     if (R.isEmptySet())
       return 0;
-    if (R.getUnsignedMin().ult(Stride)) {
+    if (R.getUnsignedMin().ult(Stride) &&
+        (R.contains(APInt::getZero(R.getBitWidth())) ||
+         !A.SE.isLoopEntryGuardedByCond(
+             &L, ICmpInst::ICMP_UGE,
+             A.SE.getMinusSCEV(A.SE.getSCEV(Count),
+                               A.SE.getOne(Count->getType())),
+             A.SE.getConstant(Stride - 1)))) {
       // The full signed int distance may need all 32 unsigned bits.
       // start < end excludes zero; start - end <=u -stride then proves
       // end - start >=u stride, so rounding the prefix down stays positive.
       Value *Start, *End;
-      if (!MaxLimit || !Count->getType()->isIntegerTy(32) ||
-          !match(Count, m_Sub(m_Value(End), m_Value(Start))) ||
-          !A.SE.isLoopEntryGuardedByCond(
-              &L, ICmpInst::ICMP_SLT, A.SE.getSCEV(Start), A.SE.getSCEV(End)) ||
+      if (!MaxLimit || !match(Count, m_Sub(m_Value(End), m_Value(Start))) ||
           !A.SE.isLoopEntryGuardedByCond(
               &L, ICmpInst::ICMP_ULE, A.SE.getNegativeSCEV(A.SE.getSCEV(Count)),
               A.SE.getConstant(-Stride)))
         return 0;
+      if (!Count->getType()->isIntegerTy(32)) {
+        // Widening preserves the original signed distance only when
+        // the lower endpoint is nonnegative and start < end.
+        if (!match(Start, m_ZExt(m_Value(Start))) ||
+            !match(End, m_ZExt(m_Value(End))) ||
+            !Start->getType()->isIntegerTy(32) ||
+            End->getType() != Start->getType() ||
+            !hasNonNegativeStart(L, Start, A))
+          return 0;
+        MaxCount = APIntOps::umin(MaxCount, APInt(R.getBitWidth(), INT32_MAX));
+      }
+      if (!A.SE.isLoopEntryGuardedByCond(
+              &L, ICmpInst::ICMP_SLT, A.SE.getSCEV(Start), A.SE.getSCEV(End)))
+        return 0;
     }
-    APInt End = APIntOps::umin(Bits, R.getUnsignedMax());
+    APInt End = APIntOps::umin(Bits, MaxCount);
     if (MaxLimit && End.ugt(*MaxLimit))
       return 0;
     APInt Trips = End.udiv(Stride);
@@ -1076,7 +1175,7 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   auto OnEntry = [&](ICmpInst::Predicate P, const SCEV *A, const SCEV *B) {
     if (SE.isLoopEntryGuardedByCond(&L, P, A, B))
       return true;
-    if (!LoweredInt)
+    if (!LoweredInt && !Equality)
       return false;
     if (!Guards)
       Guards.emplace(ScalarEvolution::LoopGuards::collect(&L, SE));
@@ -1188,6 +1287,39 @@ static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
   return false;
 }
 
+// Use the actual trip bound for a native long induction. A large stride can
+// make a long range cheap even when no int-sized batch can represent it.
+static bool isBoundedLongLoop(Loop &L, ScalarEvolution &SE) {
+  ICmpInst *Cmp = L.getLatchCmpInst();
+  if (!Cmp || !Cmp->getOperand(0)->getType()->isIntegerTy(64))
+    return false;
+  Value *Checked = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
+  if (L.isLoopInvariant(Checked))
+    std::swap(Checked, Limit);
+  if (!L.isLoopInvariant(Limit))
+    return false;
+  auto *Phi = dyn_cast<PHINode>(Checked);
+  if (!Phi)
+    if (auto *Add = dyn_cast<BinaryOperator>(Checked)) {
+      Phi = dyn_cast<PHINode>(Add->getOperand(0));
+      if (!Phi)
+        Phi = dyn_cast<PHINode>(Add->getOperand(1));
+    }
+  if (!Phi || Phi->getParent() != L.getHeader())
+    return false;
+  Value *Next = Phi->getIncomingValueForBlock(L.getLoopLatch());
+  return (Checked == Phi || Checked == Next) &&
+         jeandle::getConstantAddStep(Next, Phi) &&
+         jeandle::backedgeCountProvablyLessThan(L, UINT32_MAX, SE);
+}
+
+const char *jeandle::SafepointLoopAnalysis::getCountedSourceTag(Loop &L) const {
+  if (getLoopStripMiningIter() || LoweredLVI || !ShortLoopCache.lookup(&L))
+    return nullptr;
+  return BoundedLongLoops.contains(&L) ? Metadata::BoundedLong
+                                       : Metadata::IntCounted;
+}
+
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
   if (isNativeIntrinsicLoop(L))
     return true;
@@ -1198,20 +1330,33 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
     // A narrowed counter still belongs to its original long batch.
     if (findOptionMDForLoop(&L, Metadata::LongCountedInner))
       return false;
-    // A counted leaf can run without a fixed interval. For a nest, also
-    // bound the total header visits so the individual limits cannot multiply.
-    if (!isInnermostJavaLoop(L) && !getBoundedNestWork(L))
-      return false;
     auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
-    if (Inserted && checkLoop(L)) {
-      bool LoweredInt = LoweredLVI && hasIntCountedOrigin(L.getLoopID());
-      It->second =
-          isIntCountedLoop(L, *this, LoweredLVI != nullptr, LoweredInt) ||
-          (LoweredInt &&
-           (loopWithinPollBudget(L, SE) ||
-            getAlignedPrefixTrips(L, *LoweredLVI, *this, UINT32_MAX)));
+    if (!Inserted)
+      return It->second;
+    // Without periodic strip mining, each enclosing counted induction is
+    // independent. Require every nested loop to have its own proof. Recursive
+    // insertion may invalidate It.
+    if (!checkLoop(L) ||
+        !llvm::all_of(L.getSubLoops(), [&](Loop *C) { return isExempt(*C); }))
+      return false;
+    bool LoweredInt = LoweredLVI && hasIntCountedOrigin(L.getLoopID());
+    bool Counted =
+        isIntCountedLoop(L, *this, LoweredLVI != nullptr, LoweredInt) ||
+        (LoweredInt &&
+         (loopWithinPollBudget(L, SE) ||
+          (L.getLatchCmpInst() && !L.getLatchCmpInst()->isEquality() &&
+           isBoundedLongLoop(L, SE)) ||
+          getAlignedPrefixTrips(L, *LoweredLVI, *this, UINT32_MAX)));
+    // Source metadata distinguishes Java long loops from native scans
+    // introduced by lowering. Recompute the bound on the current IR.
+    if (!Counted && !LoweredInt && isInnermostJavaLoop(L) &&
+        (!LoweredLVI || getIntLoopAttribute(&L, Metadata::BoundedLong) == 1) &&
+        isBoundedLongLoop(L, SE)) {
+      BoundedLongLoops.insert(&L);
+      Counted = true;
     }
-    return It->second;
+    ShortLoopCache[&L] = Counted;
+    return Counted;
   }
   if (!isInnermostJavaLoop(L))
     return getBoundedNestWork(L) != 0;

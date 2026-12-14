@@ -107,6 +107,35 @@ bool jeandle::CheckGrowthBudget::fits(uint64_t AddedIR, uint64_t AddedState) {
   return *State + AddedState <= MaxStateOperands;
 }
 
+// Predication can leave behind an assume of the last lane's bounds check.
+// After the IR optimizations and coverage verification have consumed it,
+// keeping that use makes loop strength reduction bias the IV towards the
+// last lane and compute a separate exit expression on every iteration.
+PreservedAnalyses DropLoweredRangeAssumes::run(Module &M,
+                                               ModuleAnalysisManager &AM) {
+  auto *Assume = Intrinsic::getDeclarationIfExists(&M, Intrinsic::assume);
+  if (!Assume || Assume->use_empty())
+    return PreservedAnalyses::all();
+
+  auto &FAM = AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+  bool Changed = false;
+  for (User *U : make_early_inc_range(Assume->users())) {
+    auto *AI = dyn_cast<AssumeInst>(U);
+    if (!AI || AI->hasOperandBundles())
+      continue;
+    auto *Cmp = dyn_cast<ICmpInst>(AI->getArgOperand(0));
+    if (!Cmp || !Cmp->hasOneUse() ||
+        !Cmp->getMetadata(jeandle::Metadata::RangeCheck))
+      continue;
+    if (auto *AC = FAM.getCachedResult<AssumptionAnalysis>(*AI->getFunction()))
+      AC->unregisterAssumption(AI);
+    AI->eraseFromParent();
+    Cmp->eraseFromParent();
+    Changed = true;
+  }
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+
 bool llvm::isJavaCheckBranch(const BranchInst &BI) {
   if (!BI.isConditional() || isa<Constant>(BI.getCondition()))
     return false;
@@ -241,7 +270,10 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
     bool ArrayAccess = false, LeafTraversal = true;
     unsigned Instructions = 0;
     uint64_t StateOperands = 0;
-    for (BasicBlock *BB : L->blocks())
+    bool Residual = false;
+    for (BasicBlock *BB : L->blocks()) {
+      Residual |= BB->getTerminator()->getMetadata(
+                      "loop_constrainer.loop.clone") != nullptr;
       for (Instruction &I : *BB) {
         ++Instructions;
         ArrayAccess |= I.getMetadata("jeandle.array.access") != nullptr;
@@ -256,6 +288,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
           LeafTraversal &= !I.mayHaveSideEffects() && !I.mayReadOrWriteMemory();
         }
       }
+    }
     if (!ArrayAccess || Instructions > 80)
       continue;
     if (!SE)
@@ -266,9 +299,12 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
     // With another exit (e.g. a retained bounds check), unrolling can
     // replicate the exit test as well as the access. Avoid the dispatch
     // and remainder for up to two groups of eight in that case.
-    bool Short =
-        Counted && (*Trips <= 8 || (*Trips <= 16 && !L->getExitingBlock()));
-    if (!Short && (!LeafTraversal || *Trips < 16 || Counted))
+    // For checked IRCE clones a new latch can carry the poll interval as
+    // its weight, which overestimates the number of remaining iterations.
+    bool DisableRuntime =
+        Residual ||
+        (Counted && (*Trips <= 8 || (*Trips <= 16 && !L->getExitingBlock())));
+    if (!DisableRuntime && (!LeafTraversal || *Trips < 16 || Counted))
       continue;
     // A short runtime loop otherwise pays for both unroll dispatch and an
     // epilogue after its checks have disappeared. Non-counted read-only
@@ -278,7 +314,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
     if (ID)
       append_range(MDs, drop_begin(ID->operands()));
     auto &C = F.getContext();
-    if (Short) {
+    if (DisableRuntime) {
       MDs.push_back(
           MDNode::get(C, MDString::get(C, "llvm.loop.unroll.runtime.disable")));
     } else {
@@ -424,10 +460,19 @@ public:
       const SCEV *Step = AR->getStepRecurrence(SE);
       ICmpInst::Predicate Ordered;
       if (Step->isOne()) {
-        if (!SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, AR->getStart(),
-                                         LimitS))
+        if (SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULE, AR->getStart(),
+                                        LimitS))
+          Ordered = ICmpInst::ICMP_ULT;
+        // A signed Java entry test compares the current value, while
+        // the latch compares the next. Query the original strict test so
+        // SCEV need not infer non-wrapping addition for start + 1.
+        else if (BI->getParent() == L->getLoopLatch() &&
+                 SE.isLoopEntryGuardedByCond(
+                     L, ICmpInst::ICMP_SLT,
+                     SE.getMinusSCEV(AR->getStart(), Step), LimitS))
+          Ordered = ICmpInst::ICMP_SLT;
+        else
           continue;
-        Ordered = ICmpInst::ICMP_ULT;
       } else if (Step->isAllOnesValue()) {
         if (!SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_UGE, AR->getStart(),
                                          LimitS))
@@ -663,7 +708,10 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
         // A same-block PHI reads the previous iteration on its incoming
         // edge. Bypassing the header would also bypass that recurrence.
         if (User && User->getParent() == &BB) {
-          if (isa<PHINode>(User) && User != &I) {
+          // A two-input self-PHI has just one seed. With another
+          // backedge, that edge can reset the value carried by the self-edge.
+          if (auto *Phi = dyn_cast<PHINode>(User);
+              Phi && (Phi != &I || Phi->getNumIncomingValues() != 2)) {
             Duplicable = false;
             break;
           }
@@ -904,36 +952,31 @@ static bool isColdNullGuard(BranchInst &BI, ICmpInst *Cmp,
          isa<ConstantInt>(Request->getFalseValue());
 }
 
-static bool isFirstFieldRead(BasicBlock *BB, GetElementPtrInst &Addr,
-                             unsigned &Budget) {
-  if (!Budget || Addr.getNumIndices() != 1 || !Addr.hasOneUse())
-    return false;
-  --Budget;
-  auto *Load = dyn_cast<LoadInst>(*Addr.user_begin());
-  if (!Load || !Load->isUnordered())
-    return false;
-  Type *Ty = Load->getType();
-  if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
-    return false;
-
-  // This is only a profitability estimate. The machine pass decides
-  // whether the target can actually fold the check into this load.
-  const DataLayout &DL = Addr.getDataLayout();
-  APInt Offset(DL.getIndexTypeSizeInBits(Addr.getType()), 0);
-  constexpr uint64_t PageSize = 4096;
-  if (!Addr.accumulateConstantOffset(DL, Offset) || Offset.isNegative() ||
-      Offset.uge(PageSize) ||
-      DL.getTypeStoreSize(Ty).getFixedValue() >
-          PageSize - Offset.getZExtValue())
-    return false;
-
+// The first memory access must be able to absorb the check. A later
+// field read can use the same non-null fact even at a larger offset.
+static bool startsWithFieldRead(BasicBlock *BB,
+                                const SmallPtrSetImpl<LoadInst *> &Reads,
+                                DominatorTree &DT, unsigned &Budget) {
   while (BB && BB->getSinglePredecessor()) {
     for (Instruction &I : *BB) {
       if (!Budget)
         return false;
       --Budget;
-      if (&I == Load)
-        return true;
+      auto *Load = dyn_cast<LoadInst>(&I);
+      if (Load && Reads.contains(Load)) {
+        auto *Addr = cast<GetElementPtrInst>(Load->getPointerOperand());
+        const DataLayout &DL = Addr->getDataLayout();
+        APInt Offset(DL.getIndexTypeSizeInBits(Addr->getType()), 0);
+        constexpr uint64_t PageSize = 4096;
+        if (!Addr->accumulateConstantOffset(DL, Offset) ||
+            Offset.isNegative() || Offset.uge(PageSize) ||
+            DL.getTypeStoreSize(Load->getType()).getFixedValue() >
+                PageSize - Offset.getZExtValue())
+          return false;
+        return all_of(Reads, [&](LoadInst *Other) {
+          return Other == Load || DT.dominates(Load, Other);
+        });
+      }
       if (isa<CallBase>(I) || I.mayReadOrWriteMemory() ||
           I.mayHaveSideEffects())
         return false;
@@ -943,28 +986,37 @@ static bool isFirstFieldRead(BasicBlock *BB, GetElementPtrInst &Addr,
   return false;
 }
 
-// Speculating on a single cold field read can replace an implicit check
+// Speculating on a cold field read can replace an implicit check
 // with a separate explicit branch. Keep the original check and its state
 // when no other program use can benefit from the non-null fact.
-static bool hasOnlyColdFieldRead(CallInst &Marker, DominatorTree &DT,
-                                 unsigned &Budget) {
+static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
+                                  unsigned &Budget) {
   Value *Arg = Marker.getArgOperand(0);
   ICmpInst *Cmp = nullptr;
-  GetElementPtrInst *Addr = nullptr;
+  SmallPtrSet<LoadInst *, 4> Reads;
   for (Use &U : Arg->uses()) {
     if (!Budget)
       return false;
     --Budget;
     if (U.getUser() == &Marker || isDeoptStateUse(U))
       continue;
-    if (!Cmp && isa<ICmpInst>(U.getUser()))
+    if (!Cmp && isa<ICmpInst>(U.getUser())) {
       Cmp = cast<ICmpInst>(U.getUser());
-    else if (!Addr && isa<GetElementPtrInst>(U.getUser()))
-      Addr = cast<GetElementPtrInst>(U.getUser());
-    else
+      continue;
+    }
+    auto *Addr = dyn_cast<GetElementPtrInst>(U.getUser());
+    if (!Addr || Addr->getNumIndices() != 1 || !Addr->hasAllConstantIndices() ||
+        !Addr->hasOneUse())
       return false;
+    auto *Load = dyn_cast<LoadInst>(*Addr->user_begin());
+    if (!Load || !Load->isUnordered())
+      return false;
+    Type *Ty = Load->getType();
+    if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
+      return false;
+    Reads.insert(Load);
   }
-  if (!Cmp || !Addr || !Cmp->isEquality() ||
+  if (!Cmp || Reads.empty() || !Cmp->isEquality() ||
       !isa<ConstantPointerNull>(Cmp->getOperand(1)) ||
       !DT.dominates(&Marker, Cmp))
     return false;
@@ -1002,7 +1054,7 @@ static bool hasOnlyColdFieldRead(CallInst &Marker, DominatorTree &DT,
     if (U.getUser() != Guard && U.getUser() != Request && !isDeoptStateUse(U))
       return false;
   }
-  return isFirstFieldRead(Pass, *Addr, Budget);
+  return startsWithFieldRead(Pass, Reads, DT, Budget);
 }
 
 // A profile guard may only specialize checks exposed by the caller or an
@@ -1076,8 +1128,8 @@ static bool resolveArgumentNullProfiles(Function &F,
       break;
     if (Consumed && match(Marker->getArgOperand(1), m_One()) &&
         Tests.erase(Marker->getArgOperand(0)) &&
-        hasOnlyColdFieldRead(*Marker, FAM.getResult<DominatorTreeAnalysis>(F),
-                             Budget))
+        hasOnlyColdFieldReads(*Marker, FAM.getResult<DominatorTreeAnalysis>(F),
+                              Budget))
       Consumed = false;
   }
   for (auto [Marker, Consumed] : Decisions) {

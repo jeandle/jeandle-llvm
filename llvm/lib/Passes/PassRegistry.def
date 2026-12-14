@@ -99,6 +99,7 @@ MODULE_PASS("inliner-ml-advisor-release",
 MODULE_PASS("inliner-wrapper", ModuleInlinerWrapperPass())
 MODULE_PASS("inliner-wrapper-no-mandatory-first",
             ModuleInlinerWrapperPass(getInlineParams(), false))
+MODULE_PASS("jeandle-drop-lowered-range-assumes", DropLoweredRangeAssumes())
 MODULE_PASS("jeandle-oop-comparisons", OopComparisons())
 MODULE_PASS("expand-narrow-oop-cast", ExpandNarrowOopCast())
 MODULE_PASS("verify-jeandle-oop-casts", VerifyJeandleOopCasts())

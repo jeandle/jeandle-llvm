@@ -1,5 +1,5 @@
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=30 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=LIMIT
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=30 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=LIMIT
 
 declare hotspotcc void @jeandle.safepoint_poll()
