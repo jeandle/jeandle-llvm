@@ -25,7 +25,6 @@ add_llvm_component_library(LLVMJeandleTransforms
   RepeatedConstantFolding.cpp
   SafepointCoverageVerifier.cpp
   SafepointPollElimination.cpp
-  SafepointPollNormalization.cpp
   SafepointStripMining.cpp
   SafepointUtils.cpp
   TLSPointerRewrite.cpp

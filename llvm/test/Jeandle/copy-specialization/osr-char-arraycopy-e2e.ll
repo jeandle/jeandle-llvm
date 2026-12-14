@@ -1218,7 +1218,7 @@ declare void @llvm.memset.p1.i32(ptr addrspace(1) writeonly captures(none), i8, 
 declare i64 @llvm.read_register.i64(metadata) #9
 
 ; Function Attrs: noinline
-define private hotspotcc void @jeandle.safepoint_poll() #7 {
+define private hotspotcc void @jeandle.safepoint_poll() nounwind #7 {
 entry:
   %0 = load volatile i64, ptr addrspace(2) inttoptr (i64 1160 to ptr addrspace(2)), align 4
   %1 = and i64 %0, 1

@@ -42,7 +42,7 @@ exit:
 
 !java-method-compilation = !{}
 
-attributes #0 = { "lower-phase"="1" "noinline" }
+attributes #0 = { noinline nounwind "lower-phase"="1" }
 
 ; CHECK-LABEL: @invariant_self_phi(
 ; CHECK:       body:

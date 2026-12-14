@@ -32,6 +32,21 @@ static bool
 runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
         function_ref<AAResults &(Function &)> GetAAR, ProfileSummaryInfo &PSI,
         function_ref<AssumptionCache &(Function &)> GetAssumptionCache) {
+#ifndef NDEBUG
+  // Phase 0 runs on frontend IR and after each inlining round, before CFG
+  // cleanup can hide an unexpected unwind edge on a poll.
+  if (const Function *Poll = M.getFunction("jeandle.safepoint_poll")) {
+    for (const Use &U : Poll->uses()) {
+      const auto *CB = dyn_cast<CallBase>(U.getUser());
+      if (!CB || !CB->isCallee(&U))
+        continue;
+      assert(isa<CallInst>(CB) && CB->getCalledFunction() == Poll &&
+             "safepoint poll must be a direct call");
+      assert(CB->doesNotThrow() && "safepoint poll must be nounwind");
+    }
+  }
+#endif
+
   bool Changed = false;
   SmallSetVector<CallBase *, 16> Calls;
 

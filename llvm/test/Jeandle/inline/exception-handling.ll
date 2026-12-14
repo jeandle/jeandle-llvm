@@ -1,8 +1,7 @@
 ; RUN: opt -S -passes=jeandle-inline-driver -jeandle-vm-callback-log=%S/Inputs/exception-handling.cblog %s 2>&1 | FileCheck %s
 
-; The replayed callee has EH control flow. Inlining through an invoke should
-; keep the root's unwind path and clone any missing helper declarations from
-; the replay module.
+; Inlining through an invoke keeps the poll as a call with both deopt scopes
+; and preserves the unwind path for the throwing helper.
 
 @jeandle.personality = global ptr null
 
@@ -36,7 +35,8 @@ attributes #2 = { "monomorphic-target" }
 
 ; CHECK-LABEL: define hotspotcc i32 @root(
 ; CHECK-NOT: @callee_with_eh
-; CHECK: invoke hotspotcc void @leaf_may_throw()
+; CHECK: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 7, i32 7, i64 327695, ptr %OrigPcSlot, i32 3, i32 3) ]
+; CHECK-NEXT: invoke hotspotcc void @leaf_may_throw()
 ; CHECK-NEXT: to label %{{.*}} unwind label %[[UNWIND:.*]]
 ; CHECK-NOT: @callee_with_eh
 ; CHECK: [[UNWIND]]:
