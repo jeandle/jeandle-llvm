@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/OopComparisons.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
@@ -36,6 +37,15 @@ using namespace llvm::jeandle;
 
 STATISTIC(NumMergeInputScans, "Number of merge input use lists scanned");
 STATISTIC(NumDecodeUseScans, "Number of decode uses examined for retirement");
+
+STATISTIC(NumDeoptSlots, "Number of frame slots updated for retired decodes");
+STATISTIC(NumDeoptCalls, "Number of calls grouped for wide oop liveness");
+STATISTIC(NumWideUseScans, "Number of wide uses examined for liveness");
+STATISTIC(NumLivenessBlocks, "Number of blocks visited for wide oop liveness");
+STATISTIC(NumLivenessEdges,
+          "Number of predecessor edges examined for liveness");
+STATISTIC(NumLivenessBailouts,
+          "Number of decodes exceeding the liveness budget");
 
 // Keep the wide register available to ImplicitNullChecks. A deopt block can
 // also accept a failed speculative branch, so check the null edge of a direct
@@ -175,6 +185,9 @@ class OopComparisonFolder {
   /// access that addresses through the heap base register.
   const bool ZeroBased;
   mutable NarrowOopDeoptSlots Slots;
+  // Shared by all moved decodes in the function. Slot updates are mandatory
+  // even when we stop looking for opportunities to shorten wide lifetimes.
+  unsigned LivenessBudget = 65536;
   CmpSet KeepWide;
   CmpSet Folded;
   // A decode with a required wide use cannot move until only one comparison
@@ -566,29 +579,102 @@ class OopComparisonFolder {
     Detached.push_back(Cast);
   }
 
-  // Whether the wide value is still needed after the call that reports it.
-  bool liveAcrossCall(AddrSpaceCastInst &Wide, const CallBase &CB) const {
-    // A join or backedge use can be reached even when the call does not
-    // dominate it. Re-entering the decode block starts a new live range.
-    BasicBlock *Def = Wide.getParent();
-    SmallPtrSet<BasicBlock *, 1> Excluded{Def};
+  using CallLiveness = SmallDenseMap<const CallBase *, bool, 4>;
+
+  // Compute live-after for all calls dominated by this decode, before any
+  // frame slot becomes a new use of it. On exhaustion keep the dominance
+  // decisions intact: every dominated slot can safely use the wide value.
+  bool findLiveCalls(const AddrSpaceCastInst &Wide, CallLiveness &Calls) {
+    struct BlockLiveness {
+      const Instruction *LastUse = nullptr;
+      bool LiveOut = false;
+    };
+    SmallDenseMap<const BasicBlock *, BlockLiveness, 4> Blocks;
+    SmallVector<const BasicBlock *, 8> Worklist;
+    const BasicBlock *Def = Wide.getParent();
+    auto Record = [&](const BasicBlock *BB) -> BlockLiveness & {
+      auto [It, Inserted] = Blocks.try_emplace(BB);
+      // Re-entering the decode block starts a new lifetime.
+      if (Inserted && BB != Def)
+        Worklist.push_back(BB);
+      return It->second;
+    };
+
     for (const Use &U : Wide.uses()) {
-      auto *Usr = cast<Instruction>(U.getUser());
-      if (Usr == &CB)
-        continue;
-      const Instruction *Point = Usr;
-      if (auto *Phi = dyn_cast<PHINode>(Usr))
-        Point = Phi->getIncomingBlock(U)->getTerminator();
-      if (Point->getParent() == Def) {
-        if (CB.getParent() == Def && (&CB == Point || CB.comesBefore(Point)))
-          return true;
-        continue;
-      }
-      if (CB.getParent() == Def ||
-          isPotentiallyReachable(&CB, Point, &Excluded))
-        return true;
+      if (!LivenessBudget)
+        return false;
+      --LivenessBudget;
+      ++NumWideUseScans;
+      auto &Info = Record(useBlock(U));
+      const auto *I = cast<Instruction>(U.getUser());
+      // A phi reads its input on the edge, after a terminating invoke.
+      if (isa<PHINode>(I))
+        Info.LiveOut = true;
+      else if (!Info.LastUse || Info.LastUse->comesBefore(I))
+        Info.LastUse = I;
     }
-    return false;
+
+    // Every recorded block except Def needs the value on entry. A block
+    // already on the worklist need not be revisited when it becomes live-out.
+    while (!Worklist.empty()) {
+      if (!LivenessBudget)
+        return false;
+      --LivenessBudget;
+      ++NumLivenessBlocks;
+      for (const BasicBlock *Pred : predecessors(Worklist.pop_back_val())) {
+        if (!LivenessBudget)
+          return false;
+        --LivenessBudget;
+        ++NumLivenessEdges;
+        if (DT.isReachableFromEntry(Pred))
+          Record(Pred).LiveOut = true;
+      }
+    }
+
+    for (auto &[CB, Live] : Calls) {
+      if (!Live)
+        continue;
+      const auto Info = Blocks.lookup(CB->getParent());
+      Live = Info.LiveOut || (Info.LastUse && CB->comesBefore(Info.LastUse));
+    }
+    return true;
+  }
+
+  void rewriteSlots(ArrayRef<Use *> DeoptSlots, Value *Narrow,
+                    AddrSpaceCastInst *Moved) {
+    if (DeoptSlots.empty())
+      return;
+    NumDeoptSlots += DeoptSlots.size();
+    // With a heap base register a narrow slot would keep a second copy of
+    // the reference alive up to the call, also around a loop.
+    CallLiveness Calls;
+    if (Moved && ZeroBased) {
+      if (DeoptSlots.size() > LivenessBudget) {
+        LivenessBudget = 0;
+        ++NumLivenessBailouts;
+      } else {
+        LivenessBudget -= DeoptSlots.size();
+        bool HasDominatedCall = false;
+        for (Use *U : DeoptSlots) {
+          auto *CB = cast<CallBase>(U->getUser());
+          auto [It, Inserted] = Calls.try_emplace(CB, false);
+          if (Inserted) {
+            It->second = DT.dominates(Moved, CB);
+            HasDominatedCall |= It->second;
+          }
+        }
+        NumDeoptCalls += Calls.size();
+        if (HasDominatedCall && !findLiveCalls(*Moved, Calls))
+          ++NumLivenessBailouts;
+      }
+    }
+    for (Use *U : DeoptSlots) {
+      auto *CB = cast<CallBase>(U->getUser());
+      if (Moved && (Calls.empty() ? DT.dominates(Moved, CB) : Calls.lookup(CB)))
+        U->set(Moved);
+      else
+        Slots.narrow(*U, Narrow);
+    }
   }
 
   // Serves the remaining uses of a decode without it. Narrowable uses take
@@ -635,18 +721,7 @@ class OopComparisonFolder {
           track(Cast);
       foldOperands(*Cmp);
     }
-    for (Use *U : DeoptSlots) {
-      auto &CB = *cast<CallBase>(U->getUser());
-      // A wide value that lives past the call serves the slot at no cost.
-      // With a heap base register every frame state behind the guard takes
-      // the wide value: a narrow slot would keep a second copy of the
-      // reference alive up to the call, also around a loop.
-      if (Moved && DT.dominates(Moved, &CB) &&
-          (!ZeroBased || liveAcrossCall(*Moved, CB)))
-        U->set(Moved);
-      else
-        Slots.narrow(*U, Narrow);
-    }
+    rewriteSlots(DeoptSlots, Narrow, Moved);
     eraseCast(&Decode);
     // The moved decode takes over the name of the removed one.
     if (Moved && !Name.empty())

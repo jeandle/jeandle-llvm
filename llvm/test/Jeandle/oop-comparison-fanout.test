@@ -9,6 +9,11 @@
 # RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.pending.ll | FileCheck %s --check-prefix=PENDING
 # RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output %t.pending.ll 2>&1 | %python %s check 512 %}
 # RUN: %if asserts %{ %python %s 1024 | opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output 2>&1 | %python %s check 1024 %}
+# RUN: %python %s slots 512 > %t.slots.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.slots.ll | FileCheck %s --check-prefix=SLOTS
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output %t.slots.ll 2>&1 | %python %s work 512 %}
+# RUN: %if asserts %{ %python %s slots 2048 | opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output 2>&1 | %python %s work 2048 %}
+# RUN: %python %s exhaust | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefix=EXHAUST
 #
 # Exercise a shared decode with many comparisons, both when every other
 # operand must stay wide and when each comparison can retire its own decode.
@@ -40,7 +45,23 @@
 import json
 import sys
 
-if len(sys.argv) == 3:
+if sys.argv[1:2] == ["work"]:
+    stats = json.load(sys.stdin)
+    if stats.get("jeandle-oop-comparisons.NumLivenessBailouts", 0):
+        sys.exit("Unexpected fallback to wide frame slots")
+    n = int(sys.argv[2])
+    for name, count in (("NumWideUseScans", 2 * n), ("NumDeoptSlots", 4 * n),
+                        ("NumDeoptCalls", 2 * n)):
+        actual = stats.get("jeandle-oop-comparisons." + name, 0)
+        if actual != count:
+            sys.exit(f"Expected {count} {name}, got {actual}")
+    for name in ("NumLivenessBlocks", "NumLivenessEdges"):
+        actual = stats.get("jeandle-oop-comparisons." + name, 0)
+        if not 0 < actual <= 4:
+            sys.exit(f"Unexpected CFG work: {actual} {name}")
+    sys.exit(0)
+
+if sys.argv[1:2] == ["check"]:
     stats = json.load(sys.stdin)
     scans = stats["jeandle-oop-comparisons.NumDecodeUseScans"]
     if not 0 < scans <= 8 * int(sys.argv[2]):
@@ -54,6 +75,54 @@ declare void @observe(i1) "gc-leaf-function"
 !java-method-compilation = !{!0}
 !0 = !{i1 true}
 ''')
+
+# Each poll has two slots for the same object. The last wide use precedes
+# all the polls, in either the same block or a separate predecessor.
+# SLOTS-LABEL: @local(
+# SLOTS-COUNT-512: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) %n, i64 65552, ptr addrspace(3) %n) ]
+# SLOTS-LABEL: @split(
+# SLOTS-COUNT-512: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) %n, i64 65552, ptr addrspace(3) %n) ]
+#
+# Exhaust the function's liveness budget with many operands on a single
+# instruction. Only the dominated poll may reference the moved decode.
+# EXHAUST-LABEL: @exhaust(
+# EXHAUST: read:
+# EXHAUST-NEXT: %w = addrspacecast
+# EXHAUST: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 12, ptr addrspace(1) %w, i64 65548, ptr addrspace(1) %w) ]
+# EXHAUST: exit:
+# EXHAUST-NEXT: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) %n, i64 65552, ptr addrspace(3) %n) ]
+if sys.argv[1:2] in (["slots"], ["exhaust"]):
+    print('''declare void @poll()
+declare void @consume(...) "gc-leaf-function"
+!1 = !{!"branch_weights", i32 1, i32 9}''')
+    poll = ('  call void @poll() [ "deopt"(i64 0, i32 1, i32 1, '
+            'i64 12, ptr addrspace(1) %w, i64 65548, ptr addrspace(1) %w) ]')
+    exhaust = sys.argv[1] == "exhaust"
+    for name in (("exhaust",) if exhaust else ("local", "split")):
+        print(f'''define void @{name}(ptr addrspace(3) %n, i1 %c) "java-method"="0" {{
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %ok = icmp ne ptr addrspace(1) %w, null
+  br i1 %ok, label %read, label %exit, !prof !1
+read:''')
+        if exhaust:
+            args = ", ".join(["ptr addrspace(1) %w"] * 65536)
+            print(f"  call void (...) @consume({args})")
+            print(poll)
+        else:
+            n = int(sys.argv[2])
+            if name == "split":
+                print("  br i1 %c, label %use, label %exit\nuse:")
+            for i in range(n):
+                print("  call void @sink(ptr addrspace(1) %w)")
+            if name == "split":
+                print("  br label %calls\ncalls:")
+            for i in range(n):
+                print(poll)
+        print("  br label %exit\nexit:")
+        if exhaust:
+            print(poll)
+        print("  ret void\n}")
+    sys.exit(0)
 
 # Removing a decode/encode pair brings the other operand within the oop
 # base query budget. The comparison becomes a candidate during folding.

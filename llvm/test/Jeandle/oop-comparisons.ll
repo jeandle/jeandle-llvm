@@ -520,3 +520,48 @@ attributes #1 = { "jeandle-implicit-null-check" }
 !1 = !{i1 true}
 !2 = !{i1 true, i1 false}
 !7 = !{!"branch_weights", i32 1, i32 9}
+
+; A phi reads its input on the outgoing edge of the invoke, even when the
+; invoke is also the last ordinary instruction of the decode block.
+define ptr addrspace(1) @phi_on_invoke(ptr addrspace(3) %n) #0 personality ptr @personality {
+; COMMON-LABEL: @phi_on_invoke(
+; COMMON: invoke void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w) ]
+; COMMON: %p = phi ptr addrspace(1) [ %w, %read ], [ null, %entry ]
+entry:
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %test = icmp ne ptr addrspace(1) %w, null
+  br i1 %test, label %read, label %join, !prof !7
+read:
+  invoke void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w) ]
+      to label %join unwind label %unwind
+join:
+  %p = phi ptr addrspace(1) [ %w, %read ], [ null, %entry ]
+  ret ptr addrspace(1) %p
+unwind:
+  %ex = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %ex
+}
+
+; Re-entering the block that defines the decode begins a new lifetime.
+; An ordinary argument of the last call is not a use after that call.
+define void @new_decode_on_backedge(ptr addrspace(1) %slot, i1 %more) #0 {
+; COMMON-LABEL: @new_decode_on_backedge(
+; COMMON: %w = addrspacecast
+; COMMON: call void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w) ]
+; ZERO: call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 4, i32 4, i64 16, ptr addrspace(3) %n) ]
+; BASE: call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 4, i32 4, i64 12, ptr addrspace(1) %w) ]
+  br label %head
+head:
+  %n = load atomic ptr addrspace(3), ptr addrspace(1) %slot unordered, align 4
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %test = icmp ne ptr addrspace(1) %w, null
+  br i1 %test, label %read, label %exit, !prof !7
+read:
+  call void @poll() [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w) ]
+  br label %latch
+latch:
+  call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 4, i32 4, i64 12, ptr addrspace(1) %w) ]
+  br i1 %more, label %head, label %exit
+exit:
+  ret void
+}

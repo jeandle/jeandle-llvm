@@ -37,6 +37,7 @@
 #include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -854,10 +855,161 @@ static bool hasProgramUse(Use &U, unsigned &Budget, unsigned Depth = 0) {
   return false;
 }
 
+static bool isDeoptStateUse(const Use &U) {
+  auto *CB = dyn_cast<CallBase>(U.getUser());
+  return CB &&
+         (isa<DbgInfoIntrinsic>(CB) ||
+          CB->isOperandBundleOfType(LLVMContext::OB_deopt, U.getOperandNo()));
+}
+
+// Match the cold hint emitted by the Java frontend. Branch weights are
+// 32-bit, so the scaled failure weight fits in 64 bits.
+static bool hasColdNullEdge(BranchInst &BI, unsigned Fail) {
+  uint64_t Success, Failure;
+  if (!extractBranchWeights(BI, Success, Failure))
+    return false;
+  if (Fail == 0)
+    std::swap(Success, Failure);
+  return Failure && Success >= 1048575 * Failure;
+}
+
+// A normal Java guard can also use the comparison to select the trap
+// request. Only that guard's terminating deopt may consume the request.
+static bool isColdNullGuard(BranchInst &BI, ICmpInst *Cmp,
+                            SelectInst *&Request) {
+  auto *Origin = BI.getMetadata(jeandle::Metadata::NullCheck);
+  if (!Origin || !BI.isConditional() || !hasColdNullEdge(BI, 1))
+    return false;
+  Use *Condition, *WC;
+  BasicBlock *Pass, *Fail;
+  if (!parseWidenableBranch(&BI, Condition, WC, Pass, Fail) ||
+      (Condition ? Condition->get() : nullptr) != Cmp)
+    return false;
+  auto *Deopt = Fail->getTerminatingDeoptimizeCall();
+  if (!Deopt || !Deopt->hasFnAttr(jeandle::Metadata::ImplicitNullCheck) ||
+      Deopt->arg_empty())
+    return false;
+  if (!Cmp)
+    return &BI.getParent()->front() == WC->get() &&
+           BI.getPrevNode() == WC->get() && &Fail->front() == Deopt;
+
+  if (Cmp->getMetadata(jeandle::Metadata::NullCheck) != Origin)
+    return false;
+  Request = dyn_cast<SelectInst>(Deopt->getArgOperand(0));
+  if (!Request)
+    return &Fail->front() == Deopt && isa<ConstantInt>(Deopt->getArgOperand(0));
+  return &Fail->front() == Request && Request->getNextNode() == Deopt &&
+         Request->hasOneUse() && Request->getCondition() == Cmp &&
+         isa<ConstantInt>(Request->getTrueValue()) &&
+         isa<ConstantInt>(Request->getFalseValue());
+}
+
+static bool isFirstFieldRead(BasicBlock *BB, GetElementPtrInst &Addr,
+                             unsigned &Budget) {
+  if (!Budget || Addr.getNumIndices() != 1 || !Addr.hasOneUse())
+    return false;
+  --Budget;
+  auto *Load = dyn_cast<LoadInst>(*Addr.user_begin());
+  if (!Load || !Load->isUnordered())
+    return false;
+  Type *Ty = Load->getType();
+  if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
+    return false;
+
+  // This is only a profitability estimate. The machine pass decides
+  // whether the target can actually fold the check into this load.
+  const DataLayout &DL = Addr.getDataLayout();
+  APInt Offset(DL.getIndexTypeSizeInBits(Addr.getType()), 0);
+  constexpr uint64_t PageSize = 4096;
+  if (!Addr.accumulateConstantOffset(DL, Offset) || Offset.isNegative() ||
+      Offset.uge(PageSize) ||
+      DL.getTypeStoreSize(Ty).getFixedValue() >
+          PageSize - Offset.getZExtValue())
+    return false;
+
+  while (BB && BB->getSinglePredecessor()) {
+    for (Instruction &I : *BB) {
+      if (!Budget)
+        return false;
+      --Budget;
+      if (&I == Load)
+        return true;
+      if (isa<CallBase>(I) || I.mayReadOrWriteMemory() ||
+          I.mayHaveSideEffects())
+        return false;
+    }
+    BB = BB->getSingleSuccessor();
+  }
+  return false;
+}
+
+// Speculating on a single cold field read can replace an implicit check
+// with a separate explicit branch. Keep the original check and its state
+// when no other program use can benefit from the non-null fact.
+static bool hasOnlyColdFieldRead(CallInst &Marker, DominatorTree &DT,
+                                 unsigned &Budget) {
+  Value *Arg = Marker.getArgOperand(0);
+  ICmpInst *Cmp = nullptr;
+  GetElementPtrInst *Addr = nullptr;
+  for (Use &U : Arg->uses()) {
+    if (!Budget)
+      return false;
+    --Budget;
+    if (U.getUser() == &Marker || isDeoptStateUse(U))
+      continue;
+    if (!Cmp && isa<ICmpInst>(U.getUser()))
+      Cmp = cast<ICmpInst>(U.getUser());
+    else if (!Addr && isa<GetElementPtrInst>(U.getUser()))
+      Addr = cast<GetElementPtrInst>(U.getUser());
+    else
+      return false;
+  }
+  if (!Cmp || !Addr || !Cmp->isEquality() ||
+      !isa<ConstantPointerNull>(Cmp->getOperand(1)) ||
+      !DT.dominates(&Marker, Cmp))
+    return false;
+
+  auto *BI = dyn_cast<BranchInst>(Cmp->getParent()->getTerminator());
+  if (!BI || !BI->isConditional())
+    return false;
+  SelectInst *Request = nullptr;
+  BasicBlock *Pass = BI->getSuccessor(0);
+  User *Guard = BI;
+  if (Cmp->getPredicate() == ICmpInst::ICMP_NE) {
+    if (!isColdNullGuard(*BI, Cmp, Request))
+      return false;
+    Guard = cast<User>(BI->getCondition());
+  } else {
+    // A synthesized receiver check has no cold hint of its own. Require
+    // the adjacent empty Java guard that CheckPreparation will remove.
+    if (BI->getCondition() != Cmp ||
+        !BI->getMetadata(LLVMContext::MD_make_implicit) ||
+        (BI->getMetadata(LLVMContext::MD_prof) && !hasColdNullEdge(*BI, 0)) ||
+        Pass->getTerminatingDeoptimizeCall() != &Pass->front())
+      return false;
+    BasicBlock *Next = BI->getSuccessor(1);
+    auto *Empty = dyn_cast<BranchInst>(Next->getTerminator());
+    if (!Next->getSinglePredecessor() || !Empty ||
+        !isColdNullGuard(*Empty, nullptr, Request))
+      return false;
+    Pass = Empty->getSuccessor(0);
+  }
+
+  for (Use &U : Cmp->uses()) {
+    if (!Budget)
+      return false;
+    --Budget;
+    if (U.getUser() != Guard && U.getUser() != Request && !isDeoptStateUse(U))
+      return false;
+  }
+  return isFirstFieldRead(Pass, *Addr, Budget);
+}
+
 // A profile guard may only specialize checks exposed by the caller or an
 // inlined callee. Passing the value to an opaque call cannot use this fact.
 static bool resolveArgumentNullProfiles(Function &F,
-                                        FunctionAnalysisManager &FAM) {
+                                        FunctionAnalysisManager &FAM,
+                                        bool IsJavaMethod) {
   Function *Profile =
       F.getParent()->getFunction("jeandle.argument.null.profile");
   if (!Profile)
@@ -917,6 +1069,17 @@ static bool resolveArgumentNullProfiles(Function &F,
       break;
     }
   }
+  // Spend only the remaining search budget on profitability. Classify
+  // each argument once, before any marker or comparison is rewritten.
+  for (auto &[Marker, Consumed] : Decisions) {
+    if (!IsJavaMethod || !Budget)
+      break;
+    if (Consumed && match(Marker->getArgOperand(1), m_One()) &&
+        Tests.erase(Marker->getArgOperand(0)) &&
+        hasOnlyColdFieldRead(*Marker, FAM.getResult<DominatorTreeAnalysis>(F),
+                             Budget))
+      Consumed = false;
+  }
   for (auto [Marker, Consumed] : Decisions) {
     Value *Arg = Marker->getArgOperand(0);
     IRBuilder<> B(Marker);
@@ -974,9 +1137,10 @@ PreservedAnalyses CheckPreparation::run(Function &F,
                                         FunctionAnalysisManager &FAM) {
   if (F.isDeclaration())
     return PreservedAnalyses::all();
-  bool Changed = resolveArgumentNullProfiles(F, FAM);
-  if (F.getParent()->getNamedMetadata(
-          jeandle::Metadata::JavaMethodCompilation)) {
+  bool IsJavaMethod =
+      F.getParent()->getNamedMetadata(jeandle::Metadata::JavaMethodCompilation);
+  bool Changed = resolveArgumentNullProfiles(F, FAM, IsJavaMethod);
+  if (IsJavaMethod) {
     auto ShouldDrop = [&](Value *Condition, BasicBlock &, CallInst &Deopt) {
       return Condition == ConstantInt::getTrue(F.getContext()) ||
              hasConditionalVirtualState(Deopt);

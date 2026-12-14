@@ -1,5 +1,5 @@
 ; RUN: opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S %s | FileCheck %s
-; RUN: sed -e '/^attributes /s/ "use-compressed-oops"//' -e 's/^!java-method-compilation = !{}/!java-method-compilation = !{!3}/' %s | opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S | FileCheck %s
+; RUN: sed -e '/^  uselistorder/d' -e '/^attributes /s/ "use-compressed-oops"//' -e 's/^!java-method-compilation = !{}/!java-method-compilation = !{!3}/' %s | opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S | FileCheck %s
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare void @poll()
@@ -274,5 +274,30 @@ define i32 @walk(ptr addrspace(3) %head) #0 gc "hotspotgc" {
     br label %loop
   exit:
     ret i32 %acc
+}
+
+; The same static call reads the previous iteration's relocated argument.
+; Both frame slots can share the wide root, including on the backedge.
+; Exercise both use-list orders in the two runs above.
+define void @repeated_argument(ptr addrspace(3) %n, i1 %again) #0 gc "hotspotgc" {
+; CHECK-LABEL: @repeated_argument(
+; CHECK: [[W:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %n)
+; CHECK: loop:
+; CHECK-NEXT: [[P:%.*]] = phi ptr addrspace(1) [ [[W]], %read ], [ [[R:%.*]], %loop ]
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) [[P]], i64 65548, ptr addrspace(1) [[P]])
+; CHECK-SAME: "gc-live"(ptr addrspace(1) [[P]])
+; CHECK-NEXT: [[R]] = call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate.p1
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %test = icmp ne ptr addrspace(1) %w, null
+  br i1 %test, label %read, label %exit, !prof !1
+read:
+  br label %loop
+loop:
+  call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 3, i32 3, i64 12, ptr addrspace(1) %w, i64 65548, ptr addrspace(1) %w) ]
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void
+  uselistorder ptr addrspace(1) %w, { 3, 2, 1, 0 }
 }
 ; CHECK: attributes #[[ATTR]] = { {{.*}}"use-compressed-oops"

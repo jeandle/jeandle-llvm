@@ -1,0 +1,192 @@
+# RUN: %python %s > %t.ll
+# RUN: opt -passes=jeandle-check-preparation -verify-each -S %t.ll | FileCheck %s
+# RUN: opt -passes='jeandle-check-preparation,simplifycfg,instcombine' -verify-each -S %t.ll | FileCheck %s --check-prefix=CLEAN
+# RUN: sed '/!java-method-compilation/d' %t.ll | opt -passes=jeandle-check-preparation -verify-each -S | FileCheck %s --check-prefix=NOJAVA
+
+print('''
+declare i1 @jeandle.argument.null.profile(ptr addrspace(1), i1)
+declare i1 @llvm.experimental.widenable.condition()
+declare i32 @llvm.experimental.deoptimize.i32(...)
+declare void @opaque(ptr addrspace(1))
+declare void @observe(i32)
+attributes #0 = { "jeandle-implicit-null-check" }
+!java-method-compilation = !{}
+!0 = !{i32 1}
+!1 = !{!"branch_weights", i32 1048575, i32 1}
+!2 = !{!"branch_weights", i32 1, i32 1048575}
+!3 = !{!"branch_weights", i32 1048575, i32 0}
+!4 = !{}
+''')
+
+ordinary = '''
+  %test = icmp ne ptr addrspace(1) %arg, null, !jeandle.null.check !0
+  %wc = call i1 @llvm.experimental.widenable.condition()
+  %condition = and i1 %test, %wc
+  br i1 %condition, label %pass, label %fail, !prof !1, !jeandle.null.check !0
+fail:
+  %request = select i1 %test, i32 -139, i32 -10
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 %request) #0 ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %r
+'''
+
+synthetic = '''
+  %test = icmp eq ptr addrspace(1) %arg, null
+  br i1 %test, label %trap, label %guard, !make.implicit !4
+trap:
+  %d = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -10) ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %d
+guard:
+  %wc = call i1 @llvm.experimental.widenable.condition()
+  br i1 %wc, label %pass, label %fail, !prof !1, !jeandle.null.check !0
+fail:
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -139) #0 ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %r
+'''
+
+
+def emit(name, check=ordinary, *, offset=12, element="i8", entry="", before="", after="",
+         expected="true", load="atomic i32, ptr addrspace(1) %addr unordered, align 4"):
+    print(f'''
+define i32 @{name}(ptr addrspace(1) %arg, i64 %index) {{
+entry:
+  {entry}
+  %ok = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 {expected})
+  br i1 %ok, label %check, label %speculate
+speculate:
+  %s = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -164) ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %s
+check:
+{check}
+pass:
+  {before}
+  %addr = getelementptr {element}, ptr addrspace(1) %arg, i64 {offset}
+  %value = load {load}
+  {after}
+  ret i32 %value
+}}''')
+
+
+# Preserve the original check and trap request even when the result of
+# the field read has several uses.
+# CHECK-LABEL: @field(
+# CHECK: br i1 true, label %check, label %speculate
+# CHECK: %test = icmp ne ptr addrspace(1) %arg, null
+# CHECK: %request = select i1 %test, i32 -139, i32 -10
+# CHECK: @llvm.experimental.deoptimize.i32(i32 %request) {{.*}}[ "deopt"(ptr addrspace(1) %arg) ]
+# CHECK: load atomic i32
+# CLEAN-LABEL: @field(
+# CLEAN-NEXT: entry:
+# CLEAN-NEXT: %test = icmp ne ptr addrspace(1) %arg, null
+# CLEAN: %request = select i1 %test, i32 -139, i32 -10
+# CLEAN: load atomic i32
+emit("field", before="br label %read\nread:",
+     after='call void @observe(i32 %value) ["deopt"(i1 %test)]')
+
+# Without a Java method compilation the empty guard will not be removed.
+# NOJAVA-LABEL: @handle(
+# NOJAVA: br i1 %{{.*}}, label %check, label %speculate
+# NOJAVA: br i1 %wc, label %pass, label %fail
+# NOJAVA-LABEL: @always_null(
+# CHECK-LABEL: @handle(
+# CHECK: br i1 true, label %check, label %speculate
+# CHECK: %test = icmp eq ptr addrspace(1) %arg, null
+# CHECK: br i1 %test, label %trap, label %guard, !make.implicit
+# CHECK: @llvm.experimental.deoptimize.i32(i32 -10)
+# CHECK: br i1 true, label %pass, label %fail
+# CHECK: load atomic i32
+# CLEAN-LABEL: @handle(
+# CLEAN-NEXT: entry:
+# CLEAN-NEXT: %test = icmp eq ptr addrspace(1) %arg, null
+# CLEAN-NEXT: br i1 %test, label %trap, label %pass, !make.implicit
+# CLEAN: @llvm.experimental.deoptimize.i32(i32 -10)
+# CLEAN: load atomic i32
+emit("handle", synthetic, offset=4092)
+
+# Each of the following still needs its speculation guard.
+# CHECK-LABEL: @always_null(
+# CHECK: icmp eq i1 {{%.*}}, false
+emit("always_null", expected="false")
+# CHECK-LABEL: @forwarded(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("forwarded", after="call void @opaque(ptr addrspace(1) %arg)")
+# CHECK-LABEL: @two_reads(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("two_reads", after="%other = load i32, ptr addrspace(1) %addr")
+# CHECK-LABEL: @two_fields(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("two_fields", after="""%addr2 = getelementptr i8, ptr addrspace(1) %arg, i64 16
+  %other = load i32, ptr addrspace(1) %addr2""")
+# CHECK-LABEL: @boolean_use(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("boolean_use", after="""%b = zext i1 %test to i32
+  call void @observe(i32 %b)""")
+# CHECK-LABEL: @shared_request(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("shared_request", ordinary.replace("  %r =", "  call void @observe(i32 %request)\n  %r ="))
+# CHECK-LABEL: @two_markers(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("two_markers", "%ok2 = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 true)" + ordinary)
+# CHECK-LABEL: @side_effect(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("side_effect", before="call void @observe(i32 1)\n  br label %next\nnext:")
+# CHECK-LABEL: @ordered(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("ordered", load="atomic i32, ptr addrspace(1) %addr acquire, align 4")
+# CHECK-LABEL: @volatile(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("volatile", load="volatile i32, ptr addrspace(1) %addr")
+# CHECK-LABEL: @negative(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("negative", offset=-4)
+# CHECK-LABEL: @cross_page(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("cross_page", offset=4093)
+# CHECK-LABEL: @dynamic(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("dynamic", offset="%index")
+# CHECK-LABEL: @aggregate(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("aggregate", element="[4 x i32]", offset="0, i64 3")
+# CHECK-LABEL: @no_origin(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("no_origin", ordinary.replace(", !jeandle.null.check !0", ""))
+# CHECK-LABEL: @no_permission(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("no_permission", ordinary.replace(" #0", ""))
+# CHECK-LABEL: @unweighted(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("unweighted", ordinary.replace(", !prof !1", ""))
+# CHECK-LABEL: @hot(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("hot", ordinary.replace("!prof !1", "!prof !2"))
+# CHECK-LABEL: @zero(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("zero", ordinary.replace("!prof !1", "!prof !3"))
+# CHECK-LABEL: @handle_no_hint(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("handle_no_hint", synthetic.replace(", !make.implicit !4", ""))
+# CHECK-LABEL: @handle_no_permission(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("handle_no_permission", synthetic.replace(" #0", ""))
+# CHECK-LABEL: @handle_hot(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("handle_hot", synthetic.replace("!make.implicit !4", "!make.implicit !4, !prof !1"))
+# CHECK-LABEL: @handle_mixed(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("handle_mixed", synthetic.replace("br i1 %wc", """%valid = icmp ne i64 %index, 0
+  %mixed = and i1 %valid, %wc
+  br i1 %mixed"""))
+
+# A long path must not exhaust the budget for ordinary profile decisions.
+# CHECK-LABEL: @budget(
+# CHECK: br i1 %{{.*}}, label %other_pass, label %speculate
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+other_marker = """%other = inttoptr i64 %index to ptr addrspace(1)
+  %ok2 = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %other, i1 true)
+  br i1 %ok2, label %other_pass, label %speculate
+other_pass:
+  %other_test = icmp ne ptr addrspace(1) %other, null
+  %b = zext i1 %other_test to i32
+  call void @observe(i32 %b)"""
+emit("budget", entry=other_marker,
+     before="\n".join(f"%x{i} = add i64 %index, {i}" for i in range(16384)))
