@@ -2,9 +2,8 @@
 ; RUN: opt -S -passes='java-op-length-folding,loop-simplify,break-crit-edges,loop(loop-rotate,indvars,loop-deletion),loop-unroll<O3;no-partial;no-runtime;no-upperbound;full-unroll-max=128>,instcombine,simplifycfg,partial-escape-iterative' -jeandle-vm-callback-log=%S/partial-escape/Inputs/773_copy_fold_concrete_src.cblog -verify-each %s | FileCheck %s
 ; RUN: opt -S -passes='java-op-length-folding,loop-simplify,loop(loop-rotate,indvars,loop-deletion),loop-unroll<O3;no-partial;no-runtime;no-upperbound;full-unroll-max=128>,instcombine,simplifycfg,partial-escape-iterative' -jeandle-vm-callback-log=%S/partial-escape/Inputs/773_copy_fold_concrete_src.cblog -verify-each %s | FileCheck %s --check-prefix=UNSPLIT
 
-; An invoke-shaped poll can leave the loop latch ending in an invoke.
-; Critical-edge splitting also supports this noncanonical standalone input;
-; the production pipeline normalizes nonthrowing polls before loop work.
+; Splitting the normal edge of a throwing call on the backedge lets loop
+; rotation expose a branch latch for full unrolling before PEA.
 ; PIPELINE: java-op-length-folding
 ; PIPELINE-SAME: break-crit-edges
 ; PIPELINE-SAME: loop-rotate
@@ -16,7 +15,7 @@ target triple = "x86_64-unknown-linux-gnu"
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare void @jeandle.copy(ptr addrspace(1), i64, ptr addrspace(1), i64, i64, ptr, ptr, i64, i64)
-declare hotspotcc void @jeandle.safepoint_poll() noinline
+declare hotspotcc void @may_throw() noinline
 declare i32 @__gxx_personality_v0(...)
 
 define i64 @consume_copy16(ptr addrspace(1) "java-klass"="12345" %src) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
@@ -38,7 +37,7 @@ body:
   %wide = sext i32 %value to i64
   %added = add i64 %sum, %wide
   %next = add i32 %i, 1
-  invoke hotspotcc void @jeandle.safepoint_poll()
+  invoke hotspotcc void @may_throw()
       to label %loop unwind label %unwind
 exit:
   ret i64 %sum
@@ -52,12 +51,12 @@ unwind:
 ; CHECK-NOT: @jeandle.copy
 ; CHECK-NOT: phi
 ; CHECK: load atomic i32
-; CHECK: {{call|invoke}} hotspotcc void @jeandle.safepoint_poll()
+; CHECK: {{call|invoke}} hotspotcc void @may_throw()
 ; CHECK: ret i64
 ; UNSPLIT-LABEL: define i64 @consume_copy16(
 ; UNSPLIT: {{call|invoke}} hotspotcc ptr addrspace(1) @jeandle.new_array
 ; UNSPLIT: phi
-; UNSPLIT: {{call|invoke}} hotspotcc void @jeandle.safepoint_poll()
+; UNSPLIT: {{call|invoke}} hotspotcc void @may_throw()
 
 define i64 @consume_copy64(ptr addrspace(1) "java-klass"="12345" %src) gc "hotspotgc" personality ptr @__gxx_personality_v0 {
 entry:
@@ -78,7 +77,7 @@ body:
   %wide = sext i32 %value to i64
   %added = add i64 %sum, %wide
   %next = add i32 %i, 1
-  invoke hotspotcc void @jeandle.safepoint_poll()
+  invoke hotspotcc void @may_throw()
       to label %loop unwind label %unwind
 exit:
   ret i64 %sum
@@ -92,12 +91,12 @@ unwind:
 ; CHECK-NOT: @jeandle.copy
 ; CHECK-NOT: phi
 ; CHECK: load atomic i32
-; CHECK: {{call|invoke}} hotspotcc void @jeandle.safepoint_poll()
+; CHECK: {{call|invoke}} hotspotcc void @may_throw()
 ; CHECK: ret i64
 ; UNSPLIT-LABEL: define i64 @consume_copy64(
 ; UNSPLIT: {{call|invoke}} hotspotcc ptr addrspace(1) @jeandle.new_array
 ; UNSPLIT: phi
-; UNSPLIT: {{call|invoke}} hotspotcc void @jeandle.safepoint_poll()
+; UNSPLIT: {{call|invoke}} hotspotcc void @may_throw()
 
 attributes #0 = { "jeandle.copy.kind"="arraycopy" "jeandle.copy.validated" }
 !java-method-compilation = !{}

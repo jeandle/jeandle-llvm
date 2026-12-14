@@ -22,7 +22,7 @@
 ; materializes that exit value and deletes the empty loop together with its
 ; poll, so no pass boundary exposes an uncovered loop.
 
-declare hotspotcc void @jeandle.safepoint_poll()
+declare hotspotcc void @jeandle.safepoint_poll() nounwind
 
 define i64 @deletes_rotated_empty_loop(i32 %n, ptr %slot) "java-method" {
 entry:

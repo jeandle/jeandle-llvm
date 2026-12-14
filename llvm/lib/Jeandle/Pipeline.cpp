@@ -37,7 +37,6 @@
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
 #include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
-#include "llvm/Transforms/Jeandle/SafepointPollNormalization.h"
 #include "llvm/Transforms/Jeandle/SafepointStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Jeandle/StringIntrinsicSpecialization.h"
@@ -191,11 +190,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
       break;
     }
   }
-  FunctionPassManager PostInlinePollCleanup;
-  PostInlinePollCleanup.addPass(SafepointPollNormalization());
-  PostInlinePollCleanup.addPass(SimplifyCFGPass());
-  PM.addPass(
-      createModuleToFunctionPassAdaptor(std::move(PostInlinePollCleanup)));
+  PM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
   // Specialize constant-exponent runtime dpow calls here and again after O3.
   // Exact identities and guarded fast paths for one/half feed the high-tier
   // pipeline: literal exponents and exponents revealed by the inline driver

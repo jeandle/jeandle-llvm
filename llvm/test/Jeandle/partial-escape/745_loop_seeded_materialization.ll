@@ -11,7 +11,7 @@
 ; retaining replay effects emitted by the earlier traversal.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
-declare hotspotcc void @jeandle.safepoint_poll()
+declare hotspotcc void @may_throw()
 declare void @use(i32)
 
 define ptr addrspace(1) @loop_seeded_materialization(i1 %first.done,
@@ -33,7 +33,7 @@ inner.first.header:
   br i1 %first.done, label %between.inners, label %inner.first.safepoint
 
 inner.first.safepoint:
-  invoke hotspotcc void @jeandle.safepoint_poll()
+  invoke hotspotcc void @may_throw()
       to label %inner.first.header unwind label %unwind.first
 
 unwind.first:
@@ -47,7 +47,7 @@ inner.second.header:
   br i1 %second.done, label %late, label %inner.second.safepoint
 
 inner.second.safepoint:
-  invoke hotspotcc void @jeandle.safepoint_poll()
+  invoke hotspotcc void @may_throw()
       to label %inner.second.header unwind label %unwind.second
 
 unwind.second:

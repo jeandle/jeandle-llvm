@@ -47,7 +47,7 @@ exit:
 
 !java-method-compilation = !{}
 
-attributes #0 = { "lower-phase"="1" "noinline" }
+attributes #0 = { noinline nounwind "lower-phase"="1" }
 
 ; Inner body poll-free; poll relocates to the outer latch with invariants passed
 ; through and .next operands remapped (%s.next -> %s.outer.next,
