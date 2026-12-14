@@ -33,6 +33,7 @@
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/IR/ValueMap.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
@@ -454,7 +455,7 @@ struct BatchBoundary {
 
 std::optional<BatchBoundary>
 planBatchBoundary(Loop *L, const IVInfo &IV, const StripMineShape &Shape,
-                  ICmpInst *ExitCmp, MemorySSA &MSSA,
+                  ICmpInst *ExitCmp, FunctionAnalysisManager &AM,
                   jeandle::SafepointLoopAnalysis &A) {
   // The original comparison must stay available to any other users.
   if (!ExitCmp->hasOneUse())
@@ -486,6 +487,8 @@ planBatchBoundary(Loop *L, const IVInfo &IV, const StripMineShape &Shape,
     return std::nullopt;
   }
 
+  auto &MSSA =
+      AM.getResult<MemorySSAAnalysis>(*Shape.Header->getParent()).getMSSA();
   if (!jeandle::canRelocateSafepointPoll(*PollToMove, *L, MSSA)) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
                       << ": poll is not a movable backedge state\n");
@@ -554,11 +557,10 @@ planBatchBoundary(Loop *L, const IVInfo &IV, const StripMineShape &Shape,
                        std::move(LiftedHeaderPhis), std::move(PrimaryExitPhis)};
 }
 
-std::optional<StripMinePlan>
-buildStripMinePlanWithIV(Loop *L, const IVInfo &IV, ICmpInst *ExitCmp,
-                         MemorySSA &MSSA, jeandle::SafepointLoopAnalysis &A,
-                         bool AllowRuntimeVersioning, uint64_t N,
-                         unsigned CloneBudget) {
+std::optional<StripMinePlan> buildStripMinePlanWithIV(
+    Loop *L, const IVInfo &IV, ICmpInst *ExitCmp, FunctionAnalysisManager &AM,
+    jeandle::SafepointLoopAnalysis &A, bool AllowRuntimeVersioning, uint64_t N,
+    unsigned CloneBudget) {
   auto &SE = A.SE;
   auto &DT = A.DT;
   auto MaybeShape = checkStripMineShape(L, IV, ExitCmp, SE, DT);
@@ -568,7 +570,7 @@ buildStripMinePlanWithIV(Loop *L, const IVInfo &IV, ICmpInst *ExitCmp,
     return std::nullopt;
   }
   StripMineShape Shape = *MaybeShape;
-  auto Boundary = planBatchBoundary(L, IV, Shape, ExitCmp, MSSA, A);
+  auto Boundary = planBatchBoundary(L, IV, Shape, ExitCmp, AM, A);
   if (!Boundary)
     return std::nullopt;
 
@@ -748,13 +750,14 @@ buildStripMinePlanWithIV(Loop *L, const IVInfo &IV, ICmpInst *ExitCmp,
 }
 
 std::optional<StripMinePlan>
-buildStripMinePlan(Loop *L, MemorySSA &MSSA, jeandle::SafepointLoopAnalysis &A,
+buildStripMinePlan(Loop *L, FunctionAnalysisManager &AM,
+                   jeandle::SafepointLoopAnalysis &A,
                    SafepointStripMiningMode Mode, unsigned CloneBudget) {
   auto &SE = A.SE;
   auto &DT = A.DT;
-  if (!L->isInnermost()) {
+  if (!L->isInnermost() || A.hasBatchedIntrinsic(*L)) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
-                      << ": not innermost\n");
+                      << ": not innermost or has batched intrinsic\n");
     return std::nullopt;
   }
   ICmpInst *Cmp = L->getLatchCmpInst();
@@ -814,7 +817,7 @@ buildStripMinePlan(Loop *L, MemorySSA &MSSA, jeandle::SafepointLoopAnalysis &A,
     return std::nullopt;
   uint64_t N = LongCounted ? jeandle::getLongCountedLoopIterations(IV->Step)
                            : jeandle::getLoopStripMiningIter();
-  auto Plan = buildStripMinePlanWithIV(L, *IV, Cmp, MSSA, A,
+  auto Plan = buildStripMinePlanWithIV(L, *IV, Cmp, AM, A,
                                        AllowRuntimeVersioning, N, CloneBudget);
   if (Plan && AllowRuntimeVersioning && !Plan->RuntimeGuard) {
     LLVM_DEBUG(dbgs() << "  reject " << L->getHeader()->getName()
@@ -1007,13 +1010,20 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
   SlowLoop->getLoopLatch()->getTerminator()->setMetadata(
       InclusiveSlowPathMD, MDNode::get(F->getContext(), {}));
 
-  // Both versions initially retain their original polls. Re-form dedicated
-  // exits before the next pass recomputes MemorySSA and strip-mines only the
-  // guarded version. The NoWrapCheckBB / entry-guard construction above
-  // bypasses DominatorTree maintenance, so re-baseline DT once before forming
-  // the exits; formDedicatedExitBlocks then keeps DT current incrementally (it
-  // splits predecessors through DT), so no second recalculate is needed.
-  DT.recalculate(*F);
+  // The slow preheader is still immediately dominated by CheckBB. The
+  // fast path now goes through the no-wrap check. Inside each version the
+  // dominators are unchanged. Connect the cloned exits before splitting them.
+  DT.addNewBlock(NoWrapCheckBB, CheckBB);
+  DT.changeImmediateDominator(FastPreheader, NoWrapCheckBB);
+  SmallVector<DominatorTree::UpdateType, 4> Updates;
+  for (BasicBlock *From : SlowLoop->blocks()) {
+    // A switch can have several edges to the same destination.
+    SmallPtrSet<BasicBlock *, 4> Seen;
+    for (BasicBlock *To : successors(From))
+      if (!SlowLoop->contains(To) && Seen.insert(To).second)
+        Updates.emplace_back(DominatorTree::Insert, From, To);
+  }
+  DT.applyUpdates(Updates);
   formDedicatedExitBlocks(SlowLoop, &DT, &LI, nullptr, true);
   formDedicatedExitBlocks(FastLoop, &DT, &LI, nullptr, true);
 
@@ -1025,31 +1035,42 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
 // Test the original latch limit before dropping an int backedge poll or
 // batching a long induction. The clone keeps the wrapping Java induction
 // and every original deopt state.
-bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
-                      FunctionAnalysisManager &AM, unsigned &CloneBudget) {
-  if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
+struct LoopLimitPlan {
+  Loop *L;
+  StripMineShape Shape;
+  Value *Init;
+  Value *Limit;
+  InclusiveRuntimeGuard Guard;
+};
+
+std::optional<LoopLimitPlan> planLoopLimit(Loop &L,
+                                           jeandle::SafepointLoopAnalysis &A,
+                                           FunctionAnalysisManager &AM,
+                                           unsigned CloneBudget) {
+  if (!L.isInnermost() || A.hasBatchedIntrinsic(L) || !L.isLoopSimplifyForm() ||
+      !L.isLCSSAForm(A.DT) ||
       L.getLoopLatch()->getTerminator()->getMetadata(InclusiveSlowPathMD))
-    return false;
+    return std::nullopt;
   auto *Cmp = L.getLatchCmpInst();
   if (!Cmp || !Cmp->isSigned() || !Cmp->getOperand(0)->getType()->isIntegerTy())
-    return false;
+    return std::nullopt;
   unsigned Width = Cmp->getOperand(0)->getType()->getIntegerBitWidth();
   if (Width != 32 && Width != 64)
-    return false;
+    return std::nullopt;
   auto IV = findIntInduction(&L, Cmp, A.SE);
   if (!IV || (Width == 64 ? !jeandle::getLongCountedLoopIterations(IV->Step)
                           : IV->Step.abs().ugt(INT32_MAX / 2)))
-    return false;
+    return std::nullopt;
   auto Shape = checkStripMineShape(&L, *IV, Cmp, A.SE, A.DT);
   if (!Shape || (!Shape->Inclusive && IV->Step.abs().isOne()))
-    return false;
+    return std::nullopt;
   auto *Update = cast<BinaryOperator>(Shape->ResumeIV);
   Value *Limit = Cmp->getOperand(Shape->LimitOperandIdx);
   if (Update->hasNoSignedWrap() || !L.isLoopInvariant(Limit) ||
       (Width == 32 && collectBackEdgePolls(&L, A.LI, A.DT).empty()) ||
       A.isExempt(L) || A.hasCoverage(L, /*CallsOnly=*/true) ||
       A.Work.exhausted())
-    return false;
+    return std::nullopt;
 
   // In an inclusive loop, the limit itself may be incremented. An exclusive
   // comparison leaves one extra unit of headroom. The entry-order guard
@@ -1069,26 +1090,18 @@ bool versionLoopLimit(Loop &L, jeandle::SafepointLoopAnalysis &A,
       A.SE.isKnownPredicateAt(
           ICmpInst::getInversePredicate(Shape->ContinuePredicate),
           IV->AR->getStart(), LimitS, PreheaderTerm))
-    return false;
+    return std::nullopt;
 
   auto Clone = jeandle::planSafepointClone(L, CloneBudget, A.Work);
   if (!Clone || !isSafeToVersionInclusiveLoop(&L))
-    return false;
-  auto &F = *L.getHeader()->getParent();
-  if (Width == 64) {
-    auto &MSSA = AM.getResult<MemorySSAAnalysis>(F).getMSSA();
-    if (!planBatchBoundary(&L, *IV, *Shape, Cmp, MSSA, A))
-      return false;
-  }
+    return std::nullopt;
+  if (Width == 64 && !planBatchBoundary(&L, *IV, *Shape, Cmp, AM, A))
+    return std::nullopt;
 
   Value *Init = IV->Phi->getIncomingValueForBlock(Shape->Preheader);
   InclusiveRuntimeGuard Guard{Pred, Shape->ContinuePredicate, std::move(Bound),
                               std::move(*Clone)};
-  versionLoopWithLimitGuard(&L, *Shape, Init, Limit, Guard, "loop_limit", A.LI,
-                            A.DT, AM.getResult<AssumptionAnalysis>(F));
-  Update->setHasNoSignedWrap(true);
-  CloneBudget -= Guard.Clone.Cost;
-  return true;
+  return LoopLimitPlan{&L, *Shape, Init, Limit, std::move(Guard)};
 }
 
 // Per-batch inner limit for a SIGNED counted loop, built as a C2-style
@@ -1134,55 +1147,6 @@ static Value *emitSignedInnerLimit(IRBuilder<> &B, Value *OuterIV, Value *Limit,
   Value *Chunk = B.CreateTrunc(ChunkW, IVTy, "outer.batch.chunk");
   return Increasing ? B.CreateNSWAdd(OuterIV, Chunk, "outer.inner.limit")
                     : B.CreateNSWSub(OuterIV, Chunk, "outer.inner.limit");
-}
-
-// Wrap `L` in a freshly-allocated outer loop so the nest becomes OuterL -> L,
-// and register the new outer-loop blocks (OuterHeader, InnerEntry, OuterLatch)
-// under OuterL along with L's existing blocks. OuterPH is the new outer loop's
-// preheader: it is attached to L's original parent (or left at top level) and
-// deliberately kept OUT of OuterL. No upstream utility builds this "wrap a loop
-// in an outer loop" shape, so the reparenting is done by hand exactly as
-// LoopInterchange and SimpleLoopUnswitch do; the assertions below pin the
-// LoopInfo nest invariants the rest of the pass relies on. The caller
-// recalculates the DominatorTree afterwards, so these structural checks do not
-// require it.
-static Loop *reparentAsOuterLoop(Loop *L, BasicBlock *OuterPH,
-                                 BasicBlock *OuterHeader,
-                                 BasicBlock *InnerEntry, BasicBlock *OuterLatch,
-                                 LoopInfo &LI) {
-  Loop *OuterL = LI.AllocateLoop();
-  if (Loop *ParentL = L->getParentLoop()) {
-    auto It = llvm::find(*ParentL, L);
-    assert(It != ParentL->end() && "L not a child of its parent");
-    ParentL->removeChildLoop(It);
-    ParentL->addChildLoop(OuterL);
-    ParentL->addBasicBlockToLoop(OuterPH, LI);
-  } else {
-    auto It = llvm::find(LI, L);
-    assert(It != LI.end() && "L not a top-level loop");
-    LI.removeLoop(It);
-    LI.addTopLevelLoop(OuterL);
-  }
-  OuterL->addChildLoop(L);
-  OuterL->addBasicBlockToLoop(OuterHeader, LI);
-  OuterL->addBasicBlockToLoop(InnerEntry, LI);
-  OuterL->addBasicBlockToLoop(OuterLatch, LI);
-  for (BasicBlock *BB : L->blocks())
-    OuterL->addBlockEntry(BB);
-
-  assert(OuterL->contains(L) && "outer loop must contain the inner loop");
-  assert(L->getParentLoop() == OuterL &&
-         "inner's parent must be the outer loop");
-  assert(LI.getLoopFor(OuterHeader) == OuterL &&
-         LI.getLoopFor(InnerEntry) == OuterL &&
-         LI.getLoopFor(OuterLatch) == OuterL &&
-         "outer body blocks must belong to the outer loop");
-  assert(LI.getLoopFor(OuterPH) != OuterL &&
-         "the outer preheader must stay outside the outer loop");
-  assert(llvm::all_of(L->blocks(),
-                      [&](BasicBlock *BB) { return OuterL->contains(BB); }) &&
-         "every inner-loop block must be in the outer loop");
-  return OuterL;
 }
 
 // Preserve exact source values at the batch boundary. Existing outer
@@ -1458,8 +1422,50 @@ static void buildOuterLatch(StripMinePlan &Plan, Type *Ty, Value *Limit,
                                          Frame.OuterLatch);
 }
 
-void applyStripMinePlan(StripMinePlan &Plan, LoopInfo &LI, DominatorTree &DT,
-                        ScalarEvolution &SE) {
+// A side exit or an llvm.expect hint cannot supply the required frequencies.
+static std::optional<unsigned> getSourceTripEstimate(Loop &L, BranchInst &Br) {
+  if (!L.getExitingBlock() || hasBranchWeightOrigin(Br))
+    return std::nullopt;
+  // The generic loop attribute reader sign-extends narrow operands.
+  if (auto *MD = findOptionMDForLoop(&L, LLVMLoopEstimatedTripCount)) {
+    auto *Count = mdconst::dyn_extract<ConstantInt>(MD->getOperand(1));
+    if (!Count || Count->isZero() || Count->getValue().getActiveBits() > 32)
+      return std::nullopt;
+    return Count->getZExtValue();
+  }
+  // The branch-weight reader requires both weights to fit in uint32_t.
+  auto *Weights = getValidBranchWeightMDNode(Br);
+  if (!Weights)
+    return std::nullopt;
+  for (const MDOperand &Op : drop_begin(Weights->operands()))
+    if (mdconst::extract<ConstantInt>(Op)->getValue().getActiveBits() > 32)
+      return std::nullopt;
+  return getLoopEstimatedTripCount(&L);
+}
+
+// Approximate the distribution by the mean source trip count. Each batch
+// takes one inner exit, and a pre-tested outer loop tests once more at exit.
+static void updateBatchProfile(StripMinePlan &Plan, OuterLoopFrame &Frame) {
+  auto &Shape = Plan.Shape;
+  auto &Inner = *Shape.ExitingBr;
+  auto Trips = getSourceTripEstimate(*Plan.L, Inner);
+  jeandle::dropSourceTripCount(*Plan.L);
+  if (!Trips) {
+    Inner.setMetadata(LLVMContext::MD_prof, nullptr);
+    return;
+  }
+  uint32_t Batches = divideCeil(*Trips, Plan.ChunkIters);
+  uint32_t Weights[] = {*Trips - Batches, Batches};
+  if (Shape.ExitSuccessorIdx == 0)
+    std::swap(Weights[0], Weights[1]);
+  setBranchWeights(Inner, Weights, /*IsExpected=*/false);
+  bool PreTest = Shape.FirstIterationGuaranteed;
+  auto *Outer = PreTest ? Frame.OuterHeader->getTerminator() : Frame.OuterBr;
+  setBranchWeights(*Outer, {PreTest ? Batches : Batches - 1, 1},
+                   /*IsExpected=*/false);
+}
+
+void applyStripMinePlan(StripMinePlan &Plan) {
   Loop *L = Plan.L;
   StripMineShape &Shape = Plan.Shape;
   CallInst *PollToMove = Plan.PollToMove;
@@ -1495,6 +1501,7 @@ void applyStripMinePlan(StripMinePlan &Plan, LoopInfo &LI, DominatorTree &DT,
   clampInnerLimit(Plan, Ty, Limit, Frame);
   rewireInnerHeaderForBatch(Plan, Frame);
   buildOuterLatch(Plan, Ty, Limit, Frame);
+  updateBatchProfile(Plan, Frame);
 
   // Relocate the back-edge poll onto the outer back-edge (cloned, with its
   // deopt state remapped to the outer recurrences and tagged as the
@@ -1513,12 +1520,6 @@ void applyStripMinePlan(StripMinePlan &Plan, LoopInfo &LI, DominatorTree &DT,
   // only after validating the complete strip-mined structure.
   PollToMove->eraseFromParent();
 
-  // Maintain analyses by hand (no LPMUpdater): reparent the nest so it becomes
-  // OuterL -> L, add the new blocks, then rebuild DT and drop stale SCEV. The
-  // outer loop is not in this run's loop snapshot, so it is not revisited; its
-  // poll carries the coverage marker against later passes.
-  reparentAsOuterLoop(L, Frame.OuterPH, Frame.OuterHeader, Frame.InnerEntry,
-                      Frame.OuterLatch, LI);
   if (!jeandle::isStripMiningEnabled()) {
     addStringMetadataToLoop(L, jeandle::Metadata::LongCountedInner, N);
     // LLVM constructs a fresh loop ID for a runtime-unrolled remainder.
@@ -1539,16 +1540,6 @@ void applyStripMinePlan(StripMinePlan &Plan, LoopInfo &LI, DominatorTree &DT,
         {MDNode::get(Ctx, Options)}));
   }
 
-  DT.recalculate(*F);
-  SE.forgetLoop(L);
-  SE.forgetTopmostLoop(L);
-  SE.forgetBlockAndLoopDispositions();
-
-  // MemorySSA is deliberately NOT updated: plans validate their memory state
-  // against the pre-mutation MSSA at build time, no MSSA query happens after a
-  // mutation inside this pass, and PreservedAnalyses::none() forces a rebuild
-  // for the next consumer. (The erased poll leaves a dangling MemoryAccess in
-  // the stale MSSA; nothing may query it.)
   LLVM_DEBUG(dbgs() << "  strip-mine: wrapped loop " << Shape.Header->getName()
                     << " (N=" << N << ", inclusive=" << Shape.Inclusive
                     << ", batch-stride=" << AbsStepN.getLimitedValue()
@@ -1564,36 +1555,37 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
       !jeandle::isRootJavaMethodFunction(F))
     return PreservedAnalyses::all();
 
-  bool Changed = false;
-  unsigned CloneBudget = VersioningCloneBudget;
   jeandle::SafepointWorkBudget Work;
-  SmallPtrSet<BasicBlock *, 16> Examined;
-  while (CloneBudget && Work.spend(F.getInstructionCount())) {
-    auto &LI = AM.getResult<LoopAnalysis>(F);
-    ReversePostOrderTraversal<const Function *> RPOT(&F);
-    if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+  if (!Work.spend(F.getInstructionCount()))
+    return PreservedAnalyses::all();
+  auto &LI = AM.getResult<LoopAnalysis>(F);
+  if (LI.empty())
+    return PreservedAnalyses::all();
+  ReversePostOrderTraversal<const Function *> RPOT(&F);
+  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+    return PreservedAnalyses::all();
+  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+  auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
+  unsigned CloneBudget = VersioningCloneBudget;
+  SmallVector<LoopLimitPlan, 4> Plans;
+  auto Loops = LI.getLoopsInPreorder();
+  for (Loop *L : llvm::reverse(Loops)) {
+    if (!CloneBudget || !A.checkLoop(*L))
       break;
-    auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-    auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
-    bool Versioned = false;
-    auto Loops = LI.getLoopsInPreorder();
-    for (Loop *L : llvm::reverse(Loops)) {
-      if (!Examined.insert(L->getHeader()).second)
-        continue;
-      if (!A.checkLoop(*L))
-        break;
-      if (versionLoopLimit(*L, A, AM, CloneBudget)) {
-        Versioned = true;
-        break;
-      }
-    }
-    if (!Versioned)
-      break;
-    Changed = true;
-    AM.invalidate(F, PreservedAnalyses::none());
+    auto Plan = planLoopLimit(*L, A, AM, CloneBudget);
+    if (!Plan || Work.exhausted())
+      continue;
+    CloneBudget -= Plan->Guard.Clone.Cost;
+    Plans.push_back(std::move(*Plan));
   }
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  for (auto &Plan : Plans) {
+    versionLoopWithLimitGuard(Plan.L, Plan.Shape, Plan.Init, Plan.Limit,
+                              Plan.Guard, "loop_limit", LI, DT,
+                              AM.getResult<AssumptionAnalysis>(F));
+    cast<BinaryOperator>(Plan.Shape.ResumeIV)->setHasNoSignedWrap(true);
+  }
+  return Plans.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
 }
 
 void SafepointStripMining::printPipeline(
@@ -1630,56 +1622,57 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
   bool Versioning = Mode == SafepointStripMiningMode::InclusiveLoopVersioning;
   unsigned CloneBudget = VersioningCloneBudget;
   jeandle::SafepointWorkBudget Work;
-  bool Changed = false;
-  SmallPtrSet<BasicBlock *, 16> Examined;
-  while (!Work.exhausted()) {
-    if (!Work.spend(F.getInstructionCount()))
+  if (!Work.spend(F.getInstructionCount()))
+    return PreservedAnalyses::all();
+  auto &LI = AM.getResult<LoopAnalysis>(F);
+  if (LI.empty())
+    return PreservedAnalyses::all();
+  ReversePostOrderTraversal<const Function *> RPOT(&F);
+  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+    return PreservedAnalyses::all();
+  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+  auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
+
+  // Collect proofs before editing the CFG. Innermost loops are disjoint and
+  // in LCSSA with dedicated exits. An exit can be a sibling's preheader, but
+  // the exit PHIs keep their identity and each plan edits only its own edges.
+  SmallVector<StripMinePlan, 4> Plans;
+  auto Loops = LI.getLoopsInPreorder();
+  for (Loop *L : llvm::reverse(Loops)) {
+    if (!A.checkLoop(*L))
       break;
-    auto &LI = AM.getResult<LoopAnalysis>(F);
-    ReversePostOrderTraversal<const Function *> RPOT(&F);
-    if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
-      break;
-    auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-    auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    auto &MSSA = AM.getResult<MemorySSAAnalysis>(F).getMSSA();
-    jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
-    SmallVector<Loop *, 8> Loops(LI.getLoopsInPreorder());
-    std::optional<StripMinePlan> Plan;
-    for (Loop *L : llvm::reverse(Loops)) {
-      if (!Examined.insert(L->getHeader()).second)
+    if (DeferEmptyLoopDeletion) {
+      bool Deferred = false;
+      for (Loop *Ancestor = L; Ancestor; Ancestor = Ancestor->getParentLoop())
+        Deferred |= A.isEmptyLoopCandidate(*Ancestor);
+      if (Deferred) {
+        LLVM_DEBUG(dbgs() << "  strip-mining: skip "
+                          << L->getHeader()->getName()
+                          << ": empty-loop deletion candidate\n");
         continue;
-      if (!A.checkLoop(*L))
-        break;
-      if (DeferEmptyLoopDeletion) {
-        bool Deferred = false;
-        for (Loop *Ancestor = L; Ancestor; Ancestor = Ancestor->getParentLoop())
-          Deferred |= A.isEmptyLoopCandidate(*Ancestor);
-        if (Deferred) {
-          LLVM_DEBUG(dbgs()
-                     << "  strip-mining: skip " << L->getHeader()->getName()
-                     << ": empty-loop deletion candidate\n");
-          continue;
-        }
       }
-      Plan = buildStripMinePlan(L, MSSA, A, Mode, CloneBudget);
-      if (Plan)
-        break;
     }
-    if (!Plan || Work.exhausted())
-      break;
-    if (!Plan->stillStructurallyValid(LI, DT))
+    auto Plan = buildStripMinePlan(L, AM, A, Mode, CloneBudget);
+    if (!Plan || Work.exhausted() || !Plan->stillStructurallyValid(LI, DT))
       continue;
-    if (Versioning) {
+    if (Versioning)
       CloneBudget -= Plan->RuntimeGuard->Clone.Cost;
-      versionLoopWithLimitGuard(Plan->L, Plan->Shape, Plan->InitVal,
-                                Plan->Limit, *Plan->RuntimeGuard, "inclusive",
-                                LI, DT, AM.getResult<AssumptionAnalysis>(F));
-    } else
-      applyStripMinePlan(*Plan, LI, DT, SE);
-    Changed = true;
-    // Shared exits and memory state can couple otherwise disjoint siblings.
-    // Rebuild before the next plan, rather than reusing pre-mutation proofs.
-    AM.invalidate(F, PreservedAnalyses::none());
+    else
+      A.excludePlannedPolls(*L);
+    Plans.push_back(std::move(*Plan));
   }
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+
+  // Versioning maintains DT/LI for cloning. Plain wrapping only uses the
+  // unchanged block membership of each source loop. Never query SE or
+  // MemorySSA after moving a poll.
+  for (auto &Plan : Plans) {
+    if (Versioning)
+      versionLoopWithLimitGuard(Plan.L, Plan.Shape, Plan.InitVal, Plan.Limit,
+                                *Plan.RuntimeGuard, "inclusive", LI, DT,
+                                AM.getResult<AssumptionAnalysis>(F));
+    else
+      applyStripMinePlan(Plan);
+  }
+  return Plans.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
 }

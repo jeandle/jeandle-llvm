@@ -21,11 +21,11 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
@@ -57,10 +57,11 @@ bool hasRedirectableEdges(Loop &L) {
 }
 
 CallInst *findMovablePoll(Loop &L, LoopInfo &LI, DominatorTree &DT,
-                          ScalarEvolution &SE, MemorySSA &MSSA,
+                          ScalarEvolution &SE, FunctionAnalysisManager &AM,
                           jeandle::SafepointLoopAnalysis &A) {
-  if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(DT) ||
-      !hasRedirectableEdges(L) || jeandle::isMarkedStripMinedInner(L) ||
+  if (!L.isInnermost() || A.hasBatchedIntrinsic(L) || !L.isLoopSimplifyForm() ||
+      !L.isLCSSAForm(DT) || !hasRedirectableEdges(L) ||
+      jeandle::isMarkedStripMinedInner(L) ||
       jeandle::loopWithinPollBudget(L, SE) || A.hasCoverage(L, true))
     return nullptr;
 
@@ -84,14 +85,25 @@ CallInst *findMovablePoll(Loop &L, LoopInfo &LI, DominatorTree &DT,
   auto Requirements = jeandle::computeAncestorPollRequirements(L, A);
   jeandle::RequiredPolls Empty;
   CallInst *Poll = jeandle::findKeepOne(L, LI, DT, Empty);
-  if (!Poll || !Poll->arg_empty() || Requirements.isRequired(*Poll, DT) ||
-      !jeandle::canRelocateSafepointPoll(*Poll, L, MSSA))
+  if (!Poll || !Poll->arg_empty() || Requirements.isRequired(*Poll, DT))
+    return nullptr;
+  auto &MSSA =
+      AM.getResult<MemorySSAAnalysis>(*L.getHeader()->getParent()).getMSSA();
+  if (!jeandle::canRelocateSafepointPoll(*Poll, L, MSSA))
     return nullptr;
   for (unsigned I = 0; I != Poll->getNumOperandBundles(); ++I)
     for (const Use &U : Poll->getOperandBundleAt(I).Inputs)
       if (U->getType()->isTokenTy())
         return nullptr;
   return Poll;
+}
+
+// The counter is tested only on continuing iterations. Model a full batch:
+// one test transfers control to the poll and all others take the backedge.
+// Natural exits retain their independent probabilities.
+void setBatchWeights(BranchInst *Branch, uint64_t Iterations) {
+  uint32_t Continue = std::min<uint64_t>(Iterations - 1, UINT32_MAX);
+  setBranchWeights(*Branch, {Continue, 1}, /*IsExpected=*/false);
 }
 
 // The source exit edges and their values remain untouched. Only the continuing
@@ -152,7 +164,7 @@ void wrapLoop(Loop &L, CallInst &Poll, uint64_t Budget) {
   Tick->addIncoming(NextTick, Check);
   Value *Continue = B.CreateICmpULT(
       NextTick, ConstantInt::get(Tick->getType(), Budget), "batch.more");
-  B.CreateCondBr(Continue, Header, PollBB);
+  setBatchWeights(B.CreateCondBr(Continue, Header, PollBB), Budget);
 
   SmallVector<OperandBundleDef, 2> Bundles;
   for (unsigned I = 0; I != Poll.getNumOperandBundles(); ++I) {
@@ -180,8 +192,8 @@ struct PollingIterationPlan {
 std::optional<PollingIterationPlan>
 planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
                      unsigned RemainingCloneBudget) {
-  if (!L.isInnermost() || !L.isLoopSimplifyForm() || !L.isLCSSAForm(A.DT) ||
-      !hasRedirectableEdges(L) || !L.isSafeToClone() ||
+  if (!L.isInnermost() || A.hasBatchedIntrinsic(L) || !L.isLoopSimplifyForm() ||
+      !L.isLCSSAForm(A.DT) || !hasRedirectableEdges(L) || !L.isSafeToClone() ||
       jeandle::isMarkedStripMinedInner(L) || A.isExempt(L) ||
       A.hasCoverage(L, true) || !A.hasCoverage(L) || A.isEmptyLoopCandidate(L))
     return std::nullopt;
@@ -231,7 +243,6 @@ planPollingIteration(Loop &L, jeandle::SafepointLoopAnalysis &A,
 }
 
 void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
-                           LoopInfo &LI, DominatorTree &DT,
                            AssumptionCache &AC) {
   Loop &L = *Plan.Source;
   BasicBlock *Header = L.getHeader();
@@ -250,15 +261,22 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
     State.push_back({&Phi, Phi.getIncomingValueForBlock(Preheader),
                      Phi.getIncomingValueForBlock(Latch)});
 
-  // The cloning utility copies its entire preheader. Hoisted loads, stores
-  // and calls must stay outside the new outer loop and execute only once.
-  // Keep LI/DT valid through this split and the cloning utility's updates.
-  BasicBlock *Outer = SplitBlock(Preheader, Preheader->getTerminator(), &DT,
-                                 &LI, nullptr, "batch.outer");
+  // Split off a branch-only preheader so its side effects run just once.
+  // These are innermost loops. Clone just their blocks without consulting
+  // the dominator tree or loop forest during the batch of CFG edits.
+  BasicBlock *Outer = Preheader->splitBasicBlock(
+      Preheader->getTerminator()->getIterator(), "batch.outer");
   ValueToValueMapTy VMap;
   SmallVector<BasicBlock *, 8> ClonedBlocks;
-  cloneLoopWithPreheader(Header, Outer, &L, VMap, ".fast", &LI, &DT,
-                         ClonedBlocks);
+  auto CloneBlock = [&](BasicBlock *BB) {
+    BasicBlock *Copy = CloneBasicBlock(BB, VMap, ".fast", F);
+    VMap[BB] = Copy;
+    ClonedBlocks.push_back(Copy);
+    Copy->moveBefore(Header);
+  };
+  CloneBlock(Outer);
+  for (BasicBlock *BB : L.blocks())
+    CloneBlock(BB);
   remapInstructionsInBlocks(ClonedBlocks, VMap);
   finalizeClonedLoop(ClonedBlocks, "fast", AC);
   auto Mapped = [&](Value *V) -> Value * {
@@ -269,8 +287,6 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
   auto *FastLatch = cast<BasicBlock>(Mapped(Latch));
   auto *FastPreheader = cast<BasicBlock>(Mapped(Outer));
 
-  // From here on, LI/DT are deliberately not queried. Rebuild immediately
-  // after the batch of CFG edits, before forming LCSSA or finding candidates.
   for (const auto &Incoming : Plan.Clone.ExitPhiIncomings)
     Incoming.Phi->addIncoming(Mapped(Incoming.IncomingValue),
                               cast<BasicBlock>(Mapped(Incoming.ExitingBB)));
@@ -305,7 +321,7 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
   Tick->addIncoming(NextTick, Check);
   Value *More = B.CreateICmpULT(
       NextTick, ConstantInt::get(Tick->getType(), Budget - 1), "batch.more");
-  B.CreateCondBr(More, FastHeader, Header);
+  setBatchWeights(B.CreateCondBr(More, FastHeader, Header), Budget - 1);
 
   for (BasicBlock *BB : ClonedBlocks)
     for (Instruction &I : make_early_inc_range(*BB))
@@ -326,7 +342,6 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
     return PreservedAnalyses::all();
 
   jeandle::SafepointWorkBudget Work;
-  bool Changed = false;
   unsigned CloneCost = 0;
   // Keep growth accounting across repeated pass invocations. This metadata
   // limits code size; it never substitutes for a fast-loop bound proof.
@@ -338,75 +353,88 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
                                            Count->getValue().getLimitedValue())
                       : MaxFunctionCloneInstructions.getValue();
   }
-  // Candidate identities survive CFG rebuilding. No SCEV or MemorySSA query is
-  // made after a mutation; even sibling loops may share exit or memory state.
-  SmallPtrSet<BasicBlock *, 16> Examined;
-  while (!Work.exhausted()) {
-    if (!Work.spend(F.getInstructionCount()))
+  if (!Work.spend(F.getInstructionCount()))
+    return PreservedAnalyses::all();
+  auto &LI = AM.getResult<LoopAnalysis>(F);
+  if (LI.empty())
+    return PreservedAnalyses::all();
+  ReversePostOrderTraversal<const Function *> RPOT(&F);
+  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+    return PreservedAnalyses::all();
+  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+  auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
+
+  // Each innermost loop owns its body and dedicated exit edges. LCSSA
+  // isolates values passed between siblings, and pending poll moves are
+  // excluded from the coverage proof of every subsequent plan.
+  struct BatchPlan {
+    Loop *L;
+    CallInst *Poll;
+    std::optional<PollingIterationPlan> Clone;
+  };
+  SmallVector<BatchPlan, 4> Plans;
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!A.checkLoop(*L))
       break;
-    auto &LI = AM.getResult<LoopAnalysis>(F);
-    ReversePostOrderTraversal<const Function *> RPOT(&F);
-    if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
-      break;
-    auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
-    auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    auto &MSSA = AM.getResult<MemorySSAAnalysis>(F).getMSSA();
-    jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
-    Loop *Candidate = nullptr;
-    CallInst *Poll = nullptr;
-    std::optional<PollingIterationPlan> ClonePlan;
-    for (Loop *L : LI.getLoopsInPreorder()) {
-      if (!Examined.insert(L->getHeader()).second)
+    if (DeferEmptyLoopDeletion) {
+      bool Deferred = false;
+      for (Loop *Ancestor = L; Ancestor; Ancestor = Ancestor->getParentLoop())
+        Deferred |= A.isEmptyLoopCandidate(*Ancestor);
+      if (Deferred)
         continue;
-      if (!A.checkLoop(*L))
-        break;
-      if (DeferEmptyLoopDeletion) {
-        bool Deferred = false;
-        for (Loop *Ancestor = L; Ancestor; Ancestor = Ancestor->getParentLoop())
-          Deferred |= A.isEmptyLoopCandidate(*Ancestor);
-        if (Deferred)
-          continue;
-      }
-      Poll = findMovablePoll(*L, LI, DT, SE, MSSA, A);
-      if (Poll) {
-        Candidate = L;
-        break;
-      }
-      ClonePlan =
+    }
+    CallInst *Poll = findMovablePoll(*L, LI, DT, SE, AM, A);
+    std::optional<PollingIterationPlan> Clone;
+    if (!Poll)
+      Clone =
           planPollingIteration(*L, A, MaxFunctionCloneInstructions - CloneCost);
-      if (ClonePlan) {
-        Candidate = L;
-        break;
-      }
-    }
-    if (!Candidate || Work.exhausted())
+    if (Work.exhausted())
       break;
-    LLVM_DEBUG(dbgs() << "  bounded-counter batch: "
-                      << Candidate->getHeader()->getName() << " in "
-                      << F.getName() << "\n");
-    if (Poll) {
-      wrapLoop(*Candidate, *Poll, Budget);
-    } else {
-      clonePollingIteration(*ClonePlan, Budget, LI, DT,
-                            AM.getResult<AssumptionAnalysis>(F));
-      CloneCost += ClonePlan->Clone.Cost;
-      F.setMetadata(
-          CloneCostMetadata,
-          MDNode::get(F.getContext(),
-                      ConstantAsMetadata::get(ConstantInt::get(
-                          Type::getInt64Ty(F.getContext()), CloneCost))));
-    }
-    Changed = true;
-    AM.invalidate(F, PreservedAnalyses::none());
-    auto &NewDT = AM.getResult<DominatorTreeAnalysis>(F);
-    auto &NewLI = AM.getResult<LoopAnalysis>(F);
-    for (Loop *Top : NewLI)
-      formLCSSARecursively(*Top, NewDT, &NewLI, nullptr);
-    // LCSSA only inserts PHIs and rewrites uses. Keep the freshly rebuilt
-    // dominator tree and loop forest for the next candidate.
-    PreservedAnalyses PA;
-    PA.preserveSet<CFGAnalyses>();
-    AM.invalidate(F, PA);
+    if (!Poll && !Clone)
+      continue;
+    if (Clone)
+      CloneCost += Clone->Clone.Cost;
+    A.excludePlannedPolls(*L);
+    Plans.push_back({L, Poll, std::move(Clone)});
   }
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  if (Plans.empty())
+    return PreservedAnalyses::all();
+
+  bool Cloned = false;
+  SmallVector<BasicBlock *, 8> Headers;
+  for (auto &Plan : Plans) {
+    Headers.push_back(Plan.L->getHeader());
+    LLVM_DEBUG(dbgs() << "  bounded-counter batch: "
+                      << Plan.L->getHeader()->getName() << " in " << F.getName()
+                      << "\n");
+    jeandle::dropSourceTripCount(*Plan.L);
+    if (Plan.Poll)
+      wrapLoop(*Plan.L, *Plan.Poll, Budget);
+    else {
+      clonePollingIteration(*Plan.Clone, Budget,
+                            AM.getResult<AssumptionAnalysis>(F));
+      Cloned = true;
+    }
+  }
+  if (Cloned)
+    F.setMetadata(
+        CloneCostMetadata,
+        MDNode::get(F.getContext(),
+                    ConstantAsMetadata::get(ConstantInt::get(
+                        Type::getInt64Ty(F.getContext()), CloneCost))));
+
+  AM.invalidate(F, PreservedAnalyses::none());
+  auto &NewDT = AM.getResult<DominatorTreeAnalysis>(F);
+  auto &NewLI = AM.getResult<LoopAnalysis>(F);
+  SmallPtrSet<Loop *, 8> Repaired;
+  for (BasicBlock *Header : Headers) {
+    Loop *Top = NewLI.getLoopFor(Header)->getOutermostLoop();
+    if (Repaired.insert(Top).second)
+      formLCSSARecursively(*Top, NewDT, &NewLI, nullptr);
+  }
+  PreservedAnalyses PA;
+  PA.preserve<DominatorTreeAnalysis>();
+  PA.preserve<LoopAnalysis>();
+  return PA;
 }

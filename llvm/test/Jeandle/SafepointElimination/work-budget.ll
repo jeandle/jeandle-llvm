@@ -6,10 +6,10 @@
 ; INCOMPLETE: Jeandle safepoint coverage verification incomplete
 ; WARN: coverage not verified for 'siblings': analysis budget exhausted
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=ALL
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=warn -jeandle-safepoint-max-work=75 -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=LIMIT
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=warn -jeandle-safepoint-max-work=40 -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=LIMIT
 
-; Rebuilding analyses after the first sibling does not replenish the shared
-; allowance. The second loop keeps its source poll when work runs out.
+; The siblings share one analysis budget. The first plan is complete,
+; but the second loop keeps its source poll when work runs out.
 ; ALL-COUNT-2: .batch.poll:
 ; LIMIT: second:
 ; LIMIT: call hotspotcc void @jeandle.safepoint_poll()

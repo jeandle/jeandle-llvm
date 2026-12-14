@@ -38,6 +38,8 @@ class LazyValueInfo;
 
 namespace jeandle {
 
+inline constexpr char BatchedIntrinsicLoop[] = "jeandle.batched.intrinsic.loop";
+
 bool isSafepointPoll(const Instruction &I);
 // Return the poll-word load only when the armed edge services requests.
 const LoadInst *getLoweredSafepointPoll(const BasicBlock &BB);
@@ -99,6 +101,8 @@ class SafepointLoopAnalysis {
   DenseMap<Loop *, bool> ShortLoopCache;
   DenseMap<Loop *, bool> EmptyCache;
   DenseMap<Loop *, uint64_t> NestWorkCache;
+  RequiredPolls PendingPolls;
+  std::optional<SmallPtrSet<Loop *, 4>> BatchedIntrinsicLoops;
   LazyValueInfo *LoweredLVI;
   uint64_t getBoundedNestWork(Loop &L);
   Coverage &getCoverage(Loop &L);
@@ -116,16 +120,23 @@ public:
   bool hasCoverage(Loop &L, bool CallsOnly = false);
   // Numerical exemptions and all-path coverage use the current loop shape.
   bool isExempt(Loop &L);
+  // The intrinsic may consume a whole batch before its first optional poll.
+  bool hasBatchedIntrinsic(Loop &L);
   bool hasIntCountedSource(Loop &L) const {
     return !getLoopStripMiningIter() && !LoweredLVI &&
            ShortLoopCache.lookup(&L);
   }
   bool hasIndependentCoverage(Loop &L, const RequiredPolls &Excluded);
+  // Ancestor proofs must not depend on a poll another plan will move.
+  void excludePlannedPolls(Loop &L);
   // Grow a whole-tree retention plan without changing the IR. Failure makes
   // the entire deletion plan unusable, including earlier successful loops.
   bool retainPolls(Loop &L, RequiredPolls &Retained);
   bool isEmptyLoopCandidate(Loop &L);
 };
+
+// Drop only the source trip estimate, preserving other loop directives.
+void dropSourceTripCount(Loop &L);
 
 // Polls selected on ancestor backedge paths. An incomplete analysis requires
 // every poll to survive; consumers must not use partial negative results.

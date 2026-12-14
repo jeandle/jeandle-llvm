@@ -4,6 +4,11 @@
 # RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.base.ll | FileCheck %s
 # RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -disable-output %t.base.ll 2>&1 | FileCheck %s --check-prefix=STATS %}
 # RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -S %t.ll 2>&1 | FileCheck %s --implicit-check-not="Number of merge input use lists scanned" %}
+# RUN: %python %s shrink | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefix=SHRINK
+# RUN: %python %s 512 > %t.pending.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.pending.ll | FileCheck %s --check-prefix=PENDING
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output %t.pending.ll 2>&1 | %python %s check 512 %}
+# RUN: %if asserts %{ %python %s 1024 | opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output 2>&1 | %python %s check 1024 %}
 #
 # Exercise a shared decode with many comparisons, both when every other
 # operand must stay wide and when each comparison can retire its own decode.
@@ -25,12 +30,67 @@
 # CHECK: ret void
 # STATS: {{^ *}}2 jeandle-oop-comparisons - Number of merge input use lists scanned
 
+# Every comparison of %shared is blocked by another pending select. Each
+# select still has a wide user. Bound work by use edges, independent of time.
+# PENDING-LABEL: @pending(
+# PENDING: %shared = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+# PENDING-COUNT-512: icmp eq ptr addrspace(1) %shared, %sel
+# PENDING: ret void
+
+import json
+import sys
+
+if len(sys.argv) == 3:
+    stats = json.load(sys.stdin)
+    scans = stats["jeandle-oop-comparisons.NumDecodeUseScans"]
+    if not 0 < scans <= 8 * int(sys.argv[2]):
+        sys.exit(f"Unexpected number of decode use edges scanned: {scans}")
+
+    sys.exit(0)
+
 print('''target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
-declare void @sink(ptr addrspace(1))
-declare void @observe(i1)
+declare void @sink(ptr addrspace(1)) "gc-leaf-function"
+declare void @observe(i1) "gc-leaf-function"
 !java-method-compilation = !{!0}
 !0 = !{i1 true}
 ''')
+
+# Removing a decode/encode pair brings the other operand within the oop
+# base query budget. The comparison becomes a candidate during folding.
+# SHRINK-LABEL: @shrink(
+# SHRINK: %n = icmp eq ptr addrspace(3) %a, null
+# SHRINK: %sel.narrow = select i1 %cond, ptr addrspace(3) %b, ptr addrspace(3) null
+# SHRINK: %s0 = select i1 %cond, ptr addrspace(3) %a, ptr addrspace(3) null
+# SHRINK: %same = icmp eq ptr addrspace(3) %sel.narrow, %s29
+if sys.argv[1:] == ["shrink"]:
+    print('''define i1 @shrink(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) "java-method"="0" {
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %e = addrspacecast ptr addrspace(1) %w to ptr addrspace(3)
+  %n = icmp eq ptr addrspace(1) %w, null
+  %bw = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %sel = select i1 %cond, ptr addrspace(1) %bw, ptr addrspace(1) null''')
+    prev = "%e"
+    for i in range(30):
+        print(f"  %s{i} = select i1 %cond, ptr addrspace(3) {prev}, ptr addrspace(3) null")
+        prev = f"%s{i}"
+    print('''  %x = addrspacecast ptr addrspace(3) %s29 to ptr addrspace(1)
+  %same = icmp eq ptr addrspace(1) %sel, %x
+  %result = or i1 %n, %same
+  ret i1 %result
+}''')
+    sys.exit(0)
+
+if len(sys.argv) == 2:
+    print('''define void @pending(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) "java-method"="0" {
+  %shared = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)''')
+    for i in range(int(sys.argv[1])):
+        print(f"  %sel{i} = select i1 %cond, ptr addrspace(1) %w, ptr addrspace(1) null")
+        print(f"  call void @sink(ptr addrspace(1) %sel{i})")
+        print(f"  %cmp{i} = icmp eq ptr addrspace(1) %shared, %sel{i}")
+        print(f"  call void @observe(i1 %cmp{i})")
+    print("  ret void\n}")
+    sys.exit(0)
 
 for name in ("keep_wide", "fold"):
     print(f'''define void @{name}(ptr addrspace(1) %slot, ptr addrspace(3) %input) "java-method"="0" {{

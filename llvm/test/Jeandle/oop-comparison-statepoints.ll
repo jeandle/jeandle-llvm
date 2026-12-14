@@ -3,6 +3,8 @@
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare void @poll()
+declare void @observe(ptr addrspace(1))
+declare void @leaf(ptr addrspace(1)) "gc-leaf-function"
 declare hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3)) nounwind "gc-leaf-function" "lower-phase"="9"
 
 ; The decode moves to the non-null successor, which the profile takes for
@@ -106,6 +108,87 @@ exit:
   ret i32 %v
 zero:
   ret i32 0
+}
+
+; The first call needs %w after relocation. Folding the comparison would
+; keep %a alive as a third root for the same two objects.
+define i1 @wide_after_call(ptr addrspace(3) %a, ptr addrspace(3) %b) #0 gc "hotspotgc" {
+; CHECK-LABEL: @wide_after_call(
+; CHECK: [[W:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %a)
+; CHECK-NEXT: [[X:%.*]] = call hotspotcc ptr addrspace(1) @jeandle.decode_heap_oop(ptr addrspace(3) %b)
+; CHECK-NEXT: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "gc-live"(ptr addrspace(1) [[W]], ptr addrspace(1) [[X]])
+; CHECK-NEXT: [[WR:%.*]] = call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate.p1
+; CHECK-NEXT: [[XR:%.*]] = call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate.p1
+; CHECK-NEXT: %same = icmp eq ptr addrspace(1) [[WR]], [[XR]]
+; CHECK-NEXT: @llvm.experimental.gc.statepoint{{.*}}ptr addrspace(1) [[WR]]
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  call void @observe(ptr addrspace(1) %w)
+  %same = icmp eq ptr addrspace(1) %w, %x
+  call void @observe(ptr addrspace(1) %w)
+  ret i1 %same
+}
+
+; Statepoint rewriting also reports a wide call argument with no later use.
+define i1 @argument_only(ptr addrspace(3) %a, ptr addrspace(3) %b) #0 gc "hotspotgc" {
+; CHECK-LABEL: @argument_only(
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "gc-live"(ptr addrspace(1) {{%[0-9]+}}, ptr addrspace(1) {{%[0-9]+}})
+; CHECK: %same = icmp eq ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  call void @observe(ptr addrspace(1) %w)
+  %same = icmp eq ptr addrspace(1) %w, %x
+  ret i1 %same
+}
+
+; The narrow input is already live for the store, so folding adds no root.
+define i1 @narrow_live(ptr addrspace(3) %a, ptr addrspace(3) %b, ptr %out) #0 gc "hotspotgc" {
+; CHECK-LABEL: @narrow_live(
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "gc-live"({{.*}}ptr addrspace(3) %a
+; CHECK: %same = icmp eq ptr addrspace(3) [[AR:%.*]], {{%.*}}
+; CHECK-NEXT: store ptr addrspace(3) [[AR]]
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  call void @observe(ptr addrspace(1) %w)
+  %same = icmp eq ptr addrspace(1) %w, %x
+  store ptr addrspace(3) %a, ptr %out
+  call void @observe(ptr addrspace(1) %w)
+  ret i1 %same
+}
+
+; The later comparison needs both operands wide. Its first operand also
+; serves the earlier comparison, so neither test needs a narrow root.
+define i1 @mixed(ptr addrspace(3) %a, ptr addrspace(3) %b, ptr addrspace(3) %c) #0 gc "hotspotgc" {
+; CHECK-LABEL: @mixed(
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "gc-live"(ptr addrspace(1) {{%[0-9]+}}, ptr addrspace(1) {{%[0-9]+}}, ptr addrspace(1) {{%[0-9]+}})
+; CHECK: %cmp0 = icmp eq ptr addrspace(1) [[WR:%.*]], {{%.*}}
+; CHECK-NEXT: %cmp1 = icmp eq ptr addrspace(1) [[WR]], {{%.*}}
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %y = addrspacecast ptr addrspace(3) %c to ptr addrspace(1)
+  call void @observe(ptr addrspace(1) %x)
+  %cmp0 = icmp eq ptr addrspace(1) %w, %y
+  %cmp1 = icmp eq ptr addrspace(1) %w, %x
+  %result = or i1 %cmp0, %cmp1
+  ret i1 %result
+}
+
+; A leaf cannot relocate the reference.
+define i1 @leaf_call(ptr addrspace(3) %a, ptr addrspace(3) %b) #0 gc "hotspotgc" {
+; CHECK-LABEL: @leaf_call(
+; CHECK: call void @leaf(ptr addrspace(1) [[W:%.*]])
+; CHECK-NEXT: %same = icmp eq ptr addrspace(3) %a, %b
+; CHECK-NEXT: call void @leaf(ptr addrspace(1) [[W]])
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  call void @leaf(ptr addrspace(1) %w)
+  %same = icmp eq ptr addrspace(1) %w, %x
+  call void @leaf(ptr addrspace(1) %w)
+  ret i1 %same
 }
 
 ; The Java slot shares the narrow root that the comparison keeps across the

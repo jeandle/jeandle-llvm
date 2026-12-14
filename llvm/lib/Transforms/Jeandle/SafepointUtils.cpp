@@ -26,6 +26,7 @@
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
@@ -721,7 +722,8 @@ namespace {
 bool scanBackedgePaths(Loop &L, jeandle::SafepointWorkBudget &Work,
                        const jeandle::RequiredPolls *Accepted = nullptr,
                        const jeandle::RequiredPolls *Excluded = nullptr,
-                       jeandle::RequiredPolls *Selected = nullptr) {
+                       jeandle::RequiredPolls *Selected = nullptr,
+                       const jeandle::RequiredPolls *Pending = nullptr) {
   SmallVector<BasicBlock *, 8> Worklist;
   L.getLoopLatches(Worklist);
   if (Worklist.empty())
@@ -741,7 +743,8 @@ bool scanBackedgePaths(Loop &L, jeandle::SafepointWorkBudget &Work,
       if (jeandle::isSafepointPoll(I)) {
         auto *P = cast<CallInst>(&I);
         if ((!Accepted || Accepted->contains(P)) &&
-            (!Excluded || !Excluded->contains(P))) {
+            (!Excluded || !Excluded->contains(P)) &&
+            (!Pending || !Pending->contains(P))) {
           Poll = P;
           break;
         }
@@ -1146,7 +1149,45 @@ static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
   return false;
 }
 
+// String JavaOps are expanded after loop poll elimination. A successful
+// first batch can use the entire interval without polling, even for a
+// comparison whose remaining batches always poll. Do not multiply that
+// work by the enclosing Java trip count. Visit only direct users in this
+// function, once per analysis, including enclosing loops of nested calls.
+bool jeandle::SafepointLoopAnalysis::hasBatchedIntrinsic(Loop &L) {
+  if (findOptionMDForLoop(&L, BatchedIntrinsicLoop))
+    return true;
+  if (!BatchedIntrinsicLoops) {
+    BatchedIntrinsicLoops.emplace();
+    Function *F = L.getHeader()->getParent();
+    for (StringRef Name :
+         {"jeandle.string_equals", "jeandle.string_compare",
+          "jeandle.string_indexof", "jeandle.string_indexof_char"}) {
+      Function *Op = F->getParent()->getFunction(Name);
+      if (!Op)
+        continue;
+      for (User *U : Op->users()) {
+        if (!Work.spend(1))
+          return true;
+        auto *CB = dyn_cast<CallBase>(U);
+        if (!CB || CB->getCaller() != F || CB->getCalledFunction() != Op)
+          continue;
+        for (Loop *P = LI.getLoopFor(CB->getParent()); P;
+             P = P->getParentLoop()) {
+          if (!BatchedIntrinsicLoops->insert(P).second)
+            break;
+          if (!Work.spend(1))
+            return true;
+        }
+      }
+    }
+  }
+  return Work.exhausted() || BatchedIntrinsicLoops->contains(&L);
+}
+
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
+  if (hasBatchedIntrinsic(L))
+    return false;
   if (isMarkedStripMinedInner(L) &&
       hasBoundedBatchTripCount(L, SE, DT, Work, getBatchTripCountLimit(L)))
     return true;
@@ -1179,8 +1220,26 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
 
 bool jeandle::SafepointLoopAnalysis::hasIndependentCoverage(
     Loop &L, const RequiredPolls &Excluded) {
-  return checkLoop(L) && scanBackedgePaths(L, Work, nullptr, &Excluded) &&
+  return checkLoop(L) &&
+         scanBackedgePaths(L, Work, nullptr, &Excluded, nullptr,
+                           &PendingPolls) &&
          !Work.exhausted();
+}
+
+void jeandle::SafepointLoopAnalysis::excludePlannedPolls(Loop &L) {
+  if (!L.getParentLoop())
+    return;
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      if (isSafepointPoll(I))
+        PendingPolls.insert(cast<CallInst>(&I));
+}
+
+void jeandle::dropSourceTripCount(Loop &L) {
+  if (findOptionMDForLoop(&L, LLVMLoopEstimatedTripCount))
+    L.setLoopID(makePostTransformationMetadata(
+        L.getHeader()->getContext(), L.getLoopID(),
+        {LLVMLoopEstimatedTripCount}, {}));
 }
 
 bool jeandle::SafepointLoopAnalysis::retainPolls(Loop &L,

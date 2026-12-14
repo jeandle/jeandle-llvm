@@ -841,6 +841,49 @@ z:
   ret i32 0
 }
 
+; The first select loses its decode. Once that decision is final, the
+; second comparison can retire %shared even though %y must stay wide.
+define i1 @last_pending(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) #0 {
+; COMMON-LABEL: @last_pending(
+; COMMON-NEXT: %x.narrow = select i1 %cond, ptr addrspace(3) %b, ptr addrspace(3) null
+; COMMON-NEXT: %y.narrow = select i1 %cond, ptr addrspace(3) null, ptr addrspace(3) %b
+; COMMON-NEXT: %y = addrspacecast ptr addrspace(3) %y.narrow to ptr addrspace(1)
+; COMMON-NEXT: %first = icmp eq ptr addrspace(3) %x.narrow, %a
+; COMMON-NEXT: %last = icmp eq ptr addrspace(3) %y.narrow, %a
+; COMMON-NEXT: call void @sink(ptr addrspace(1) %y)
+  %shared = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %x = select i1 %cond, ptr addrspace(1) %w, ptr addrspace(1) null
+  %y = select i1 %cond, ptr addrspace(1) null, ptr addrspace(1) %w
+  %first = icmp eq ptr addrspace(1) %x, %shared
+  %last = icmp eq ptr addrspace(1) %y, %shared
+  call void @sink(ptr addrspace(1) %y)
+  %r = or i1 %first, %last
+  ret i1 %r
+}
+
+; Both operands wait for the same comparison to become available.
+define i1 @two_pending(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) #0 {
+; COMMON-LABEL: @two_pending(
+; COMMON: %same = icmp eq ptr addrspace(3) %x.narrow, %y.narrow
+  %v = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %x = select i1 %cond, ptr addrspace(1) %v, ptr addrspace(1) null
+  %y = select i1 %cond, ptr addrspace(1) null, ptr addrspace(1) %w
+  %same = icmp eq ptr addrspace(1) %x, %y
+  ret i1 %same
+}
+
+; Two uses of one pending decode belong to just one comparison.
+define i1 @self_pending(ptr addrspace(3) %a, i1 %cond) #0 {
+; COMMON-LABEL: @self_pending(
+; COMMON: %same = icmp eq ptr addrspace(3) %x.narrow, %x.narrow
+  %v = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = select i1 %cond, ptr addrspace(1) %v, ptr addrspace(1) null
+  %same = icmp eq ptr addrspace(1) %x, %x
+  ret i1 %same
+}
+
 declare void @sink(ptr addrspace(1))
 declare void @safepoint()
 declare i32 @llvm.experimental.deoptimize.i32(...)
