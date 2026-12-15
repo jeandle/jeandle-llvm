@@ -161,8 +161,7 @@ PreservedAnalyses InsertGCBarriers::run(Function &F,
       Facts.emplace(FAM.getResult<DominatorTreeAnalysis>(F),
                     FAM.getResult<AssumptionAnalysis>(F));
     auto *CX = dyn_cast<AtomicCmpXchgInst>(&I);
-    bool ExpectedIsNull =
-        CX && Facts->isKnownNull(CX->getCompareOperand(), &I);
+    bool ExpectedIsNull = CX && Facts->isKnownNull(CX->getCompareOperand(), &I);
     bool NewIsNull = Facts->isKnownNull(StoredValue, &I);
     JavaHeapWrites.push_back(
         {&I, Address, StoredValue, ExpectedIsNull, NewIsNull});

@@ -124,7 +124,8 @@ bool llvm::jeandle::isJavaOopBase(Value *V) {
         } else
           return false;
       }
-    } else if (!isa<ConstantPointerNull>(Input) && !isJavaHeapAtomicOop(Input)) {
+    } else if (!isa<ConstantPointerNull>(Input) &&
+               !isJavaHeapAtomicOop(Input)) {
       return false;
     }
     Sources.push_back(Input);

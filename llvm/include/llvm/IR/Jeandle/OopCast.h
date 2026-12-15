@@ -1,4 +1,4 @@
-//===- OopCast.h - Scalar Java reference conversions -------------------------===//
+//===- OopCast.h - Scalar Java reference conversions ----------------------===//
 //
 // Copyright (c) 2026, the Jeandle-LLVM Authors. All Rights Reserved.
 //
@@ -67,7 +67,8 @@ inline bool moduleUsesCompressedOops(const Module &M) {
   if (Mode->getNumOperands() == 1) {
     const MDNode *Record = Mode->getOperand(0);
     if (Record->getNumOperands() >= 1)
-      if (auto *Flag = mdconst::dyn_extract_or_null<ConstantInt>(Record->getOperand(0)))
+      if (auto *Flag =
+              mdconst::dyn_extract_or_null<ConstantInt>(Record->getOperand(0)))
         if (Flag->getType()->isIntegerTy(1))
           return !Flag->isZero();
   }
@@ -115,7 +116,8 @@ inline Value *createOopCast(IRBuilderBase &Builder, Value *V, Type *DestTy,
 }
 
 /// The old reference read from a Java heap slot by getAndSetReference or
-/// compareAndExchangeReference. The second cmpxchg component is its success bit.
+/// compareAndExchangeReference.
+/// The second cmpxchg component is its success bit.
 inline bool isJavaHeapAtomicOop(Value *V) {
   if (!isJavaOopType(V->getType()))
     return false;

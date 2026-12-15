@@ -121,9 +121,11 @@ static InlineResult checkJavaOpDefinition(Function &F) {
 }
 
 static void reportOopInlineFailure(Function &Caller, Function &Callee,
-                                   InlineResult Failure, std::string *Diagnostic) {
+                                   InlineResult Failure,
+                                   std::string *Diagnostic) {
   std::string Message = ("@" + Caller.getName() + ": cannot inline @" +
-                         Callee.getName() + ": " + Failure.getFailureReason()).str();
+                         Callee.getName() + ": " + Failure.getFailureReason())
+                            .str();
   if (Diagnostic)
     *Diagnostic = std::move(Message);
   else
@@ -210,8 +212,8 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
     // relocation. Let the checked expansion boundary diagnose an incompatible
     // conversion in a replay, even when the template requests earlier lowering.
     if (isLateOopHelper(F))
-      return Phase == 9 &&
-             F.getFnAttribute(jeandle::Attribute::LowerPhase).getValueAsString() == "9";
+      return Phase == 9 && F.getFnAttribute(jeandle::Attribute::LowerPhase)
+                                   .getValueAsString() == "9";
     int V = 0;
     bool Failed = F.getFnAttribute(jeandle::Attribute::LowerPhase)
                       .getValueAsString()
@@ -238,7 +240,8 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
     if (CheckedOop) {
       InlineResult Viable = checkJavaOpDefinition(F);
       if (!Viable.isSuccess()) {
-        reportOopInlineFailure(*Calls.front()->getCaller(), F, Viable, Diagnostic);
+        reportOopInlineFailure(*Calls.front()->getCaller(), F, Viable,
+                               Diagnostic);
         return Changed;
       }
     } else {
@@ -249,8 +252,7 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
     // Leaf JavaOps can introduce native loops after Java backedge polls have
     // been processed. The verifier proves their trip bounds after inlining,
     // where the maximum intrinsic input length is visible.
-    if (Phase == 1 && FAM &&
-        jeandle::shouldVerifyLoweredSafepoints() &&
+    if (Phase == 1 && FAM && jeandle::shouldVerifyLoweredSafepoints() &&
         !jeandle::isStripMiningEnabled() &&
         F.hasFnAttribute("gc-leaf-function")) {
       for (Loop *L : FAM->getResult<LoopAnalysis>(F).getLoopsInPreorder()) {

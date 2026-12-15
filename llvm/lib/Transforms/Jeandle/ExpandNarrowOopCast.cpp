@@ -221,6 +221,7 @@ PreservedAnalyses ExpandNarrowOopCast::run(Module &M, ModuleAnalysisManager &) {
   return runOopCasts(M, /*VerifyOnly=*/false, Diagnostic);
 }
 
-PreservedAnalyses VerifyJeandleOopCasts::run(Module &M, ModuleAnalysisManager &) {
+PreservedAnalyses VerifyJeandleOopCasts::run(Module &M,
+                                             ModuleAnalysisManager &) {
   return runOopCasts(M, /*VerifyOnly=*/true, Diagnostic);
 }

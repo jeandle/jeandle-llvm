@@ -227,8 +227,7 @@ static bool proveOop(Value *V, OopFactPoint P, bool WantNull, DominatorTree &DT,
     return false;
 
   auto Recurse = [&](Value *Input, OopFactPoint Where) {
-    return proveOop(Input, Where, WantNull, DT, AC, Budget, Depth + 1,
-                    Facts);
+    return proveOop(Input, Where, WantNull, DT, AC, Budget, Depth + 1, Facts);
   };
   if (isCheckValueDefined(V, &AC, P.Inst, &DT, &Budget)) {
     if (P.Condition && testsNull(P.Condition, P.Outcome, V, WantNull))
@@ -337,7 +336,7 @@ CheckProof llvm::jeandle::knownDefinedNonNull(Value *V, Instruction *Point,
 }
 
 CheckProof OopCheckFacts::knownDefinedNonNull(Value *V, Instruction *Point,
-                                             LoopInfo &LI) {
+                                              LoopInfo &LI) {
   auto Result = [&](CheckProofReason R) { return CheckProof{R, Point, 0, V}; };
   if (!V->getType()->isPointerTy() ||
       !DT.isReachableFromEntry(Point->getParent()))
