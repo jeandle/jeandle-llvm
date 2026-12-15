@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/SafepointStripMining.h"
+#include "LoopInduction.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
@@ -16,7 +17,6 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/CFG.h"
-#include "llvm/Analysis/IVDescriptors.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -24,6 +24,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -92,6 +93,8 @@ constexpr StringRef InclusiveSlowPathMD = jeandle::Metadata::InclusiveSlowPath;
 struct IVInfo {
   PHINode *Phi;
   Value *ComparedValue;
+  // Strip mining needs the exact step. An int loop limit guard can use
+  // the largest possible increment while leaving the actual add intact.
   APInt Step;
   const SCEVAddRecExpr *AR;
 };
@@ -169,22 +172,13 @@ static bool normalizeLatch(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
   return true;
 }
 
-// The integer induction phi whose latch-carried next value ExitCmp compares
-// directly against a loop-invariant limit, with a compile-time non-zero
-// constant step. LoopRotate delivers this latch-exit (post-increment) shape;
-// the cmp's limit rewrite stays a single operand swap, and the IV is tied to
-// the exit test, so a loop with several affine recurrences strip-mines on the
-// one the exit drives.
+// Tie the induction to the post-increment exit test so a loop with several
+// affine recurrences uses the one that drives the exit.
 std::optional<IVInfo> findIntInduction(Loop *L, ICmpInst *ExitCmp,
-                                       ScalarEvolution &SE) {
+                                       ScalarEvolution &SE,
+                                       bool AllowBoundedStep = false) {
   PHINode *Phi = L->getInductionVariable(SE);
   if (!Phi)
-    return std::nullopt;
-  InductionDescriptor IndDesc;
-  if (!L->getInductionDescriptor(SE, IndDesc))
-    return std::nullopt;
-  ConstantInt *Step = IndDesc.getConstIntStepValue();
-  if (!Step || Step->isZero())
     return std::nullopt;
 
   Value *LatchValue = Phi->getIncomingValueForBlock(L->getLoopLatch());
@@ -206,7 +200,29 @@ std::optional<IVInfo> findIntInduction(Loop *L, ICmpInst *ExitCmp,
   const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Phi));
   if (!AR || AR->getLoop() != L || !AR->isAffine())
     return std::nullopt;
-  return IVInfo{Phi, ComparedValue, Step->getValue(), AR};
+
+  auto Step = getConstantAddStep(LatchValue, Phi);
+  if (!Step) {
+    auto *Update = dyn_cast<BinaryOperator>(LatchValue);
+    if (!AllowBoundedStep || !Update)
+      return std::nullopt;
+    auto Stride = jeandle::InductionStep::match(Update, Phi);
+    if (!Stride || Stride->Subtract || !L->isLoopInvariant(Stride->Operand) ||
+        !isGuaranteedNotToBeUndef(Stride->Operand))
+      return std::nullopt;
+
+    // Versioning freezes unstable endpoints and rewrites their in-loop uses.
+    // A frozen poison value need not satisfy the original stride range.
+    Value *Init = Phi->getIncomingValueForBlock(L->getLoopPreheader());
+    if ((Stride->Operand == Init || Stride->Operand == Limit) &&
+        !isGuaranteedNotToBeUndefOrPoison(Stride->Operand))
+      return std::nullopt;
+    ConstantRange Range = SE.getSignedRange(SE.getSCEV(Stride->Operand));
+    if (!Range.getSignedMin().isStrictlyPositive())
+      return std::nullopt;
+    Step = Range.getSignedMax();
+  }
+  return IVInfo{Phi, ComparedValue, *Step, AR};
 }
 
 // Relational predicates are handled directly. eq/ne loops are accepted here so
@@ -274,9 +290,6 @@ std::optional<StripMineShape> checkStripMineShape(Loop *L, const IVInfo &IV,
   // handled.
   Value *LatchIV = IV.Phi->getIncomingValueForBlock(Latch);
   if (ExitingBB != Latch)
-    return std::nullopt;
-  auto LatchStep = getConstantAddStep(LatchIV, IV.Phi);
-  if (!LatchStep || *LatchStep != IV.Step)
     return std::nullopt;
   auto *LatchNextInst = dyn_cast<Instruction>(LatchIV);
   if (!LatchNextInst || !L->contains(LatchNextInst))
@@ -1188,7 +1201,8 @@ std::optional<LoopLimitPlan> planLoopLimit(Loop &L,
   bool GuardNE = Width == 32 && Cmp->isEquality();
   if ((!Cmp->isSigned() && !GuardNE) || (Width != 32 && Width != 64))
     return std::nullopt;
-  auto IV = findIntInduction(&L, Cmp, A.SE);
+  auto IV = findIntInduction(&L, Cmp, A.SE,
+                             /*AllowBoundedStep=*/Width == 32 && !GuardNE);
   if (!IV || (Width == 64 ? !jeandle::getLongCountedLoopIterations(IV->Step)
                           : IV->Step.abs().ugt(INT32_MAX / 2)))
     return std::nullopt;

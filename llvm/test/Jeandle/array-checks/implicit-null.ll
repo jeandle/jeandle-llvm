@@ -2,6 +2,11 @@
 ; RUN: FileCheck %s < %t
 ; RUN: llc -mtriple=x86_64-unknown-linux-gnu -enable-implicit-null-checks %t -o - | FileCheck %s --check-prefix=ASM
 ; RUN: sed 's/i64 12/i64 4096/g' %s | opt -passes=jeandle-check-optimization -verify-each -S | FileCheck %s --check-prefix=WIDEN
+; RUN: sed 's/i64 12/i64 -8/g' %s | opt -passes=jeandle-check-optimization -verify-each -S | FileCheck %s --check-prefix=WIDEN
+; RUN: sed 's/i64 12/i64 4096/g' %s > %t.large
+; RUN: echo '!llvm.module.flags = !{!1}' >> %t.large
+; RUN: echo '!1 = !{i32 1, !"jeandle.null-check-page-size", i32 65536}' >> %t.large
+; RUN: opt -passes=jeandle-check-optimization -verify-each -S %t.large | FileCheck %s
 ; RUN: sed 's/) #0 /) /g' %s | opt -passes=jeandle-check-optimization -verify-each -S | FileCheck %s --check-prefix=WIDEN
 ; REQUIRES: x86-registered-target
 

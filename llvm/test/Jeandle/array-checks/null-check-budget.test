@@ -4,3 +4,9 @@
 ; CHECK-LABEL: @guard_after_128(
 ; CHECK: call void @observe(i1 %test127)
 ; CHECK: br i1 true, label %ok, label %absent
+; CHECK-LABEL: @null_edges(
+; CHECK: %ptr = phi ptr addrspace(1) [ null, %absent ]
+; CHECK-SAME: [ %a, %present ]
+; CHECK-LABEL: @roundtrip_edges(
+; CHECK: %ptr = phi ptr addrspace(1) [ %a, %present ]
+; CHECK-SAME: [ null, %absent ]

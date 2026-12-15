@@ -755,8 +755,20 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
   }
   bool ChangedFacts = !Known.empty() || !Replacements.empty();
   if (ChangedFacts) {
-    for (auto [Operand, Replacement] : Replacements)
+    for (auto [Operand, Replacement] : Replacements) {
+      if (Operand->get() == Replacement)
+        continue;
+      // A proof on an incoming edge holds at the predecessor's terminator.
+      // Parallel edges must agree even if only one use fit the query budget.
+      if (auto *PN = dyn_cast<PHINode>(Operand->getUser())) {
+        BasicBlock *Pred = PN->getIncomingBlock(*Operand);
+        if (Pred->getTerminator()->getNumSuccessors() > 1) {
+          PN->setIncomingValueForBlock(Pred, Replacement);
+          continue;
+        }
+      }
       Operand->set(Replacement);
+    }
     for (auto [Cmp, Result] : Known)
       Cmp->replaceAllUsesWith(ConstantInt::get(Cmp->getType(), Result));
     FAM.invalidate(F, PreservedAnalyses::none());
@@ -1075,7 +1087,7 @@ static bool startsWithFieldRead(BasicBlock *BB,
         auto *Addr = cast<GetElementPtrInst>(Load->getPointerOperand());
         const DataLayout &DL = Addr->getDataLayout();
         APInt Offset(DL.getIndexTypeSizeInBits(Addr->getType()), 0);
-        constexpr uint64_t PageSize = 4096;
+        const uint64_t PageSize = getNullCheckPageSize(*Addr->getModule());
         if (!Addr->accumulateConstantOffset(DL, Offset) ||
             Offset.isNegative() || Offset.uge(PageSize) ||
             DL.getTypeStoreSize(Load->getType()).getFixedValue() >

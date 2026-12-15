@@ -28,6 +28,10 @@ public:
   static constexpr const char *JavaMethodCompilation =
       "java-method-compilation";
 
+  // Size of the null page used by the implicit-check machine pass.
+  static constexpr const char *NullCheckPageSize =
+      "jeandle.null-check-page-size";
+
   // VM authorization to fault on the first page at a nonzero heap base.
   // Both flags are absent when the page is not protected.
   static constexpr const char *HeapGuardSize = "jeandle.heap-guard-size";

@@ -52,10 +52,17 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
                       const DataLayout &DL, LazyValueInfo &LVI);
 
-/// Whether Pointer addresses Ref with a constant displacement small enough
-/// for a faulting null check.
+/// Null page size for estimating whether a field access can absorb a check.
+unsigned getNullCheckPageSize(const Module &M);
+
+/// Whether Pointer addresses Ref with a nonnegative constant displacement
+/// into the null page.
 bool addressesOopReference(const Value *Pointer, const Value *Ref,
                            const DataLayout &DL);
+
+/// Withdraw implicit-check permission for negative displacements visible
+/// after Java operation lowering.
+void restrictImplicitNullChecks(Module &M);
 
 /// Return true if widening a check could require encoding a conditional
 /// virtual identity in its deopt state, including inconclusive searches.

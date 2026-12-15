@@ -18,6 +18,7 @@
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -93,16 +94,74 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
   return false;
 }
 
+unsigned getNullCheckPageSize(const Module &M) {
+  auto *Flag = M.getModuleFlag(jeandle::Metadata::NullCheckPageSize);
+  if (!Flag)
+    return 4096; // ImplicitNullChecks default for older IR.
+  auto *Size = mdconst::dyn_extract<ConstantInt>(Flag);
+  if (!Size || !Size->getType()->isIntegerTy(32) ||
+      !Size->getValue().isPowerOf2() || Size->isNegative())
+    return 0;
+  return Size->getZExtValue();
+}
+
 bool addressesOopReference(const Value *Pointer, const Value *Ref,
                            const DataLayout &DL) {
   if (Pointer == Ref)
     return true;
-  auto *GEP = dyn_cast<GEPOperator>(Pointer);
+  auto *GEP = dyn_cast<GetElementPtrInst>(Pointer);
   if (!GEP || GEP->getPointerOperand() != Ref)
     return false;
   APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
-  return GEP->accumulateConstantOffset(DL, Offset) && Offset.isSignedIntN(13) &&
-         Offset.getSExtValue() > -4096;
+  return GEP->accumulateConstantOffset(DL, Offset) && !Offset.isNegative() &&
+         Offset.ult(getNullCheckPageSize(*GEP->getModule()));
+}
+
+void restrictImplicitNullChecks(Module &M) {
+  if (!M.getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
+    return;
+
+  // LLVM also accepts displacements into the page below zero. A branch
+  // grants permission for the entire non-null successor, so any such
+  // access through the tested oop requires an explicit branch.
+  for (Function &F : M) {
+    for (BasicBlock &BB : F) {
+      auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+      if (!Br || !Br->isConditional() ||
+          !Br->getMetadata(LLVMContext::MD_make_implicit))
+        continue;
+      auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!Cmp || !Cmp->isEquality())
+        continue;
+      unsigned Null = isa<ConstantPointerNull>(Cmp->getOperand(0)) ? 0 : 1;
+      Value *Base = Cmp->getOperand(1 - Null);
+      if (!isa<ConstantPointerNull>(Cmp->getOperand(Null)) ||
+          !jeandle::isJavaOopType(Base->getType()))
+        continue;
+      BasicBlock *NonNull =
+          Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ);
+      // The machine pass only considers single-predecessor successors.
+      if (!NonNull->getSinglePredecessor())
+        continue;
+      auto IsNegative = [&](const Value *Ptr) {
+        auto Offset = Ptr->getPointerOffsetFrom(Base, M.getDataLayout());
+        return Offset && *Offset < 0;
+      };
+      if (any_of(*NonNull, [&](Instruction &I) {
+            if (auto Access = MemoryLocation::getOrNone(&I))
+              return IsNegative(Access->Ptr);
+            // Instruction selection can inline a short copy or fill.
+            if (auto *MI = dyn_cast<AnyMemIntrinsic>(&I)) {
+              if (IsNegative(MI->getRawDest()))
+                return true;
+              if (auto *MT = dyn_cast<AnyMemTransferInst>(MI))
+                return IsNegative(MT->getRawSource());
+            }
+            return false;
+          }))
+        Br->setMetadata(LLVMContext::MD_make_implicit, nullptr);
+    }
+  }
 }
 
 // The object pool represents direct virtual identities, but cannot select a

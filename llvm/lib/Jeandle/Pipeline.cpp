@@ -29,6 +29,7 @@
 #include "llvm/Transforms/Jeandle/JavaOperationLower.h"
 #include "llvm/Transforms/Jeandle/JeandleInliner.h"
 #include "llvm/Transforms/Jeandle/JeandleNarrowOopMarker.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/LibmIdentityFolding.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
@@ -195,6 +196,7 @@ public:
       }
       (VerifyOnly ? StatepointsAndLowering : BeforeStatepoints).run(M, AM);
     }
+    restrictImplicitNullChecks(M);
     return PreservedAnalyses::none();
   }
 

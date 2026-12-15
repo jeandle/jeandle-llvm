@@ -97,6 +97,41 @@ exit:
   ret i32 %last
 }
 
+; A runtime step in [1, 4] can overshoot the exclusive limit by three.
+; The side exit makes the wrapped value observable without an unbounded run.
+define i32 @dynamic_up(i32 noundef %start, i32 noundef %limit, i32 noundef %s) "java-method" {
+; CHECK-LABEL: @dynamic_up(
+; CHECK: %loop_limit.first_iteration = icmp slt i32 %start, %limit
+; CHECK: %loop_limit.no_wrap = icmp sle i32 %limit, 2147483644
+; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, %step
+; CHECK: call void @jeandle.safepoint_poll() [ "deopt"(i32 %next.loop_limit.slow, i32 %step) ]
+; CHECK: %next = add nsw i32 %iv, %step
+; CHECK-NOT: call void @jeandle.safepoint_poll()
+; CHECK: ret i32
+; POSITIVE-LABEL: @dynamic_up(
+; POSITIVE: call void @jeandle.safepoint_poll() [ "deopt"(i32 %next, i32 %step) ]
+entry:
+  %low = and i32 %s, 3
+  %step = add nuw nsw i32 %low, 1
+  br label %loop
+loop:
+  %iv = phi i32 [ %start, %entry ], [ %next, %latch ]
+  %next = add i32 %iv, %step
+  call void @jeandle.safepoint_poll() [ "deopt"(i32 %next, i32 %step) ]
+  %visits = load volatile i32, ptr @visits
+  %visits.next = add i32 %visits, 1
+  store volatile i32 %visits.next, ptr @visits
+  %stop = icmp eq i32 %visits.next, 2
+  br i1 %stop, label %early, label %latch
+latch:
+  %more = icmp slt i32 %next, %limit
+  br i1 %more, label %loop, label %exit
+early:
+  ret i32 %iv
+exit:
+  ret i32 %next
+}
+
 define i32 @exclusive_down(i32 noundef %start, i32 noundef %limit) "java-method" {
 ; CHECK-LABEL: @exclusive_down(
 ; CHECK: %loop_limit.no_wrap = icmp sge i32 %limit, -2147483646
@@ -170,6 +205,9 @@ define i32 @main() {
   %d = call i32 @exclusive_down(i32 -2147483645, i32 -2147483646)
   %up = call i32 @ne_up(i32 -2, i32 2)
   %down = call i32 @ne_down(i32 2, i32 -2)
+  store volatile i32 0, ptr @visits
+  %safe.dynamic = call i32 @dynamic_up(i32 2147483643, i32 2147483644, i32 3)
+  %safe.dynamic.ok = icmp eq i32 %safe.dynamic, 2147483647
   %safe.polls = load volatile i32, ptr @polls
   %a.ok = icmp eq i32 %a, 2147483647
   %b.ok = icmp eq i32 %b, -2147483648
@@ -188,8 +226,11 @@ define i32 @main() {
   %h.ok = icmp eq i32 %h, -2147483648
   %wrap.up = call i32 @ne_up(i32 2147483646, i32 -2147483648)
   %wrap.down = call i32 @ne_down(i32 -2147483647, i32 2147483647)
+  store volatile i32 0, ptr @visits
+  %wrap.dynamic = call i32 @dynamic_up(i32 2147483644, i32 2147483645, i32 3)
+  %wrap.dynamic.ok = icmp eq i32 %wrap.dynamic, -2147483648
   %slow.polls = load volatile i32, ptr @polls
-  %slow.ok = icmp eq i32 %slow.polls, 10
+  %slow.ok = icmp eq i32 %slow.polls, 12
   %ab = and i1 %a.ok, %b.ok
   %cd = and i1 %c.ok, %d.ok
   %ef = and i1 %e.ok, %f.ok
@@ -198,7 +239,9 @@ define i32 @main() {
   %efgh = and i1 %ef, %gh
   %vals = and i1 %abcd, %efgh
   %counts = and i1 %safe.ok, %slow.ok
-  %all = and i1 %vals, %counts
+  %dynamic = and i1 %safe.dynamic.ok, %wrap.dynamic.ok
+  %results = and i1 %vals, %dynamic
+  %all = and i1 %results, %counts
   %rc = select i1 %all, i32 0, i32 1
   ret i32 %rc
 }

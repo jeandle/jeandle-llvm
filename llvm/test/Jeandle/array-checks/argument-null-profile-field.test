@@ -2,6 +2,9 @@
 # RUN: opt -passes=jeandle-check-preparation -verify-each -S %t.ll | FileCheck %s
 # RUN: opt -passes='jeandle-check-preparation,simplifycfg,instcombine' -verify-each -S %t.ll | FileCheck %s --check-prefix=CLEAN
 # RUN: sed '/!java-method-compilation/d' %t.ll | opt -passes=jeandle-check-preparation -verify-each -S | FileCheck %s --check-prefix=NOJAVA
+# RUN: echo '!llvm.module.flags = !{!5}' >> %t.ll
+# RUN: echo '!5 = !{i32 1, !"jeandle.null-check-page-size", i32 65536}' >> %t.ll
+# RUN: opt -passes=jeandle-check-preparation -verify-each -S %t.ll | FileCheck %s --check-prefix=LARGE
 
 print('''
 declare i1 @jeandle.argument.null.profile(ptr addrspace(1), i1)
@@ -177,10 +180,20 @@ emit("ordered", load="atomic i32, ptr addrspace(1) %addr acquire, align 4")
 emit("volatile", load="volatile i32, ptr addrspace(1) %addr")
 # CHECK-LABEL: @negative(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
+# LARGE-LABEL: @negative(
+# LARGE: br i1 %{{.*}}, label %check, label %speculate
 emit("negative", offset=-4)
 # CHECK-LABEL: @cross_page(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
+# LARGE-LABEL: @cross_page(
+# LARGE: br i1 true, label %check, label %speculate
 emit("cross_page", offset=4093)
+# LARGE-LABEL: @last_word(
+# LARGE: br i1 true, label %check, label %speculate
+emit("last_word", offset=65532)
+# LARGE-LABEL: @cross_large_page(
+# LARGE: br i1 %{{.*}}, label %check, label %speculate
+emit("cross_large_page", offset=65533)
 # CHECK-LABEL: @dynamic(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
 emit("dynamic", offset="%index")

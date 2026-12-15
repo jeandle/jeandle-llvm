@@ -22,6 +22,8 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/ProfDataUtils.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
@@ -36,6 +38,7 @@ struct PrePEAUnrollBudget {
   uint64_t Instructions = 4096;
   uint64_t StateOperands = 16384;
   bool IsRetry = false;
+  SmallVector<WeakVH, 4> ProfiledHeaders;
 };
 
 // Trip-count cap for the pre-PEA full-unroll pass. Aligned with
@@ -69,6 +72,11 @@ PrePEAAllocationUnrollHints::run(Function &F, FunctionAnalysisManager &FAM) {
     // innermost loops so the function budget measures the IR being copied.
     if (!L->isInnermost() || hasUnrollTransformation(L) != TM_Unspecified)
       continue;
+    // Record only loops without pre-existing hints. A full expansion can
+    // delete the header before the last round of the unroller.
+    if (Budget && !Remaining.IsRetry && F.hasProfileData() && !L->getLoopID() &&
+        getLoopEstimatedTripCount(L))
+      Remaining.ProfiledHeaders.emplace_back(L->getHeader());
     unsigned Count = 0;
     SmallVector<BasicBlock *, 4> Exits;
     L->getExitingBlocks(Exits);
@@ -244,6 +252,34 @@ PreservedAnalyses PrePEAFullUnroll::run(Function &F,
       break;
     PreviousLoops = Loops;
     Budget.IsRetry = true;
+  }
+  // The mean trip count does not predict the remaining work conditional
+  // on reaching the residual loop. Preserve the peeled prefix and its
+  // zero residual estimate (to avoid re-peeling), but let O3 cost the
+  // remaining array traversal after range checks and polls have moved.
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
+  for (Value *V : Budget.ProfiledHeaders) {
+    if (!V)
+      continue;
+    Loop *L = LI.getLoopFor(cast<BasicBlock>(V));
+    if (!L || L->getHeader() != V || !L->isInnermost() || !L->getLoopLatch() ||
+        !findOptionMDForLoop(L, "llvm.loop.peeled.count") ||
+        getOptionalIntLoopAttribute(L, LLVMLoopEstimatedTripCount) != 0 ||
+        !findOptionMDForLoop(L, "llvm.loop.unroll.disable"))
+      continue;
+    if (!any_of(L->blocks(), [](BasicBlock *BB) {
+          return any_of(*BB, [](Instruction &I) {
+            return I.getMetadata("jeandle.array.access");
+          });
+        }))
+      continue;
+    L->setLoopID(makePostTransformationMetadata(
+        F.getContext(), L->getLoopID(), {"llvm.loop.unroll.disable"}, {}));
+    L->getLoopLatch()->getTerminator()->setMetadata(LLVMContext::MD_prof,
+                                                    nullptr);
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    Result.intersect(PA);
   }
   return Result;
 }
