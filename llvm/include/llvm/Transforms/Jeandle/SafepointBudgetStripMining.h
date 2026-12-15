@@ -28,6 +28,13 @@ private:
   bool DeferEmptyLoopDeletion;
 };
 
+// Once LICM has exposed the per-batch limit, fold the natural exit and the
+// fixed poll budget into a single inner-loop test.
+class FoldBatchLimits : public PassInfoMixin<FoldBatchLimits> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 } // namespace llvm
 
 #endif // LLVM_TRANSFORMS_JEANDLE_SAFEPOINTBUDGETSTRIPMINING_H

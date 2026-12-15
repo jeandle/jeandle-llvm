@@ -177,11 +177,35 @@ bool llvm::jeandle::isGuaranteedSafepointCall(const Instruction &I) {
   return true;
 }
 
-// A request must reach the handler on the armed edge. The marker identifies
-// HotSpot's poll word and bit, not an exemption for any loop containing it.
-const LoadInst *llvm::jeandle::getLoweredSafepointPoll(const BasicBlock &BB) {
+// A merged load can lose its instruction metadata. The module records the
+// HotSpot TLS address and request bit independently of the lowered control.
+static const ConstantInt *getPollBit(const LoadInst &Load) {
   using namespace PatternMatch;
-  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+  MDNode *Tag = Load.getMetadata(jeandle::Metadata::PollWord);
+  const auto *Bit =
+      Tag && Tag->getNumOperands() == 1
+          ? mdconst::dyn_extract_or_null<ConstantInt>(Tag->getOperand(0))
+          : nullptr;
+  const NamedMDNode *Layout =
+      Load.getModule()->getNamedMetadata(jeandle::Metadata::PollWord);
+  if (!Layout)
+    return Bit;
+  if (Layout->getNumOperands() != 1)
+    return nullptr;
+  MDNode *MD = Layout->getOperand(0);
+  if (MD->getNumOperands() != 2 ||
+      !match(Load.getPointerOperand(), m_IntToPtr(m_ConstantInt())) ||
+      mdconst::dyn_extract_or_null<Constant>(MD->getOperand(0)) !=
+          Load.getPointerOperand())
+    return nullptr;
+  const auto *Mask =
+      mdconst::dyn_extract_or_null<ConstantInt>(MD->getOperand(1));
+  return !Tag || Bit == Mask ? Mask : nullptr;
+}
+
+static const LoadInst *matchPollBranch(const BasicBlock &BB,
+                                       const BranchInst *Br) {
+  using namespace PatternMatch;
   if (!Br || !Br->isConditional())
     return nullptr;
   Value *Bits = Br->getCondition();
@@ -199,10 +223,7 @@ const LoadInst *llvm::jeandle::getLoweredSafepointPoll(const BasicBlock &BB) {
   if (!Load || !Load->isVolatile() || Load->getParent() != &BB ||
       Load->getPointerAddressSpace() != jeandle::TLSAddrSpace)
     return nullptr;
-  MDNode *MD = Load->getMetadata(jeandle::Metadata::PollWord);
-  auto *Bit = MD && MD->getNumOperands() == 1
-                  ? mdconst::dyn_extract<ConstantInt>(MD->getOperand(0))
-                  : nullptr;
+  const ConstantInt *Bit = getPollBit(*Load);
   if (!Bit || Bit->getType() != Load->getType() ||
       !Bit->getValue().isPowerOf2() || (Mask ? Mask != Bit : !Bit->isOne()))
     return nullptr;
@@ -214,6 +235,24 @@ const LoadInst *llvm::jeandle::getLoweredSafepointPoll(const BasicBlock &BB) {
                jeandle::isGuaranteedSafepointCall(I);
       });
   return Serviced ? Load : nullptr;
+}
+
+const LoadInst *llvm::jeandle::getLoweredSafepointPoll(const BasicBlock &BB) {
+  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+  if (!Br || !Br->isConditional())
+    return nullptr;
+  if (const auto *Load = matchPollBranch(BB, Br))
+    return Load;
+
+  // A backedge and a return may test the same load in different blocks to
+  // preserve separate deopt states. Both arms must service that very load.
+  auto MatchArm = [&](const BasicBlock *Arm) -> const LoadInst * {
+    if (Arm->getSinglePredecessor() != &BB || Arm->size() != 1)
+      return nullptr;
+    return matchPollBranch(BB, dyn_cast<BranchInst>(Arm->getTerminator()));
+  };
+  const LoadInst *Load = MatchArm(Br->getSuccessor(0));
+  return Load && Load == MatchArm(Br->getSuccessor(1)) ? Load : nullptr;
 }
 
 bool llvm::jeandle::canProveExclusiveNoWrap(const SCEVAddRecExpr *AR,
@@ -430,6 +469,21 @@ static bool isProgressFrom(Value *V, Value *Base, bool Signed, bool Increasing,
   return isProgressFromImpl(V, Base, Signed, Increasing, SE, Work, 0, Cache);
 }
 
+Value *jeandle::SafepointLoopAnalysis::getWidenedBatchBase(PHINode &Start) {
+  using namespace PatternMatch;
+  if (!Work.spend(Start.getNumIncomingValues()))
+    return nullptr;
+  for (Value *V : Start.incoming_values()) {
+    Value *Base;
+    if (match(V, m_SExtLike(m_Value(Base))))
+      return isProgressFrom(&Start, V, /*Signed=*/true, /*Increasing=*/true, SE,
+                            Work)
+                 ? Base
+                 : nullptr;
+  }
+  return nullptr;
+}
+
 // The limit and the prologue must observe the same batch base. Follow
 // loop-carried integer arithmetic through LCSSA PHIs, checking every seed.
 // Poison propagates to the branch, whereas undef can vary between uses.
@@ -442,11 +496,12 @@ bool llvm::jeandle::hasStableBatchBase(Value *Base,
     if (!Seen.insert(V).second)
       continue;
     auto *I = dyn_cast<Instruction>(V);
-    if (I && (isa<PHINode, TruncInst, ZExtInst, SExtInst>(I) ||
-              I->getOpcode() == Instruction::Add ||
-              I->getOpcode() == Instruction::Sub ||
-              I->getOpcode() == Instruction::Xor ||
-              I->getOpcode() == Instruction::And)) {
+    if (I &&
+        (isa<PHINode, TruncInst, ZExtInst, SExtInst, SelectInst, ICmpInst>(I) ||
+         I->getOpcode() == Instruction::Add ||
+         I->getOpcode() == Instruction::Sub ||
+         I->getOpcode() == Instruction::Xor ||
+         I->getOpcode() == Instruction::And)) {
       if (!Work.spend(I->getNumOperands()))
         return false;
       append_range(Pending, I->operands());
@@ -482,11 +537,16 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
         return nullptr;
       for (unsigned I : {0u, 1u}) {
         Value *Base = BO->getOperand(I), *End;
+        // With a nonnegative distance, overflow of the signed limit can
+        // only shorten a relational loop with a nonwrapping induction.
+        Value *Chunk = BO->getOperand(1 - I);
+        if (Start == Base && SE.isKnownNonNegative(SE.getSCEV(Chunk)) &&
+            jeandle::hasStableBatchBase(Base, Work))
+          return Chunk;
         ConstantInt *Cap = nullptr;
-        if (match(BO->getOperand(1 - I),
-                  m_Trunc(m_Intrinsic<Intrinsic::smin>(
-                      m_Sub(m_Value(End), m_SExt(m_Specific(Base))),
-                      m_ConstantInt(Cap)))) &&
+        if (match(Chunk, m_Trunc(m_Intrinsic<Intrinsic::smin>(
+                             m_Sub(m_Value(End), m_SExt(m_Specific(Base))),
+                             m_ConstantInt(Cap)))) &&
             !Cap->isNegative() &&
             SE.getSignedRange(SE.getSCEV(End)).getMinSignedBits() <=
                 Base->getType()->getIntegerBitWidth() &&
@@ -496,6 +556,14 @@ static Value *getClampedDistanceBound(Value *Limit, Value *Start, bool Signed,
       return nullptr;
     }
     if (Increasing && BO->getOpcode() == Instruction::Add) {
+      // min(start, last) + distance is at most distance ahead of start.
+      using namespace PatternMatch;
+      Value *Distance;
+      if (!Signed &&
+          match(BO, m_c_Add(m_c_UMin(m_Specific(Start), m_Value()),
+                            m_Value(Distance))) &&
+          jeandle::hasStableBatchBase(Start, Work))
+        return Distance;
       if (isProgressFrom(Start, BO->getOperand(0), Signed, Increasing, SE,
                          Work))
         return BO->getOperand(1);
@@ -570,10 +638,108 @@ uint64_t llvm::jeandle::getBatchTripCountLimit(Loop &L) {
   return Limit >= 2 && Limit <= INT32_MAX - 2 ? Limit : 0;
 }
 
-bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
-                                             DominatorTree &DT,
-                                             SafepointWorkBudget &Work,
-                                             uint64_t TripLimit) {
+// The outer IV can lose range information at a loop merge. Check the
+// incoming values on the edges guarded by the outer continuation test.
+bool jeandle::SafepointLoopAnalysis::batchBaseInRange(
+    Value *Base, const ConstantRange &Allowed, Instruction *At) {
+  if (Allowed.contains(SE.getSignedRange(SE.getSCEV(Base))) ||
+      (LoweredLVI &&
+       Allowed.contains(LoweredLVI->getConstantRange(Base, At, false))))
+    return true;
+  auto *Phi = dyn_cast<PHINode>(Base);
+  if (!Phi || !Work.spend(Phi->getNumIncomingValues()))
+    return false;
+  return llvm::all_of(Phi->incoming_values(), [&](const Use &U) {
+    BasicBlock *Pred = Phi->getIncomingBlock(U);
+    ConstantRange Range = LoweredLVI ? LoweredLVI->getConstantRangeOnEdge(
+                                           U.get(), Pred, Phi->getParent())
+                                     : SE.getSignedRange(SE.getSCEV(U.get()));
+    if (Allowed.contains(Range))
+      return true;
+    // Poll lowering can put a diamond between the outer continuation
+    // test and the backedge. Only use a comparison on the incoming SSA
+    // value whose selected edge dominates this particular predecessor.
+    auto *Node = DT.getNode(Pred);
+    for (unsigned Depth = 0; Node && Depth != 8;
+         ++Depth, Node = Node->getIDom()) {
+      if (!Work.spend())
+        return false;
+      BasicBlock *BB = Node->getBlock();
+      auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+      if (!Br || !Br->isConditional() ||
+          Br->getSuccessor(0) == Br->getSuccessor(1))
+        continue;
+      auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!Cmp ||
+          (Cmp->getOperand(0) != U.get() && Cmp->getOperand(1) != U.get()))
+        continue;
+      bool Swap = Cmp->getOperand(1) == U.get();
+      auto R = SE.getSignedRange(SE.getSCEV(Cmp->getOperand(!Swap)));
+      for (unsigned I : {0u, 1u}) {
+        BasicBlock *To = Br->getSuccessor(I);
+        if (BB == Pred ? To != Phi->getParent()
+                       : !DT.dominates(BasicBlockEdge(BB, To), Pred))
+          continue;
+        auto P = I ? Cmp->getInversePredicate() : Cmp->getPredicate();
+        if (Allowed.contains(ConstantRange::makeAllowedICmpRegion(
+                Swap ? CmpInst::getSwappedPredicate(P) : P, R)))
+          return true;
+      }
+    }
+    return false;
+  });
+}
+
+bool jeandle::SafepointLoopAnalysis::excludesBatchValue(Value *Base,
+                                                        const APInt &Bad,
+                                                        Instruction *At) {
+  return batchBaseInRange(Base, ConstantRange(Bad).inverse(), At);
+}
+
+bool jeandle::SafepointLoopAnalysis::hasBoundedPostTestedLimit(
+    Value *Base, Value *End, Instruction *At, uint64_t Budget) {
+  using namespace PatternMatch;
+  // A zero-based counter compares directly with the batch count. LVI
+  // retains both bounds when a small clamp folds to a select.
+  if (LoweredLVI && match(Base, m_Zero())) {
+    ConstantRange R = LoweredLVI->getConstantRange(End, At, false);
+    if (!R.isEmptySet() && !R.getUnsignedMin().isZero() &&
+        R.getUnsignedMax().ule(Budget) && hasStableBatchBase(End, Work))
+      return true;
+  }
+
+  // A zero-extended batch end can lose nuw when its entry test moves
+  // to the previous latch. Prove the positive distance in the source
+  // width before distributing the extension over the addition.
+  Value *Start;
+  const APInt *Stop, *Cap;
+  if (match(Base, m_ZExt(m_Value(Start))) &&
+      match(End,
+            m_ZExt(m_c_Add(m_Specific(Start),
+                           m_c_UMin(m_Sub(m_APInt(Stop), m_Specific(Start)),
+                                    m_APInt(Cap))))) &&
+      !Stop->isZero() && !Cap->isZero() && Cap->ule(Budget) &&
+      hasStableBatchBase(Start, Work) &&
+      batchBaseInRange(
+          Start, ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_ULT, *Stop),
+          At))
+    return true;
+
+  // For a fixed base below signed max, smax(base + chunk, base + 1) is
+  // strictly ahead of base. If the first sum wraps in signed order, the
+  // maximum selects base + 1, so the distance is either chunk or one.
+  Value *Chunk;
+  if (!Budget || !match(End, m_c_SMax(m_c_Add(m_Specific(Base), m_Value(Chunk)),
+                                      m_c_Add(m_Specific(Base), m_One()))))
+    return false;
+  unsigned Bits = Base->getType()->getIntegerBitWidth();
+  return hasStableBatchBase(End, Work) &&
+         SE.getUnsignedRangeMax(SE.getSCEV(Chunk)).ule(Budget) &&
+         excludesBatchValue(Base, APInt::getSignedMaxValue(Bits), At);
+}
+
+bool jeandle::SafepointLoopAnalysis::hasBoundedBatchTripCount(
+    Loop &L, uint64_t TripLimit) {
   if (!TripLimit || !Work.spend(L.getNumBlocks()))
     return false;
   BasicBlock *Latch = L.getLoopLatch();
@@ -631,7 +797,15 @@ bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
       bool Signed = ICmpInst::isSigned(ContinuePred);
       bool Increasing = !Step->getAPInt().isNegative();
       bool Inclusive;
+      Value *Start = Phi.getIncomingValueForBlock(Preheader);
       switch (ContinuePred) {
+      case ICmpInst::ICMP_NE:
+        // Only an exact unit update visits every value up to the endpoint.
+        if (Offset && Step->getAPInt().isOne() &&
+            getConstantAddStep(Checked, &Phi) == Step->getAPInt() &&
+            hasBoundedPostTestedLimit(Start, Limit, Cmp, Budget))
+          return true;
+        continue;
       case ICmpInst::ICMP_SLT:
       case ICmpInst::ICMP_ULT:
         if (!Increasing)
@@ -659,7 +833,6 @@ bool llvm::jeandle::hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE,
       default:
         continue;
       }
-      Value *Start = Phi.getIncomingValueForBlock(Preheader);
       bool NoWrap = Signed ? AR->hasNoSignedWrap()
                            : Increasing && AR->hasNoUnsignedWrap();
       NoWrap |= hasNonWrappingUpdate(Phi, Latch, Step->getAPInt(), Signed);
@@ -923,6 +1096,24 @@ static uint64_t getAlignedPrefixTrips(Loop &L, LazyValueInfo &LVI,
     // lower-bound proof. Intersect the upper bounds separately.
     APInt MaxCount = APIntOps::umin(
         R.getUnsignedMax(), A.SE.getUnsignedRangeMax(A.SE.getSCEV(Count)));
+    // A post-tested batch clamps the distance to [1, cap]. The entry
+    // guard for an unrolled prefix can test the unclamped distance, before
+    // widening it to the counter type. Both operands of umin must cover
+    // the first group; otherwise rounding down could produce zero.
+    Value *Narrow = Count;
+    if (auto *Ext = dyn_cast<ZExtInst>(Count))
+      Narrow = Ext->getOperand(0);
+    Value *Distance;
+    const APInt *Bound;
+    if (R.getUnsignedMin().ult(Stride) &&
+        match(Narrow,
+              m_c_UMin(m_c_UMax(m_Value(Distance), m_One()), m_APInt(Bound))) &&
+        Bound->zextOrTrunc(Stride.getBitWidth()).uge(Stride) &&
+        A.SE.isLoopEntryGuardedByCond(
+            &L, ICmpInst::ICMP_UGE, A.SE.getSCEV(Distance),
+            A.SE.getConstant(Stride.zextOrTrunc(Bound->getBitWidth()))))
+      R = R.intersectWith(
+          ConstantRange::makeExactICmpRegion(ICmpInst::ICMP_UGE, Stride));
     // InstCombine can remove high mask bits known zero on this edge.
     if (Count == Source && Bits != -Stride) {
       APInt Mask = Bits | (Stride - 1);
@@ -1171,6 +1362,22 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   if (!SE.isAvailableAtLoopEntry(Start, &L) ||
       !SE.isAvailableAtLoopEntry(End, &L))
     return false;
+  // IndVars can widen an IRCE remainder after its int entry test. On a
+  // defined path both nneg extensions preserve signed order, so a unit
+  // update reaches the target without leaving the nonnegative int range.
+  if (LoweredInt && Equality && PostIncrement && Step.isOne() &&
+      CmpTy->isIntegerTy(64) && V == Checked && Update == Next) {
+    auto *Lo = dyn_cast<ZExtInst>(Initial);
+    auto *Hi = dyn_cast<ZExtInst>(Limit);
+    if (Lo && Hi && Lo->hasNonNeg() && Hi->hasNonNeg() &&
+        Lo->getSrcTy()->isIntegerTy(32) && Hi->getSrcTy()->isIntegerTy(32) &&
+        isGuaranteedNotToBeUndef(Lo->getOperand(0), nullptr, &Cmp, &DT) &&
+        isGuaranteedNotToBeUndef(Hi->getOperand(0), nullptr, &Cmp, &DT) &&
+        SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_SLT,
+                                    SE.getSCEV(Lo->getOperand(0)),
+                                    SE.getSCEV(Hi->getOperand(0))))
+      return true;
+  }
   std::optional<ScalarEvolution::LoopGuards> Guards;
   auto OnEntry = [&](ICmpInst::Predicate P, const SCEV *A, const SCEV *B) {
     if (SE.isLoopEntryGuardedByCond(&L, P, A, B))
@@ -1324,7 +1531,7 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
   if (isNativeIntrinsicLoop(L))
     return true;
   if (isMarkedStripMinedInner(L) && isInnermostJavaLoop(L) &&
-      hasBoundedBatchTripCount(L, SE, DT, Work, getBatchTripCountLimit(L)))
+      hasBoundedBatchTripCount(L, getBatchTripCountLimit(L)))
     return true;
   if (!getLoopStripMiningIter()) {
     // A narrowed counter still belongs to its original long batch.

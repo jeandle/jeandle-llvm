@@ -25,6 +25,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/ProfDataUtils.h"
@@ -43,6 +44,11 @@ namespace {
 using jeandle::isSafepoint;
 using jeandle::isSafepointPoll;
 using jeandle::RequiredPolls;
+
+static bool isRequiredBatchPoll(CallInst &Poll) {
+  return jeandle::isStripMinedPoll(Poll) ||
+         Poll.hasFnAttr(jeandle::Attribute::StripMinedExitPoll);
+}
 
 static cl::opt<bool> EnableBranchPollCoalescing(
     "jeandle-enable-branch-poll-coalescing", cl::Hidden, cl::init(false),
@@ -197,8 +203,7 @@ bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
     for (Instruction &I : llvm::reverse(*BB)) {
       if (isSafepointPoll(I)) {
         auto *Poll = cast<CallInst>(&I);
-        // The marked outer poll also locates the inner loop's bound proof.
-        if (Eligible && !jeandle::isStripMinedPoll(I) &&
+        if (Eligible && !isRequiredBatchPoll(*Poll) &&
             (Covered || CallCovered.contains(Poll)))
           Redundant.push_back(Poll);
         else
@@ -236,9 +241,8 @@ static bool deleteLoopPolls(Loop &L, LoopInfo &LI,
       if (!isSafepointPoll(I))
         continue;
       ++Total;
-      // The outer poll also identifies the strip-mined inner bound proof.
-      if (Retained.contains(cast<CallInst>(&I)) ||
-          jeandle::isStripMinedPoll(I)) {
+      auto &Poll = cast<CallInst>(I);
+      if (Retained.contains(&Poll) || isRequiredBatchPoll(Poll)) {
         ++Kept;
         continue;
       }

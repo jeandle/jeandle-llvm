@@ -583,11 +583,32 @@ void emitMissed(OptimizationRemarkEmitter &ORE, Loop *L, const char *Name,
   });
 }
 
+// In a nonempty [0, end) loop the final controller value is end - 1.
+// Proving the entire controller range below a Java length therefore also
+// bounds (iv + end) >>> 1. The fast guard implies end <= INT_MAX, so the
+// unsigned sum fits i32. Signed overflow and exact shifts are not implied.
+static bool isControllerMidpoint(Value *V, const VersionPlan &Plan,
+                                 ScalarEvolution &SE) {
+  if (!V->getType()->isIntegerTy(32) || !match(Plan.Init, m_Zero()) ||
+      Plan.UsesTripCount || !Plan.Step.isOne() ||
+      (Plan.Predicate != ICmpInst::ICMP_ULT &&
+       Plan.Predicate != ICmpInst::ICMP_SLT) ||
+      !match(V, m_LShr(m_c_Add(m_Specific(Plan.IV), m_Specific(Plan.Limit)),
+                       m_One())))
+    return false;
+  auto *Shift = cast<BinaryOperator>(V);
+  auto *Sum = cast<BinaryOperator>(Shift->getOperand(0));
+  return !Shift->isExact() && !Sum->hasNoSignedWrap() &&
+         SE.isLoopEntryGuardedByCond(Plan.L, Plan.Predicate,
+                                     SE.getSCEV(Plan.Init),
+                                     SE.getSCEV(Plan.Limit));
+}
+
 void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
                        ScalarEvolution &SE, DominatorTree &DT,
                        AssumptionCache &AC, SCEVExpander &Expander,
-                       SmallVectorImpl<RangeCheck> &Checks,
-                       OptimizationRemarkEmitter &ORE) {
+                       VersionPlan &Plan, OptimizationRemarkEmitter &ORE) {
+  auto &Checks = Plan.Checks;
   if (!Cmp->getOperand(0)->getType()->isIntegerTy() ||
       Cmp->getOperand(0)->getType()->getIntegerBitWidth() > 64)
     return;
@@ -624,6 +645,10 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
       Indices.push_back(Y);
       continue;
     }
+    // Record the recurrence being proved. The midpoint itself is not
+    // affine and must never be rewritten by widenCheckedIndexUses.
+    if (isControllerMidpoint(V, Plan, SE))
+      V = Plan.IV;
     const auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(V));
     if (!AR || AR->getLoop() != L || !AR->isAffine())
       return emitMissed(ORE, L, "NonAffine",
@@ -667,7 +692,7 @@ void collectCondition(Value *V, bool Success, Loop *L, ScalarEvolution &SE,
                      Seen, ORE);
     Condition.Nodes.push_back(cast<Instruction>(V));
   } else if (auto *Cmp = dyn_cast<ICmpInst>(V)) {
-    collectRangeCheck(Cmp, Success, L, SE, DT, AC, Expander, Plan.Checks, ORE);
+    collectRangeCheck(Cmp, Success, L, SE, DT, AC, Expander, Plan, ORE);
   }
 }
 
@@ -796,7 +821,8 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   if (!isa<BranchInst>(At) || !L->isLoopInvariant(Init) ||
       !L->isLoopInvariant(Limit) || Init->getType() != Limit->getType() ||
       !isDefinedAt(Init, At, AC, DT) || !isDefinedAt(Limit, At, AC, DT))
-    return std::nullopt;
+    return Miss("ControllerOperands",
+                "loop bounds are not defined and available at entry");
   VersionPlan Plan{L,
                    IV,
                    Init,
@@ -971,6 +997,20 @@ struct GuardProfile {
     if (Entries) {
       uint64_t Header = BFI->getBlockFreq(L->getHeader()).getFrequency();
       Trips = std::clamp<uint64_t>(divideNearest(Header, Entries), 1, UINT_MAX);
+    } else if (BasicBlock *Body = L->getLoopLatch()->getSinglePredecessor();
+               Body && L->isLoopExiting(Body)) {
+      // A separate budget latch describes a full batch. Its sole incoming
+      // edge can be much colder when the natural exit usually fires first.
+      // Use that profile even if other exits have no weights for BFI.
+      auto *Br = dyn_cast<BranchInst>(Body->getTerminator());
+      uint64_t T, F;
+      if (Br && Br->isConditional() && !hasBranchWeightOrigin(*Br) &&
+          extractBranchWeights(*Br, T, F)) {
+        if (Br->getSuccessor(1) == L->getLoopLatch())
+          std::swap(T, F);
+        if (F && T / F < Trips)
+          Trips = 1 + T / F;
+      }
     }
     unsigned Max = SE.getSmallConstantMaxTripCount(L);
     return Max ? std::min(Trips, Max) : Trips;

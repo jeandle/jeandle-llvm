@@ -22,6 +22,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
@@ -345,6 +346,56 @@ bool stateValid(const Anchor &A, Instruction &Insert, DominatorTree &DT) {
   return true;
 }
 
+// Loop rotation puts the first trip test after the bytecode checkpoint.
+// Sink an empty checkpoint onto the entering edge before exposing it to
+// GuardWidening. Replaying the test must not repeat any observable effects.
+bool sinkEntryAnchors(Function &F, ArrayRef<Anchor> Anchors, LoopInfo &LI,
+                      DominatorTree &DT) {
+  struct Move {
+    const Anchor *A;
+    BranchInst *Guard;
+    unsigned Enter;
+  };
+  SmallVector<Move, 8> Moves;
+  for (const Anchor &A : Anchors) {
+    if (!A.Open || A.Point || A.Branch->getCondition() != A.Condition ||
+        A.Condition->getNextNode() != A.Branch)
+      continue;
+    BasicBlock *Gate = A.Branch->getSuccessor(0);
+    auto *Guard = dyn_cast<BranchInst>(Gate->getTerminator());
+    if (!Guard || !Guard->isConditional() || !Gate->getSinglePredecessor() ||
+        Guard->getSuccessor(0) == Guard->getSuccessor(1) ||
+        Guard->getSuccessor(0)->getTerminatingDeoptimizeCall() ||
+        Guard->getSuccessor(1)->getTerminatingDeoptimizeCall() ||
+        !stateValid(A, *Guard, DT))
+      continue;
+    for (unsigned Enter : {0u, 1u}) {
+      BasicBlock *Target = Guard->getSuccessor(Enter);
+      if (!LI.isLoopHeader(Target) && Target->getSinglePredecessor())
+        Target = Target->getSingleSuccessor();
+      Loop *L = Target ? LI.getLoopFor(Target) : nullptr;
+      if (L && L->getHeader() == Target && !L->contains(Gate)) {
+        Moves.push_back({&A, Guard, Enter});
+        break;
+      }
+    }
+  }
+  for (auto [A, Guard, Enter] : Moves) {
+    BasicBlock *From = A->Branch->getParent();
+    BasicBlock *Gate = Guard->getParent();
+    BasicBlock *To = Guard->getSuccessor(Enter);
+    auto *Entry = BasicBlock::Create(F.getContext(), "loop.enter", &F, To);
+    Guard->setSuccessor(Enter, Entry);
+    To->replacePhiUsesWith(Gate, Entry);
+    A->Branch->getSuccessor(1)->replacePhiUsesWith(From, Entry);
+    A->Condition->moveBefore(*Entry, Entry->end());
+    A->Branch->moveBefore(*Entry, Entry->end());
+    A->Branch->setSuccessor(0, To);
+    BranchInst::Create(Gate, From);
+  }
+  return !Moves.empty();
+}
+
 unsigned addLengthPoints(Function &F, ArrayRef<Anchor> Anchors, Regions &R,
                          LoopInfo &LI, DominatorTree &DT) {
   SmallVector<std::pair<Instruction *, const Anchor *>, 8> Points;
@@ -535,6 +586,10 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       return GuardWideningPass().run(F, AM);
     return PreservedAnalyses::all();
   }
+  bool Moved = sinkEntryAnchors(F, Anchors, AM.getResult<LoopAnalysis>(F),
+                                AM.getResult<DominatorTreeAnalysis>(F));
+  if (Moved)
+    AM.invalidate(F, PreservedAnalyses::none());
   auto &LI = AM.getResult<LoopAnalysis>(F);
   auto &InitialDT = AM.getResult<DominatorTreeAnalysis>(F);
   Regions R(F, Anchors, LI, InitialDT);
@@ -550,7 +605,7 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       }
     }
   }
-  bool Changed = Added != 0;
+  bool Changed = Moved || Added != 0;
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   if (Added)
     R = Regions(F, Anchors, AM.getResult<LoopAnalysis>(F), DT);
@@ -604,14 +659,20 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
     if (Candidates.empty())
       continue;
     SmallVector<std::pair<BranchInst *, WeakTrackingVH>, 16> Hidden;
+    SmallPtrSet<Value *, 8> Implicit;
     for (BasicBlock &BB : F) {
       auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
       Value *Cond, *WC;
       BasicBlock *Pass, *Fail;
       if (!BI || !parseWidenableBranch(BI, Cond, WC, Pass, Fail))
         continue;
-      if (Visible(&BB) && Profitable(&BB))
+      if (Visible(&BB) && Profitable(&BB)) {
+        auto *Deopt = Fail->getTerminatingDeoptimizeCall();
+        if (isa<ICmpInst>(Cond) && Deopt &&
+            Deopt->hasFnAttr(jeandle::Metadata::ImplicitNullCheck))
+          Implicit.insert(Cond);
         continue;
+      }
       Hidden.push_back({BI, BI->getCondition()});
       BI->setCondition(Cond);
     }
@@ -642,6 +703,11 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       ExposedAnchors.push_back({A.Branch, A.Condition, A.Branch->getCondition(),
                                 A.Condition->getCalledFunction()});
       A.Condition->setCalledFunction(WCDecl);
+      if (A.Branch->getMetadata(LLVMContext::MD_make_implicit)) {
+        SmallVector<Value *, 4> Checks;
+        parseWidenableGuard(A.Branch, Checks);
+        Implicit.insert(Checks.begin(), Checks.end());
+      }
     }
     ++WideningRuns;
     auto PA = GuardWideningPass().run(F, AM);
@@ -656,6 +722,22 @@ PreservedAnalyses LoopCheckAnchorAbsorption::run(Function &F,
       if (!E.Call)
         continue;
       auto *CI = cast<CallInst>(E.Call);
+      // Every absorbed comparison must carry implicit-check permission,
+      // including those added to an existing predicate in a later round.
+      // The checkpoint keeps its own recovery state and BCI.
+      if (!Implicit.empty() ||
+          E.Branch->getMetadata(LLVMContext::MD_make_implicit)) {
+        SmallVector<Value *, 4> Checks;
+        if (isWidenableBranch(E.Branch))
+          parseWidenableGuard(E.Branch, Checks);
+        llvm::erase(Checks, ConstantInt::getTrue(F.getContext()));
+        bool Allowed = !Checks.empty() && all_of(Checks, [&](Value *Check) {
+          return Implicit.contains(Check);
+        });
+        E.Branch->setMetadata(LLVMContext::MD_make_implicit,
+                              Allowed ? MDNode::get(F.getContext(), {})
+                                      : nullptr);
+      }
       CI->setCalledFunction(E.Callee);
       if (E.Branch->getCondition() == ConstantInt::getTrue(F.getContext())) {
         E.Branch->setCondition(CI);

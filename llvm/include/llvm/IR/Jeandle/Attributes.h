@@ -65,6 +65,12 @@ public:
   /// certifies.
   static constexpr const char *StripMinedPoll = "jeandle.strip-mined-poll";
 
+  /// A parent poll serving the final batch of a nested strip-mined loop.
+  /// Keep this poll even if the parent has independent backedge coverage.
+  /// Unlike StripMinedPoll, it does not identify a batch-bounded loop.
+  static constexpr const char *StripMinedExitPoll =
+      "jeandle.strip-mined-exit-poll";
+
   /// Call-site attributes attached to java call(InvokeInsts).
   static constexpr const char *Bytecode = "bytecode";
 

@@ -6,9 +6,14 @@ for bits in range(2, 11):
         for right in range(modulus):
             average = ((left + right) & mask) >> 1
             assert average <= max(left, right), (bits, left, right)
+            if left != right:
+                assert average < max(left, right)
+                assert ((left & right) + ((left ^ right) >> 1)) < max(left, right)
             if left <= right:
                 middle = (left + (((right - left) & mask) >> 1)) & mask
                 assert left <= middle <= right, (bits, left, right)
+                if left < right:
+                    assert middle < right
 
 # Removing an endpoint bound, signed shifting, or losing endpoint order is unsafe.
 assert ((0 + 30) & 31) >> 1 >= 10

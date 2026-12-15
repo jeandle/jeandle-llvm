@@ -1109,27 +1109,31 @@ public:
       auto *Amount = dyn_cast<ConstantInt>(Shift->getOperand(1));
       return Amount && Amount->equalsInt(1) ? Shift->getOperand(0) : nullptr;
     };
-    if (matchBitwiseAverage(A, X, Y) && less(X, B, Strict, Depth + 1) &&
-        less(Y, B, Strict, Depth + 1))
-      return true;
-    if (auto *Sum = dyn_cast_or_null<BinaryOperator>(HalfInput(A)))
-      if (Sum->getOpcode() == Instruction::Add &&
-          less(Sum->getOperand(0), B, Strict, Depth + 1) &&
-          less(Sum->getOperand(1), B, Strict, Depth + 1))
-        // Halving a modular unsigned sum is bounded by its larger operand,
-        // including when addition wraps. No nowrap flags are required.
+    // floor((X + Y) / 2) < B if X + Y <= 2*B - 1 in mathematical
+    // integers. Either endpoint may equal B, and wrapping the unsigned
+    // sum before the shift can only lower the result.
+    if (matchBitwiseAverage(A, X, Y) ||
+        match(A, m_LShr(m_Add(m_Value(X), m_Value(Y)), m_One()))) {
+      if (less(X, B, Strict, Depth + 1))
+        return less(Y, B, false, Depth + 1);
+      if (Strict && less(X, B, false, Depth + 1) && less(Y, B, true, Depth + 1))
         return true;
+    }
     if (AB && AB->getOpcode() == Instruction::Add)
       for (unsigned I = 0; I != 2; ++I) {
         Value *Start = AB->getOperand(I);
         auto *Delta =
             dyn_cast_or_null<BinaryOperator>(HalfInput(AB->getOperand(1 - I)));
-        if (Delta && Delta->getOpcode() == Instruction::Sub &&
-            Delta->getOperand(1) == Start &&
-            less(Start, Delta->getOperand(0), false, Depth + 1) &&
-            less(Delta->getOperand(0), B, Strict, Depth + 1))
-          // The ordered subtraction cannot wrap, and adding half its
-          // distance to the start cannot exceed the endpoint.
+        if (!Delta || Delta->getOpcode() != Instruction::Sub ||
+            Delta->getOperand(1) != Start)
+          continue;
+        // For ordered endpoints the subtraction is exact. A positive
+        // distance rounds down to strictly less than the full distance.
+        Value *End = Delta->getOperand(0);
+        if (less(Start, End, false, Depth + 1) &&
+            (less(End, B, Strict, Depth + 1) ||
+             (Strict && less(End, B, false, Depth + 1) &&
+              less(Start, End, true, Depth + 1))))
           return true;
       }
     if (AB && (AB->getOpcode() == Instruction::URem ||

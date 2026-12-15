@@ -16,6 +16,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -432,6 +433,160 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
     if (Repaired.insert(Top).second)
       formLCSSARecursively(*Top, NewDT, &NewLI, nullptr);
   }
+  PreservedAnalyses PA;
+  PA.preserve<DominatorTreeAnalysis>();
+  PA.preserve<LoopAnalysis>();
+  return PA;
+}
+
+namespace {
+struct BatchLimit {
+  Loop *L;
+  PHINode *IV;
+  BinaryOperator *Next;
+  Value *Limit;
+  unsigned Trips;
+};
+
+// Between the natural exit and the backedge the budget check must be
+// safe to execute even on the last iteration. Keep all other side exits.
+std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE) {
+  if (!L.isInnermost() || !L.getParentLoop() || !L.isLoopSimplifyForm())
+    return std::nullopt;
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Body = Latch->getSinglePredecessor();
+  if (!Body || Body == Latch || Latch->hasAddressTaken() || Latch->isEHPad())
+    return std::nullopt;
+  auto *Tick = dyn_cast<BranchInst>(Latch->getTerminator());
+  auto *Exit = dyn_cast<BranchInst>(Body->getTerminator());
+  if (!Tick || !Tick->isConditional() || !Exit || !Exit->isConditional() ||
+      Exit->getSuccessor(0) != Latch || L.contains(Exit->getSuccessor(1)) ||
+      Exit->getMetadata("loop_constrainer.loop.clone"))
+    return std::nullopt;
+  BasicBlock *Poll = Tick->getSuccessor(Tick->getSuccessor(0) == L.getHeader());
+  if (Poll->getSinglePredecessor() != Latch || L.contains(Poll) ||
+      !any_of(*Poll, jeandle::isStripMinedPoll))
+    return std::nullopt;
+  for (Instruction &I : drop_end(*Latch))
+    if (!isa<ICmpInst, CastInst>(I) && I.getOpcode() != Instruction::Add)
+      return std::nullopt;
+
+  auto *Cmp = dyn_cast<ICmpInst>(Exit->getCondition());
+  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_SLT ||
+      !L.isLoopInvariant(Cmp->getOperand(1)))
+    return std::nullopt;
+  auto *Next = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+  if (!Next || Next->getOpcode() != Instruction::Add ||
+      !Next->hasNoSignedWrap() ||
+      (!Next->getType()->isIntegerTy(32) && !Next->getType()->isIntegerTy(64)))
+    return std::nullopt;
+  auto *IV = dyn_cast<PHINode>(Next->getOperand(0));
+  auto *Step = dyn_cast<ConstantInt>(Next->getOperand(1));
+  if (!IV || IV->getParent() != L.getHeader() || !Step || !Step->isOne() ||
+      IV->getIncomingValueForBlock(Latch) != Next)
+    return std::nullopt;
+  unsigned Trips = SE.getSmallConstantTripCount(&L, Latch);
+  if (Trips < 2 || Trips > INT32_MAX)
+    return std::nullopt;
+  // The clamp and the exit dispatch are paid even for a partial batch.
+  // Use the natural exit profile, not the synthetic budget backedge, to
+  // avoid that setup on short scans. A post-tested loop executes once
+  // plus the number of continuations per natural exit.
+  constexpr unsigned MinProfiledTrips = 16;
+  uint64_t More, Finish;
+  if (!hasBranchWeightOrigin(*Exit) &&
+      extractBranchWeights(*Exit, More, Finish) && Finish &&
+      More / Finish < MinProfiledTrips - 1)
+    return std::nullopt;
+  return BatchLimit{&L, IV, Next, Cmp->getOperand(1), Trips};
+}
+
+void foldBatchLimit(const BatchLimit &Plan) {
+  Loop &L = *Plan.L;
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Body = Latch->getSinglePredecessor();
+  auto *Tick = cast<BranchInst>(Latch->getTerminator());
+  auto *Exit = cast<BranchInst>(Body->getTerminator());
+  unsigned PollEdge = Tick->getSuccessor(0) == L.getHeader();
+  BasicBlock *Poll = Tick->getSuccessor(PollEdge);
+  BasicBlock *Done = Exit->getSuccessor(1);
+  IRBuilder<> B(Preheader->getTerminator());
+  Value *Base = Plan.IV->getIncomingValueForBlock(Preheader);
+  Value *Limit = Plan.Limit;
+  // Use a single choice on entry and at the dispatch even when speculative
+  // hoisting has dropped noundef from the field load.
+  if (!isGuaranteedNotToBeUndefOrPoison(Base)) {
+    Base = B.CreateFreeze(Base, "batch.base");
+    Plan.IV->setIncomingValueForBlock(Preheader, Base);
+  }
+  if (!isGuaranteedNotToBeUndefOrPoison(Limit))
+    Limit = B.CreateFreeze(Limit, "batch.limit");
+  // The original signed update cannot wrap on a defined execution. The
+  // first iteration is unconditional, even if a field shrank since the poll.
+  // Compute the positive distance in unsigned arithmetic across the sign bit.
+  Type *Ty = Base->getType();
+  Value *First = B.CreateAdd(Base, ConstantInt::get(Ty, 1));
+  Value *Stop = B.CreateBinaryIntrinsic(Intrinsic::smax, Limit, First);
+  Value *Count =
+      B.CreateBinaryIntrinsic(Intrinsic::umin, B.CreateSub(Stop, Base),
+                              ConstantInt::get(Ty, Plan.Trips));
+  // Keep the counter relative to the batch. Its range is independent of
+  // the signed domain and width of the original induction variable.
+  auto *Index = PHINode::Create(Ty, 2, "batch.index", L.getHeader()->begin());
+  Index->addIncoming(ConstantInt::get(Ty, 0), Preheader);
+
+  // Only a full batch with more work takes the original poll edge. Keep
+  // the natural exit's live-outs and the poll's deopt state distinct.
+  BasicBlock *Dispatch = BasicBlock::Create(Latch->getContext(), "batch.exit",
+                                            Latch->getParent(), Poll);
+  B.SetInsertPoint(Dispatch);
+  auto *Route = B.CreateCondBr(B.CreateICmpSLT(Plan.Next, Limit), Poll, Done);
+  Done->replacePhiUsesWith(Body, Dispatch);
+  Poll->replacePhiUsesWith(Latch, Dispatch);
+  B.SetInsertPoint(Tick);
+  Value *Next = B.CreateAdd(Index, ConstantInt::get(Ty, 1), "batch.next",
+                            /*HasNUW=*/true, /*HasNSW=*/true);
+  Index->addIncoming(Next, Latch);
+  Tick->setCondition(PollEdge ? B.CreateICmpULT(Next, Count)
+                              : B.CreateICmpUGE(Next, Count));
+  Tick->setSuccessor(PollEdge, Dispatch);
+
+  // Preserve the probability of taking both original continuation edges.
+  // A synthetic N:1 weight alone would make even one-trip loops look hot.
+  uint64_t More, Finish;
+  if (!hasBranchWeightOrigin(*Exit) &&
+      extractBranchWeights(*Exit, More, Finish) && More <= UINT32_MAX &&
+      Finish <= UINT32_MAX) {
+    uint64_t Natural = Finish * Plan.Trips;
+    uint64_t Weights[] = {More * (Plan.Trips - 1), More + Natural};
+    if (!PollEdge)
+      std::swap(Weights[0], Weights[1]);
+    setFittedBranchWeights(*Tick, Weights, false, true);
+    setFittedBranchWeights(*Route, {More, Natural}, false, true);
+  }
+  BranchInst::Create(Latch, Exit->getIterator());
+  Exit->eraseFromParent();
+}
+} // namespace
+
+PreservedAnalyses FoldBatchLimits::run(Function &F,
+                                       FunctionAnalysisManager &AM) {
+  auto &LI = AM.getResult<LoopAnalysis>(F);
+  auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  SmallVector<BatchLimit, 4> Plans;
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (auto Plan = matchBatchLimit(*L, SE))
+      Plans.push_back(*Plan);
+  if (Plans.empty())
+    return PreservedAnalyses::all();
+  for (const auto &Plan : Plans)
+    foldBatchLimit(Plan);
+  AM.invalidate(F, PreservedAnalyses::none());
+  auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+  auto &NewLI = AM.getResult<LoopAnalysis>(F);
+  for (Loop *L : NewLI)
+    formLCSSARecursively(*L, DT, &NewLI, nullptr);
   PreservedAnalyses PA;
   PA.preserve<DominatorTreeAnalysis>();
   PA.preserve<LoopAnalysis>();

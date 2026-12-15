@@ -429,3 +429,118 @@ body:
 exit:
   ret void
 }
+
+define void @exclusive_high(i32 noundef %lo, i32 noundef %hi, i32 noundef %len) {
+; CHECK-LABEL: @exclusive_high(
+; CHECK: call void @observe(i1 true)
+entry:
+  %p0 = icmp ult i32 %lo, %len
+  %p1 = icmp ule i32 %hi, %len
+  %c1 = and i1 %p0, %p1
+  br i1 %c1, label %body, label %exit
+body:
+  %sum = add i32 %lo, %hi
+  %idx = lshr i32 %sum, 1
+  %ok = icmp ult i32 %idx, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}
+
+define void @exclusive_low(i64 noundef %lo, i64 noundef %hi, i64 noundef %len) {
+; CHECK-LABEL: @exclusive_low(
+; CHECK: call void @observe(i1 true)
+entry:
+  %p0 = icmp ule i64 %lo, %len
+  %p1 = icmp ult i64 %hi, %len
+  %c1 = and i1 %p0, %p1
+  br i1 %c1, label %body, label %exit
+body:
+  %sum = add i64 %lo, %hi
+  %idx = lshr i64 %sum, 1
+  %ok = icmp ult i64 %idx, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}
+
+define void @both_inclusive(i32 noundef %lo, i32 noundef %hi, i32 noundef %len) {
+; CHECK-LABEL: @both_inclusive(
+; CHECK: call void @observe(i1 %ok)
+entry:
+  %p0 = icmp ule i32 %lo, %len
+  %p1 = icmp ule i32 %hi, %len
+  %c1 = and i1 %p0, %p1
+  br i1 %c1, label %body, label %exit
+body:
+  %sum = add i32 %lo, %hi
+  %idx = lshr i32 %sum, 1
+  %ok = icmp ult i32 %idx, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}
+
+define void @bitwise_exclusive(i32 noundef %x, i32 noundef %y, i32 noundef %len) {
+; CHECK-LABEL: @bitwise_exclusive(
+; CHECK: call void @observe(i1 true)
+entry:
+  %a = icmp ule i32 %x, %len
+  %b = icmp ult i32 %y, %len
+  %both = and i1 %a, %b
+  br i1 %both, label %body, label %exit
+body:
+  %same = and i32 %x, %y
+  %diff = xor i32 %y, %x
+  %half = lshr i32 %diff, 1
+  %mean = add nuw i32 %half, %same
+  %ok = icmp ult i32 %mean, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}
+
+define void @difference_exclusive(i32 noundef %lo, i32 noundef %hi, i32 noundef %len) {
+; CHECK-LABEL: @difference_exclusive(
+; CHECK: call void @observe(i1 true)
+entry:
+  %p0 = icmp sge i32 %lo, 0
+  %p1 = icmp slt i32 %lo, %hi
+  %p2 = icmp sle i32 %hi, %len
+  %c1 = and i1 %p0, %p1
+  %c2 = and i1 %c1, %p2
+  br i1 %c2, label %body, label %exit
+body:
+  %delta = sub i32 %hi, %lo
+  %half = lshr i32 %delta, 1
+  %idx = add i32 %lo, %half
+  %ok = icmp ult i32 %idx, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}
+
+define void @ordered_exclusive(i32 noundef %lo, i32 noundef %hi, i32 noundef %len) {
+; CHECK-LABEL: @ordered_exclusive(
+; CHECK: call void @observe(i1 true)
+entry:
+  %p0 = icmp sge i32 %lo, 0
+  %p1 = icmp slt i32 %lo, %hi
+  %p2 = icmp sle i32 %hi, %len
+  %c1 = and i1 %p0, %p1
+  %c2 = and i1 %c1, %p2
+  br i1 %c2, label %body, label %exit
+body:
+  %sum = add i32 %lo, %hi
+  %idx = lshr i32 %sum, 1
+  %ok = icmp ult i32 %idx, %len
+  call void @observe(i1 %ok)
+  ret void
+exit:
+  ret void
+}

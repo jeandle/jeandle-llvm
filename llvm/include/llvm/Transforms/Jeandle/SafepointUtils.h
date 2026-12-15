@@ -24,6 +24,7 @@ class Function;
 class BasicBlock;
 class Instruction;
 class CallInst;
+class ConstantRange;
 class LoadInst;
 class Loop;
 class LoopInfo;
@@ -102,6 +103,8 @@ class SafepointLoopAnalysis {
   DenseMap<Loop *, uint64_t> NestWorkCache;
   RequiredPolls PendingPolls;
   LazyValueInfo *LoweredLVI;
+  bool batchBaseInRange(Value *Base, const ConstantRange &Allowed,
+                        Instruction *At);
   bool isNativeIntrinsicLoop(const Loop &L) const;
   uint64_t getBoundedNestWork(Loop &L);
   Coverage &getCoverage(Loop &L);
@@ -119,6 +122,13 @@ public:
   bool hasCoverage(Loop &L, bool CallsOnly = false);
   // Numerical exemptions and all-path coverage use the current loop shape.
   bool isExempt(Loop &L);
+  bool excludesBatchValue(Value *Base, const APInt &Bad, Instruction *At);
+  // A post-tested batch must advance by at least one and at most Budget.
+  bool hasBoundedPostTestedLimit(Value *Base, Value *End, Instruction *At,
+                                 uint64_t Budget);
+  bool hasBoundedBatchTripCount(Loop &L, uint64_t TripLimit);
+  // Recover the signed batch base when all prologue paths advance from it.
+  Value *getWidenedBatchBase(PHINode &Start);
   // After lowering, native scans do not add a Java nesting level.
   bool isInnermostJavaLoop(Loop &L) const;
   const char *getCountedSourceTag(Loop &L) const;
@@ -166,10 +176,6 @@ uint64_t getBatchTripCountLimit(Loop &L);
 
 // A count or base used by separate tests must not vary between uses.
 bool hasStableBatchBase(Value *Base, SafepointWorkBudget &Work);
-
-// Prove the current counted-clamp bound for an innermost Java loop.
-bool hasBoundedBatchTripCount(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
-                              SafepointWorkBudget &Work, uint64_t Limit);
 
 constexpr unsigned StripMineStrideOverflowWidenBits = 64;
 

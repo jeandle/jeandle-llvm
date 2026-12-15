@@ -96,7 +96,8 @@ exit:
 ; CHECK-DAG:   inner.header.outer.latch:
 ; CHECK-DAG:   call hotspotcc void @jeandle.safepoint_poll()
 ; CHECK-DAG:   outer.latch:
-; CHECK-DAG:   call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %outer.next, i64 %sum.after) ]
+; CHECK-DAG:   call hotspotcc void @jeandle.safepoint_poll() #{{[0-9]+}} [ "deopt"(i32 %outer.next, i64 %sum.after) ]
+; CHECK-DAG:   inner.header.outer.poll:
 
 ; CHECK-LABEL: @nested_inner_poll_required_by_ancestor(
 ; CHECK-NOT:   inclusive.no_wrap

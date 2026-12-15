@@ -116,7 +116,7 @@ static bool normalizeLatch(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
   if (!Next)
     return false;
   auto Step = getConstantAddStep(Next, Phi);
-  if (!Step || Next->hasNoUnsignedWrap())
+  if (!Step)
     return false;
 
   auto Pred = ExitOnTrue ? Cmp->getInversePredicate() : Cmp->getPredicate();
@@ -140,6 +140,14 @@ static bool normalizeLatch(Loop &L, ScalarEvolution &SE, DominatorTree &DT,
   if (!Shifted.isSignedIntN(BW) || !Last.isSignedIntN(BW))
     return false;
   Value *Start = Phi->getIncomingValueForBlock(L.getLoopPreheader());
+  // The rewritten branch consumes Next even on the exiting iteration.
+  // For nuw adds a nonnegative start and positive step keep every update
+  // in [0, Last], so the signed upper bound also rules out unsigned wrap.
+  if (Next->hasNoUnsignedWrap() &&
+      (!Increasing ||
+       !SE.isLoopEntryGuardedByCond(&L, ICmpInst::ICMP_SGE, SE.getSCEV(Start),
+                                    SE.getZero(Start->getType()))))
+    return false;
   Constant *Limit = ConstantInt::get(Phi->getType(), Shifted.trunc(BW));
   if (!isGuaranteedNotToBeUndef(Start, nullptr, Cmp, &DT) ||
       !SE.isLoopEntryGuardedByCond(&L, Strict, SE.getSCEV(Start),
@@ -460,6 +468,51 @@ struct InclusiveRuntimeGuard {
   jeandle::SafepointClonePlan Clone;
 };
 
+// Check the primary exit only. Side exits retain their original control and
+// state. The function is reducible, so cutting backedges leaves a DAG. Stay
+// outside sibling loops whose polls may be moved by another plan.
+static std::optional<SmallVector<CallInst *, 2>>
+findExitCoverage(Loop &L, BasicBlock *Exit, jeandle::SafepointLoopAnalysis &A) {
+  SmallVector<CallInst *, 2> ParentPolls;
+  SmallVector<BasicBlock *, 4> Pending{Exit};
+  SmallPtrSet<BasicBlock *, 8> Visited;
+  while (!Pending.empty()) {
+    BasicBlock *BB = Pending.pop_back_val();
+    if (!Visited.insert(BB).second)
+      continue;
+    Loop *Owner = A.LI.getLoopFor(BB);
+    if (!A.Work.spend(BB->size() + succ_size(BB) + 1) || BB->isEHPad() ||
+        (Owner && (Owner == &L || !Owner->contains(&L))))
+      return std::nullopt;
+    bool Covered = false;
+    for (Instruction &I : *BB) {
+      if (isa<InvokeInst>(I))
+        return std::nullopt;
+      if (jeandle::isSafepoint(I)) {
+        // Parent coverage can be satisfied by an earlier call that does
+        // not serve this exit. Protect the exact poll we depend on.
+        if (Owner && isSafepointPoll(I))
+          ParentPolls.push_back(cast<CallInst>(&I));
+        Covered = true;
+        break;
+      }
+      if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects() ||
+          !isGuaranteedToTransferExecutionToSuccessor(&I))
+        return std::nullopt;
+    }
+    if (Covered)
+      continue;
+    if (!isa<BranchInst>(BB->getTerminator()))
+      return std::nullopt;
+    for (BasicBlock *Succ : successors(BB)) {
+      if (A.DT.dominates(Succ, BB))
+        return std::nullopt;
+      Pending.push_back(Succ);
+    }
+  }
+  return ParentPolls;
+}
+
 struct StripMinePlan {
   Loop *L;
   StripMineShape Shape;
@@ -476,6 +529,12 @@ struct StripMinePlan {
   uint64_t ChunkIters;
   Value *InitVal;
   Value *Limit;
+  // If present, the final batch reaches a service point on every path.
+  std::optional<SmallVector<CallInst *, 2>> ExitCoverage = std::nullopt;
+
+  bool preTestOuter() const {
+    return Shape.FirstIterationGuaranteed && !ExitCoverage;
+  }
 
   // Check the complete structural contract before applying the plan.
   bool stillStructurallyValid(LoopInfo &LI, DominatorTree &DT) const;
@@ -1261,8 +1320,20 @@ static void relocatePollToOuterLatch(StripMinePlan &Plan, Value *OuterIVNext,
     }
     Bundles.emplace_back(OB.getTagName().str(), Args);
   }
+  // Keep the LCSSA state in the common boundary block. When the primary
+  // exit is covered, only the edge starting another batch needs the poll.
+  Instruction *InsertBefore = OuterBr;
+  if (Plan.ExitCoverage) {
+    BasicBlock *PollBB =
+        SplitEdge(OuterBr->getParent(), OuterBr->getSuccessor(0), nullptr,
+                  nullptr, nullptr, Shape.Header->getName() + ".outer.poll");
+    InsertBefore = PollBB->getTerminator();
+    for (CallInst *P : *Plan.ExitCoverage)
+      P->addFnAttr(Attribute::get(P->getContext(),
+                                  jeandle::Attribute::StripMinedExitPoll));
+  }
   auto *RelocatedPoll =
-      CallBase::Create(PollToMove, Bundles, OuterBr->getIterator());
+      CallBase::Create(PollToMove, Bundles, InsertBefore->getIterator());
   RelocatedPoll->addFnAttr(Attribute::get(OuterBr->getContext(),
                                           jeandle::Attribute::StripMinedPoll));
 }
@@ -1285,20 +1356,18 @@ static void fixupPrimaryExitPhis(StripMinePlan &Plan, BasicBlock *OuterHeader,
     int Idx = Phi->getBasicBlockIndex(Shape.ExitingBB);
     assert(Idx >= 0 && Phi->getIncomingValue(Idx) == State.IncomingValue &&
            "primary exit phi no longer matches its plan");
-    Phi->setIncomingBlock(Idx, Shape.FirstIterationGuaranteed ? OuterHeader
-                                                              : OuterLatch);
+    bool PreTest = Plan.preTestOuter();
+    Phi->setIncomingBlock(Idx, PreTest ? OuterHeader : OuterLatch);
     switch (State.Kind) {
     case PrimaryExitValueKind::LoopInvariant:
       break;
     case PrimaryExitValueKind::ResumeIV:
-      Phi->setIncomingValue(Idx, Shape.FirstIterationGuaranteed ? OuterIV
-                                                                : OuterIVNext);
+      Phi->setIncomingValue(Idx, PreTest ? OuterIV : OuterIVNext);
       break;
     case PrimaryExitValueKind::TruncatedResumeIV: {
-      BasicBlock *ExitFrom =
-          Shape.FirstIterationGuaranteed ? OuterHeader : OuterLatch;
+      BasicBlock *ExitFrom = PreTest ? OuterHeader : OuterLatch;
       IRBuilder<> B(ExitFrom->getTerminator());
-      Value *ExitIV = Shape.FirstIterationGuaranteed ? OuterIV : OuterIVNext;
+      Value *ExitIV = PreTest ? OuterIV : OuterIVNext;
       Phi->setIncomingValue(
           Idx, B.CreateTrunc(ExitIV, Phi->getType(), "outer.iv.exit"));
       break;
@@ -1306,7 +1375,7 @@ static void fixupPrimaryExitPhis(StripMinePlan &Plan, BasicBlock *OuterHeader,
     case PrimaryExitValueKind::LiftedRecurrence:
       assert(State.RecurrenceIndex < OuterReducPhis.size() &&
              "planned recurrence index out of range");
-      Phi->setIncomingValue(Idx, Shape.FirstIterationGuaranteed
+      Phi->setIncomingValue(Idx, PreTest
                                      ? OuterReducPhis[State.RecurrenceIndex]
                                      : OuterReducNext[State.RecurrenceIndex]);
       break;
@@ -1329,7 +1398,7 @@ struct OuterLoopFrame {
   SmallVector<PHINode *, 4> OuterReducNext;
   BranchInst *OuterBr = nullptr;
   Value *InnerLimit = nullptr;
-  Value *BatchTrips = nullptr;
+  Value *ExactAdvance = nullptr;
 };
 
 // Create the four outer-loop blocks, reroute the inner preheader into the new
@@ -1369,7 +1438,7 @@ static void createOuterSkeleton(StripMinePlan &Plan, Function *F, Type *Ty,
                     Frame.OuterPH);
     Frame.OuterReducPhis.push_back(OP);
   }
-  if (Shape.FirstIterationGuaranteed) {
+  if (Plan.preTestOuter()) {
     // OuterCond is "continue the inner batch" so the br targets are fixed
     // regardless of the original branch polarity.
     Value *OuterCond = B.CreateICmp(Shape.ContinuePredicate, Frame.OuterIV,
@@ -1381,6 +1450,42 @@ static void createOuterSkeleton(StripMinePlan &Plan, Function *F, Type *Ty,
     // first inner batch unconditionally and testing only at the outer latch.
     B.CreateBr(Frame.InnerEntry);
   }
+}
+
+// For an aligned, increasing non-unit induction every full batch consumes
+// N * Step and leaves a multiple of Step for the tail. The positive distance
+// fits in the unsigned IV width, even when it spans signed zero.
+static Constant *getAlignedStep(const StripMinePlan &Plan) {
+  // Long counted mode revalidates the signed relational clamp independently
+  // of SCEV's fixed-interval trip bound.
+  if (!jeandle::isStripMiningEnabled())
+    return nullptr;
+  auto *Start = dyn_cast<ConstantInt>(Plan.InitVal);
+  auto *End = dyn_cast<ConstantInt>(Plan.Limit);
+  if (!Start || !End || !Plan.IsSigned || !Plan.Shape.Increasing ||
+      Plan.Shape.Inclusive || !Plan.Shape.FirstIterationGuaranteed ||
+      Plan.AbsStepN == Plan.ChunkIters)
+    return nullptr;
+  // A full batch followed by the tail lets the unroller specialize both
+  // limits. With repeated full batches an exact trip count can instead
+  // introduce a runtime division and a remainder loop for every batch.
+  // The signed batch stride can be doubled in the unsigned IV width.
+  APInt Distance = End->getValue() - Start->getValue();
+  if (Distance.ugt(Plan.AbsStepN.shl(1)))
+    return nullptr;
+  APInt Step = Plan.AbsStepN.udiv(Plan.ChunkIters);
+  if (!Distance.urem(Step).isZero())
+    return nullptr;
+  // SCEV's no-wrap proof for an equality latch requires a single exit
+  // and no abnormal exits once the selected poll has been relocated.
+  if (Plan.L->getExitingBlock() != Plan.Shape.Latch)
+    return nullptr;
+  for (BasicBlock *BB : Plan.L->blocks())
+    for (Instruction &I : *BB)
+      if (&I != Plan.PollToMove &&
+          !isGuaranteedToTransferExecutionToSuccessor(&I))
+        return nullptr;
+  return ConstantInt::get(Start->getType(), Step);
 }
 
 // Fill InnerEntry with the per-batch limit clamp so a batch never exceeds N
@@ -1396,6 +1501,7 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
   const StripMineShape &Shape = Plan.Shape;
   IRBuilder<> B(Frame.InnerEntry);
   Value *StepN = ConstantInt::get(Ty, Plan.AbsStepN);
+  Value *AlignedStep = getAlignedStep(Plan);
   Value *InnerLimit;
   if (!Plan.IsSigned) {
     Intrinsic::ID SatID =
@@ -1407,7 +1513,8 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
                                   "outer.cap.cond");
     InnerLimit = B.CreateSelect(KeepEnd, BatchEnd, Limit, "outer.inner.limit");
   } else if (Shape.FirstIterationGuaranteed && !Shape.Inclusive &&
-             (Ty->isIntegerTy(64) || !Plan.L->getExitingBlock() ||
+             (AlignedStep || Ty->isIntegerTy(64) ||
+              !Plan.L->getExitingBlock() ||
               (Ty->isIntegerTy(32) && Plan.AbsStepN == Plan.ChunkIters &&
                !isa<Constant>(Plan.InitVal)))) {
     // Avoid i128 arithmetic for long inductions. Keep setup small for
@@ -1420,20 +1527,20 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
                           : B.CreateSub(IV, Limit, "outer.batch.dist");
     Value *Chunk = B.CreateBinaryIntrinsic(Intrinsic::umin, Distance, StepN,
                                            nullptr, "outer.batch.chunk");
-    // The strict outer guard proves the distance is at least one. For
-    // unit-stride array loops expose that fact directly to SCEV. A positive
-    // trip counter can then control a descending scan without a second
-    // loop exit for the final element.
-    if (Ty->isIntegerTy(32) && Plan.AbsStepN == Plan.ChunkIters &&
-        (!Shape.Increasing ||
-         (Plan.L->getExitingBlock() && !isa<Constant>(Plan.InitVal)))) {
-      Chunk = B.CreateBinaryIntrinsic(Intrinsic::umax, Chunk,
-                                      ConstantInt::get(Ty, 1), nullptr,
-                                      "outer.batch.trips");
-      Frame.BatchTrips = Chunk;
+    // Expose the minimum positive advance to SCEV. With a reachable
+    // endpoint it can bound (advance - step) / step without underflow.
+    if (AlignedStep ||
+        (Ty->isIntegerTy(32) && Plan.AbsStepN == Plan.ChunkIters &&
+         (!Shape.Increasing ||
+          (Plan.L->getExitingBlock() && !isa<Constant>(Plan.InitVal))))) {
+      Chunk = B.CreateBinaryIntrinsic(
+          Intrinsic::umax, Chunk,
+          AlignedStep ? AlignedStep : ConstantInt::get(Ty, 1), nullptr,
+          AlignedStep ? "outer.batch.advance" : "outer.batch.trips");
+      Frame.ExactAdvance = Chunk;
     }
-    if (Frame.BatchTrips && !Shape.Increasing)
-      InnerLimit = Frame.BatchTrips;
+    if (Frame.ExactAdvance && !Shape.Increasing)
+      InnerLimit = Frame.ExactAdvance;
     else
       InnerLimit = Shape.Increasing
                        ? B.CreateNSWAdd(IV, Chunk, "outer.inner.limit")
@@ -1467,7 +1574,7 @@ static void rewireInnerHeaderForBatch(StripMinePlan &Plan,
 
   Value *Bound = Frame.InnerLimit;
   auto Pred = Shape.ContinuePredicate;
-  if (Frame.BatchTrips) {
+  if (Frame.ExactAdvance) {
     // The endpoint is reachable exactly, including the final partial
     // batch. Keep the original induction for addressing and deopt state.
     Pred = ICmpInst::ICMP_NE;
@@ -1482,7 +1589,7 @@ static void rewireInnerHeaderForBatch(StripMinePlan &Plan,
                       /*HasNUW=*/true, /*HasNSW=*/true);
       Tick->addIncoming(Next, Shape.Latch);
       Plan.ExitCmp->setOperand(1 - Shape.LimitOperandIdx, Next);
-      Bound = Frame.BatchTrips;
+      Bound = Frame.ExactAdvance;
     }
   }
   Plan.ExitCmp->setOperand(Shape.LimitOperandIdx, Bound);
@@ -1514,7 +1621,7 @@ static void buildOuterLatch(StripMinePlan &Plan, Type *Ty, Value *Limit,
                     Shape.ExitingBB);
     Frame.OuterReducNext.push_back(NP);
   }
-  if (Shape.FirstIterationGuaranteed) {
+  if (Plan.preTestOuter()) {
     Frame.OuterBr = B.CreateBr(Frame.OuterHeader);
   } else {
     Value *OuterCond = B.CreateICmp(Shape.ContinuePredicate, Frame.OuterIVNext,
@@ -1564,7 +1671,7 @@ static void updateBatchProfile(StripMinePlan &Plan, OuterLoopFrame &Frame) {
   if (Shape.ExitSuccessorIdx == 0)
     std::swap(Weights[0], Weights[1]);
   setBranchWeights(Inner, Weights, /*IsExpected=*/false);
-  bool PreTest = Shape.FirstIterationGuaranteed;
+  bool PreTest = Plan.preTestOuter();
   auto *Outer = PreTest ? Frame.OuterHeader->getTerminator() : Frame.OuterBr;
   setBranchWeights(*Outer, {PreTest ? Batches : Batches - 1, 1},
                    /*IsExpected=*/false);
@@ -1769,8 +1876,10 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
       continue;
     if (Versioning)
       CloneBudget -= Plan->RuntimeGuard->Clone.Cost;
-    else
+    else {
+      Plan->ExitCoverage = findExitCoverage(*L, Plan->Shape.ExitBB, A);
       A.excludePlannedPolls(*L);
+    }
     Plans.push_back(std::move(*Plan));
   }
 

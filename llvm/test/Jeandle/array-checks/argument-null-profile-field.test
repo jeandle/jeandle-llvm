@@ -122,6 +122,26 @@ second = """%addr2 = getelementptr i8, ptr addrspace(1) %arg, i64 16
   %other = load i32, ptr addrspace(1) %addr2
   %sum = add i32 %value, %other"""
 emit("two_fields", after=second, result="%sum")
+# Inlining a second getter leaves another profile on the same receiver.
+# Its successful first access has already established non-nullness.
+repeat = """%ok2 = call i1 @jeandle.argument.null.profile(ptr addrspace(1) nonnull %arg, i1 true)
+  br i1 %ok2, label %more, label %speculate
+more:
+  """ + second
+# CHECK-LABEL: @repeated(
+# CHECK: br i1 true, label %check, label %speculate
+# CHECK: %test = icmp ne ptr addrspace(1) %arg, null
+# CHECK: %request = select i1 %test, i32 -139, i32 -10
+# CHECK: load atomic i32
+# CHECK: br i1 true, label %more, label %speculate
+# CLEAN-LABEL: @repeated(
+# CLEAN-NEXT: entry:
+# CLEAN-NEXT: %test = icmp ne ptr addrspace(1) %arg, null
+# CLEAN: %sum = add i32
+emit("repeated", after=repeat, result="%sum")
+# CHECK-LABEL: @conflicting_profiles(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("conflicting_profiles", after=repeat.replace("i1 true", "i1 false"), result="%sum")
 # CHECK-LABEL: @handle_fields(
 # CHECK: br i1 true, label %check, label %speculate
 emit("handle_fields", synthetic, after=second, result="%sum")
