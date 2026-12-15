@@ -957,8 +957,13 @@ buildStripMinePlan(Loop *L, FunctionAnalysisManager &AM,
       !(SE.isKnownNonNegative(SE.getSCEV(Cmp->getOperand(0))) &&
         SE.isKnownNonNegative(SE.getSCEV(Cmp->getOperand(1)))))
     return std::nullopt;
-  uint64_t N = LongCounted ? jeandle::getLongCountedLoopIterations(IV->Step)
-                           : jeandle::getLoopStripMiningIter();
+  // With periodic polling disabled, only long loops without an independent
+  // bound reach this path. Use Graal's long-loop strip size, subject to the
+  // tighter int-span limit for large strides.
+  constexpr uint64_t LongBatch = 4096;
+  uint64_t N = jeandle::getLoopStripMiningIter();
+  if (LongCounted)
+    N = std::min(LongBatch, jeandle::getLongCountedLoopIterations(IV->Step));
   auto Plan = buildStripMinePlanWithIV(L, *IV, Cmp, AM, A,
                                        AllowRuntimeVersioning, N, CloneBudget);
   if (Plan && AllowRuntimeVersioning && !Plan->RuntimeGuard) {
@@ -1514,7 +1519,7 @@ static std::optional<unsigned> getSourceTripEstimate(Loop &L, BranchInst &Br);
 // Amortize an explicit trip counter only on long, profiled scans.
 static bool useStrideTripCount(const StripMinePlan &Plan) {
   const StripMineShape &Shape = Plan.Shape;
-  if (!jeandle::isStripMiningEnabled() || !Plan.IsSigned || Shape.Inclusive ||
+  if (!jeandle::isStripMiningEnabled() || Shape.Inclusive ||
       !Shape.Increasing || !Plan.IVPhi->getType()->isIntegerTy(32) ||
       isa<Constant>(Plan.Limit) || Plan.AbsStepN == Plan.ChunkIters ||
       Plan.ChunkIters < 32 || Plan.L->getNumBlocks() != 1 ||
@@ -1529,7 +1534,8 @@ static bool useStrideTripCount(const StripMinePlan &Plan) {
 // Fill InnerEntry with the per-batch limit clamp so a batch never exceeds N
 // iterations while still respecting the real loop limit. The signed and
 // unsigned paths differ only here:
-//  - Unsigned loops keep the SCEV-modeled uadd_sat/usub_sat + select clamp.
+//  - Profiled non-unit strides can use a trip count in either domain.
+//  - Other unsigned loops keep the uadd_sat/usub_sat + select clamp.
 //  - Signed loops use a residual-distance chunk (emitSignedInnerLimit):
 //    sadd_sat/ssub_sat are NOT modeled by ScalarEvolution, so the old clamp
 //    left the inner backedge-taken count as SCEVCouldNotCompute and defeated
@@ -1541,25 +1547,19 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
   Value *StepN = ConstantInt::get(Ty, Plan.AbsStepN);
   Value *AlignedStep = getAlignedStep(Plan);
   Value *InnerLimit;
-  if (!Plan.IsSigned) {
-    Intrinsic::ID SatID =
-        Shape.Increasing ? Intrinsic::uadd_sat : Intrinsic::usub_sat;
-    Value *BatchEnd =
-        B.CreateBinaryIntrinsic(SatID, Frame.OuterIV, StepN,
-                                /*FMFSource=*/nullptr, "outer.batch.end");
-    Value *KeepEnd = B.CreateICmp(Shape.ContinuePredicate, BatchEnd, Limit,
-                                  "outer.cap.cond");
-    InnerLimit = B.CreateSelect(KeepEnd, BatchEnd, Limit, "outer.inner.limit");
-  } else if (useStrideTripCount(Plan)) {
+  if (useStrideTripCount(Plan)) {
     // For IV < Limit the distance fits in the unsigned IV width, even
     // across signed zero. The post-tested form executes once even if the
     // initial IV is already at or above the limit. In both cases the
     // clamped backedge count is in [0, ChunkIters - 1].
     Value *Distance = B.CreateSub(Limit, Frame.OuterIV, "outer.batch.dist");
     Value *Last = B.CreateSub(Distance, B.getInt32(1), "outer.batch.last");
-    if (!Shape.FirstIterationGuaranteed)
-      Last = B.CreateSelect(B.CreateICmpSLT(Frame.OuterIV, Limit), Last,
-                            B.getInt32(0), "outer.batch.last.valid");
+    if (!Shape.FirstIterationGuaranteed) {
+      Value *Entered =
+          B.CreateICmp(Shape.ContinuePredicate, Frame.OuterIV, Limit);
+      Last = B.CreateSelect(Entered, Last, B.getInt32(0),
+                            "outer.batch.last.valid");
+    }
     Value *Chunk = B.CreateBinaryIntrinsic(
         Intrinsic::umin, Last, ConstantInt::get(Ty, Plan.AbsStepN - 1), nullptr,
         "outer.batch.chunk");
@@ -1568,6 +1568,15 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
     InnerLimit = B.CreateAdd(Backedges, B.getInt32(1), "outer.batch.trips",
                              /*HasNUW=*/true, /*HasNSW=*/true);
     Frame.Kind = OuterLoopFrame::TripCount;
+  } else if (!Plan.IsSigned) {
+    Intrinsic::ID SatID =
+        Shape.Increasing ? Intrinsic::uadd_sat : Intrinsic::usub_sat;
+    Value *BatchEnd =
+        B.CreateBinaryIntrinsic(SatID, Frame.OuterIV, StepN,
+                                /*FMFSource=*/nullptr, "outer.batch.end");
+    Value *KeepEnd = B.CreateICmp(Shape.ContinuePredicate, BatchEnd, Limit,
+                                  "outer.cap.cond");
+    InnerLimit = B.CreateSelect(KeepEnd, BatchEnd, Limit, "outer.inner.limit");
   } else if (Shape.FirstIterationGuaranteed && !Shape.Inclusive &&
              (AlignedStep || Ty->isIntegerTy(64) ||
               !Plan.L->getExitingBlock() ||
@@ -1610,6 +1619,39 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
   Frame.InnerLimit = InnerLimit;
 }
 
+// A continuing unit-stride batch advances by exactly ChunkIters. The
+// low bits below its lowest set bit repeat at every batch entry. Expose that
+// phase to the unroller with a constant-start induction so it can fold
+// periodic tests. Address calculations and deopt state keep the Java IV.
+static void exposeBatchPhase(const StripMinePlan &Plan,
+                             const OuterLoopFrame &Frame) {
+  auto *Start = dyn_cast<ConstantInt>(Plan.InitVal);
+  if (!Start || !Plan.Shape.Increasing || Plan.Shape.Inclusive ||
+      Plan.AbsStepN != Plan.ChunkIters || Plan.AbsStepN[0])
+    return;
+
+  unsigned Bits = Plan.AbsStepN.countr_zero();
+  PHINode *Phase = nullptr;
+  for (User *U : make_early_inc_range(Plan.IVPhi->users())) {
+    auto *And = dyn_cast<BinaryOperator>(U);
+    if (!And || And->getOpcode() != Instruction::And || !Plan.L->contains(And))
+      continue;
+    auto *Mask = dyn_cast<ConstantInt>(And->getOperand(1));
+    if (!Mask || Mask->getValue().getActiveBits() > Bits)
+      continue;
+    if (!Phase) {
+      Type *Ty = Plan.IVPhi->getType();
+      Phase = PHINode::Create(Ty, 2, "inner.tick", Plan.Shape.Header->begin());
+      Phase->addIncoming(Start, Frame.InnerEntry);
+      IRBuilder<> B(Plan.ExitCmp);
+      Value *Next =
+          B.CreateAdd(Phase, ConstantInt::get(Ty, 1), "inner.tick.next");
+      Phase->addIncoming(Next, Plan.Shape.Latch);
+    }
+    And->setOperand(0, Phase);
+  }
+}
+
 // Rewire the inner loop to run as one batch: repoint each header phi's
 // preheader incoming at InnerEntry (fed by the outer recurrence), set the latch
 // exit compare to the clamped per-batch limit, and redirect the exiting
@@ -1629,6 +1671,7 @@ static void rewireInnerHeaderForBatch(StripMinePlan &Plan,
     LiftedHeaderPhis[I]->setIncomingValue(Ix, Frame.OuterReducPhis[I]);
   }
 
+  exposeBatchPhase(Plan, Frame);
   Value *Bound = Frame.InnerLimit;
   auto Pred = Shape.ContinuePredicate;
   if (Frame.Kind != OuterLoopFrame::Relational) {

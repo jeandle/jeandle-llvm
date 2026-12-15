@@ -171,6 +171,85 @@ zero:
   ret i32 0
 }
 
+; Choosing between two loop-invariant references must not introduce a
+; decode on each non-null iteration.
+define void @invariant_choice(ptr addrspace(3) %a, ptr addrspace(3) %b, ptr %flags, i64 %n) #0 {
+; COMMON-LABEL: @invariant_choice(
+; COMMON: entry:
+; COMMON-NEXT: %x = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+; COMMON-NEXT: %y = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+; COMMON-NEXT: br label %loop
+; COMMON: loop:
+; COMMON: %v = select i1 %c, ptr addrspace(1) %x, ptr addrspace(1) %y
+; COMMON-NEXT: %ok = icmp ne ptr addrspace(1) %v, null
+; COMMON: use:
+; COMMON-NEXT: call void @leaf(ptr addrspace(1) %v)
+entry:
+  %x = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %y = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %p = getelementptr i8, ptr %flags, i64 %i
+  %c = load i1, ptr %p
+  %v = select i1 %c, ptr addrspace(1) %x, ptr addrspace(1) %y
+  %ok = icmp ne ptr addrspace(1) %v, null
+  br i1 %ok, label %use, label %latch
+use:
+  call void @leaf(ptr addrspace(1) %v)
+  br label %latch
+latch:
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void
+}
+
+; Eliminating the decode of the other operand would still leave a new
+; decode of the PHI inside the loop.
+define i1 @invariant_phi(ptr addrspace(3) %a, ptr addrspace(3) %b, ptr addrspace(3) %needle, i1 %more) #0 {
+; COMMON-LABEL: @invariant_phi(
+; COMMON: loop:
+; COMMON-NEXT: %v = phi ptr addrspace(1) [ %x, %entry ], [ %y, %loop ]
+; COMMON-NEXT: call void @leaf(ptr addrspace(1) %v)
+; COMMON-NEXT: %same = icmp eq ptr addrspace(1) %v, %w
+entry:
+  %x = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %y = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %needle to ptr addrspace(1)
+  br label %loop
+loop:
+  %v = phi ptr addrspace(1) [ %x, %entry ], [ %y, %loop ]
+  call void @leaf(ptr addrspace(1) %v)
+  %same = icmp eq ptr addrspace(1) %v, %w
+  %again = and i1 %same, %more
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i1 %same
+}
+
+; A comparison alone can use the narrow choice without any decode.
+define i1 @invariant_choice_test(ptr addrspace(3) %a, ptr addrspace(3) %b, ptr %flags) #0 {
+; COMMON-LABEL: @invariant_choice_test(
+; COMMON-NOT: addrspacecast
+; COMMON: %v.narrow = select i1 %c, ptr addrspace(3) %a, ptr addrspace(3) %b
+; COMMON-NEXT: %ok = icmp ne ptr addrspace(3) %v.narrow, null
+entry:
+  %x = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %y = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  br label %loop
+loop:
+  %c = load volatile i1, ptr %flags
+  %v = select i1 %c, ptr addrspace(1) %x, ptr addrspace(1) %y
+  %ok = icmp ne ptr addrspace(1) %v, null
+  br i1 %ok, label %loop, label %exit
+exit:
+  ret i1 %c
+}
+
+declare void @leaf(ptr addrspace(1)) "gc-leaf-function"
+
 ; An input that is wide to begin with has no narrow form to merge.
 define i1 @argument_input(ptr addrspace(1) %arg, ptr addrspace(3) %n, i1 %c) #0 {
 ; COMMON-LABEL: @argument_input(

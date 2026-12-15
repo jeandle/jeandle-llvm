@@ -129,7 +129,7 @@ define void @static_long(ptr %out) "java-method" {
 ; CHECK: %outer.batch.chunk = call i64 @llvm.umin.i64(i64 %outer.batch.dist, i64 2000)
 ; LONG-LABEL: @static_long(
 ; LONG: %more = icmp slt i64 %next, %outer.inner.limit
-; LONG: %outer.batch.chunk = call i64 @llvm.umin.i64(i64 %outer.batch.dist, i64 2147483644)
+; LONG: %outer.batch.chunk = call i64 @llvm.umin.i64(i64 %outer.batch.dist, i64 8192)
 ; LONG: loop.outer.poll:
 ; LONG-NEXT: call hotspotcc void @jeandle.safepoint_poll() #{{[0-9]+}} [ "deopt"(i64 %outer.iv.next) ]
 entry:

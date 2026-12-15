@@ -72,6 +72,7 @@
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/UnrollLoop.h"
+#include <iterator>
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -641,9 +642,11 @@ void llvm::collectJavaCheckConditions(Function &F,
 PreservedAnalyses NullCheckElimination::run(Function &F,
                                             FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || F.isDeclaration() ||
-      F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
+    return PreservedAnalyses::all();
+  jeandle::CheckGrowthBudget Growth(F);
+  if (!Growth.fits(0, 0))
     return PreservedAnalyses::all();
 
   // Prove the entire slice before changing any uses or CFG edges.
@@ -753,8 +756,8 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
                                      &NullDT))
       Replacements.emplace_back(U, Original);
   }
-  bool ChangedFacts = !Known.empty() || !Replacements.empty();
-  if (ChangedFacts) {
+  bool Changed = !Known.empty() || !Replacements.empty();
+  if (Changed) {
     for (auto [Operand, Replacement] : Replacements) {
       if (Operand->get() == Replacement)
         continue;
@@ -870,7 +873,7 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
       break;
   }
   if (Edges.empty())
-    return ChangedFacts ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 
   // All proofs precede mutation. Cloning/remapping preserves the expressions
   // on each edge; no memory facts are inferred across calls or fresh loads.
@@ -884,6 +887,14 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     ValueToValueMapTy VMap;
     auto *BI = cast<BranchInst>(BB->getTerminator());
     auto *Cmp = cast<ICmpInst>(BI->getCondition());
+    // The split gets one branch and the non-PHI prefix before the comparison.
+    // Calls with operand bundles were excluded by the duplication checks.
+    unsigned Cost =
+        1 + std::distance(BB->getFirstNonPHIIt(), Cmp->getIterator());
+    if (!Growth.fits(Cost, 0))
+      continue;
+    Growth.charge(Cost, 0);
+    Changed = true;
     BasicBlock *Split =
         DuplicateInstructionsInSplitBetween(BB, Pred, Cmp, VMap, DTU);
     // The comparison is not cloned; its result is known on the success edge.
@@ -900,7 +911,7 @@ PreservedAnalyses NullCheckElimination::run(Function &F,
     DTU.applyUpdates({{DominatorTree::Delete, Split, BB},
                       {DominatorTree::Insert, Split, Pass}});
   }
-  return PreservedAnalyses::none();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 static bool foldClampedRangeChecks(Function &F, FunctionAnalysisManager &FAM) {

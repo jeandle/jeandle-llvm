@@ -28,7 +28,7 @@ done:
 ; CHECK-LABEL: @long_counted(
 ; CHECK: loop:
 ; CHECK-NOT: call hotspotcc void @jeandle.safepoint_poll
-; CHECK: 2147483645
+; CHECK: 4096
 ; CHECK: loop.outer.latch:
 ; CHECK: call hotspotcc void @jeandle.safepoint_poll() {{.*}}"deopt"(i64 %outer.iv.next, i64 %x.outer.next)
 ; OFF-LABEL: @long_counted(

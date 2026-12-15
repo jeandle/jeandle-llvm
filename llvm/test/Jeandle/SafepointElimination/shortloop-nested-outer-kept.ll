@@ -1,9 +1,9 @@
 ; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
 ; RUN: sed 's/%j.next, %m/%j.next, 99/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=SHORT
-; RUN: sed 's/%j.next, %m/%j.next, 100/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s
+; RUN: sed 's/%j.next, %m/%j.next, 100/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=SHORT
 
-; With periodic strip mining off both levels are counted, regardless of
-; whether the combined header visits fit a default 1000-iteration budget.
+; With periodic strip mining off, a small fixed product permits removal
+; of both polls. A dynamic product keeps coverage in the parent.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -38,7 +38,7 @@ exit:
 ; CHECK:       inner.header:
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
 ; CHECK:       outer.latch:
-; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
+; CHECK:       call hotspotcc void @jeandle.safepoint_poll
 ; CHECK:       ret void
 ; SHORT-LABEL: @nested_outer(
 ; SHORT-NOT:   call hotspotcc void @jeandle.safepoint_poll

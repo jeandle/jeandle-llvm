@@ -255,8 +255,53 @@ class LengthCSE {
   LoopInfo &LI;
   AssumptionCache &AC;
   std::optional<jeandle::CheckGrowthBudget> Growth;
+  SmallDenseMap<Loop *, BasicBlock *, 4> UniqueExits;
+  unsigned SavedReads = 0;
   unsigned MergeAttempts = 0;
   std::optional<bool> ReducibleCFG;
+
+  // A value leaving a loop through a single exit needs one LCSSA PHI.
+  // Multiple exits can also require merges downstream. In that case reserve
+  // a PHI per block instead of repeating SSA construction to predict them.
+  uint64_t exitPhiCost(Value *V, BasicBlock *UseBB) {
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I)
+      return 0;
+    unsigned Cost = 0;
+    Loop *L = LI.getLoopFor(I->getParent());
+    while (L && !L->contains(UseBB)) {
+      auto [It, Inserted] = UniqueExits.try_emplace(L);
+      if (Inserted)
+        It->second = L->getUniqueExitBlock();
+      if (!It->second)
+        return UseBB->getParent()->size();
+      Loop *Outer = LI.getLoopFor(It->second);
+      if (Outer && !Outer->contains(L))
+        return UseBB->getParent()->size();
+      ++Cost;
+      L = Outer;
+    }
+    return Cost;
+  }
+
+  // Each replacement removes one call. Take the first snapshot before even
+  // a size-neutral replacement if its PHI may be deferred until LCSSA repair.
+  bool reserveGrowth(CallInst *CI, uint64_t Added) {
+    if (!Growth && !Added)
+      return true;
+    if (!Growth)
+      Growth.emplace(*CI->getFunction());
+    if (Added <= SavedReads + 1) {
+      SavedReads = SavedReads + 1 - Added;
+      return true;
+    }
+    Added -= SavedReads + 1;
+    if (!Growth->fits(Added, 0))
+      return false;
+    Growth->charge(Added, 0);
+    SavedReads = 0;
+    return true;
+  }
 
   Value *getArrayIdentity(Value *V, Instruction *Point) {
     return jeandle::checkArrayIdentity(V, Point, DT, AC);
@@ -455,15 +500,12 @@ class LengthCSE {
     auto Root = planLength(Array, CI, Plan);
     if (!Root)
       return nullptr;
-    // One length call disappears. Charge the remaining unique selects before
-    // materializing any part of the graph.
-    if (Plan.Selects > 1) {
-      if (!Growth)
-        Growth.emplace(*CI->getFunction());
-      if (!Growth->fits(Plan.Selects - 1, 0))
-        return nullptr;
-      Growth->charge(Plan.Selects - 1, 0);
-    }
+    uint64_t Added = Plan.Selects;
+    for (LengthExpr &E : Plan.Exprs)
+      Added += exitPhiCost(E.Choice ? E.Choice->getCondition() : E.Length,
+                           CI->getParent());
+    if (!reserveGrowth(CI, Added))
+      return nullptr;
     IRBuilder<> Builder(CI);
     for (LengthExpr &E : Plan.Exprs) {
       if (!E.Choice)
@@ -568,11 +610,27 @@ class LengthCSE {
     SmallVector<std::pair<BasicBlock *, Value *>, 8> Sources;
     if (!collectAvailable(BB, Array, Sources))
       return nullptr;
-    SSAUpdater SSA;
+    if (!Growth)
+      Growth.emplace(*CI->getFunction());
+    SmallVector<PHINode *, 4> Inserted;
+    SSAUpdater SSA(&Inserted);
     SSA.Initialize(CI->getType(), "array.length");
     for (auto [SourceBB, Length] : Sources)
       SSA.AddAvailableValue(SourceBB, Length);
-    return SSA.GetValueInMiddleOfBlock(BB);
+    Value *Length = SSA.GetValueInMiddleOfBlock(BB);
+    uint64_t Added = Inserted.size() + exitPhiCost(Length, BB);
+    for (PHINode *PN : Inserted)
+      for (Use &U : PN->incoming_values())
+        Added += exitPhiCost(U.get(), PN->getIncomingBlock(U));
+    if (reserveGrowth(CI, Added))
+      return Length;
+
+    // Only the new PHIs can use one another until the read is replaced.
+    for (PHINode *PN : Inserted)
+      PN->dropAllReferences();
+    for (PHINode *PN : Inserted)
+      PN->eraseFromParent();
+    return nullptr;
   }
 
 public:
@@ -595,7 +653,10 @@ public:
         continue;
       Value *Array = getArrayIdentity(Operand, CI);
       Value *Earlier = Available.lookup(Array);
-      if (!Earlier && MergeAttempts++ < 128) {
+      if (Earlier) {
+        if (!reserveGrowth(CI, exitPhiCost(Earlier, CI->getParent())))
+          Earlier = nullptr;
+      } else if (MergeAttempts++ < 128) {
         Earlier = relatedLength(CI, Array);
         if (!Earlier)
           Earlier = mergeAvailable(CI, Array);

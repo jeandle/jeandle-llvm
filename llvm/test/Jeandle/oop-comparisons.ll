@@ -191,10 +191,8 @@ fail:
 ; A monitor owner is a wide root even if the call is its last ordinary use.
 define i1 @locked(ptr addrspace(3) %n, ptr addrspace(3) %m, ptr %lock) #0 {
 ; COMMON-LABEL: @locked(
-; ZERO: call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 0, i32 0, i64 12, ptr addrspace(1) %x, i64 196620, ptr addrspace(1) %w, ptr %lock) ]
-; BASE: call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 0, i32 0, i64 16, ptr addrspace(3) %m, i64 196620, ptr addrspace(1) %w, ptr %lock) ]
-; ZERO-NEXT: %same = icmp eq ptr addrspace(1) %x, %w
-; BASE-NEXT: %same = icmp eq ptr addrspace(3) %m, %n
+; COMMON: call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 0, i32 0, i64 12, ptr addrspace(1) %x, i64 196620, ptr addrspace(1) %w, ptr %lock) ]
+; COMMON-NEXT: %same = icmp eq ptr addrspace(1) %x, %w
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
   %x = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
   call void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 0, i32 0, i64 12, ptr addrspace(1) %x, i64 196620, ptr addrspace(1) %w, ptr %lock) ]
@@ -206,8 +204,7 @@ define i1 @wide_at_later_call(ptr addrspace(3) %n, ptr addrspace(3) %m) #0 {
 ; COMMON-LABEL: @wide_at_later_call(
 ; COMMON: call void @poll()
 ; COMMON-NEXT: call void @observe(ptr addrspace(1) %w)
-; ZERO-NEXT: %same = icmp eq ptr addrspace(1) %w, %x
-; BASE-NEXT: %same = icmp eq ptr addrspace(3) %n, %m
+; COMMON-NEXT: %same = icmp eq ptr addrspace(1) %w, %x
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
   %x = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
   call void @poll()
@@ -221,8 +218,7 @@ define i1 @wide_at_later_call(ptr addrspace(3) %n, ptr addrspace(3) %m) #0 {
 define i1 @invoke_local(ptr addrspace(3) %n, ptr addrspace(3) %m) #0 personality ptr @personality {
 ; COMMON-LABEL: @invoke_local(
 ; COMMON: invoke void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 0, i32 0, i64 12, ptr addrspace(1) %w) ]
-; ZERO: %same = icmp eq ptr addrspace(1) %w, %x
-; BASE: %same = icmp eq ptr addrspace(3) %n, %m
+; COMMON: %same = icmp eq ptr addrspace(1) %w, %x
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
   %x = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
   invoke void @observe(ptr addrspace(1) %w) [ "deopt"(i64 0, i32 0, i32 0, i64 12, ptr addrspace(1) %w) ]
@@ -279,8 +275,7 @@ handler:
 define i1 @side_monitor(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %ok, ptr %lock) #0 {
 ; COMMON-LABEL: @side_monitor(
 ; COMMON: call void @poll() [ "deopt"(i64 0, i32 6, i32 6, i64 65548, ptr addrspace(1) %w) ]
-; ZERO: %same = icmp eq ptr addrspace(1) %w, %x
-; BASE: %same = icmp eq ptr addrspace(3) %a, %b
+; COMMON: %same = icmp eq ptr addrspace(1) %w, %x
 ; COMMON: @llvm.experimental.deoptimize.i1() [ "deopt"(i64 1, i32 9, i32 9, i64 196620, ptr addrspace(1) %w, ptr %lock) ]
   %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
   call void @poll() [ "deopt"(i64 0, i32 6, i32 6, i64 65548, ptr addrspace(1) %w) ]
@@ -331,13 +326,12 @@ fail:
   ret i1 %d
 }
 
-; With a zero heap base, saving a decode is not worth keeping a second
-; representation of %w alive across the first call.
+; Keep a single representation of %w alive across the first call, even
+; when each nullable decode needs to add the heap base.
 define i1 @wide_after_call(ptr addrspace(3) %n, ptr addrspace(3) %m) #0 {
 ; COMMON-LABEL: @wide_after_call(
 ; COMMON: call void @observe(ptr addrspace(1) %w)
-; ZERO-NEXT: %same = icmp eq ptr addrspace(1) %w, %x
-; BASE-NEXT: %same = icmp eq ptr addrspace(3) %n, %m
+; COMMON-NEXT: %same = icmp eq ptr addrspace(1) %w, %x
   %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
   %x = addrspacecast ptr addrspace(3) %m to ptr addrspace(1)
   call void @observe(ptr addrspace(1) %w)

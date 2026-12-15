@@ -1,5 +1,6 @@
-; RUN: opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S %s | FileCheck %s
-; RUN: sed -e '/^  uselistorder/d' -e '/^attributes /s/ "use-compressed-oops"//' -e 's/^!java-method-compilation = !{}/!java-method-compilation = !{!3}/' %s | opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S | FileCheck %s
+; RUN: opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S %s | FileCheck %s --check-prefixes=CHECK,ZERO
+; RUN: sed -e '/^  uselistorder/d' -e '/^attributes /s/ "use-compressed-oops"//' -e 's/^!java-method-compilation = !{}/!java-method-compilation = !{!3}/' %s | opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S | FileCheck %s --check-prefixes=CHECK,ZERO
+; RUN: sed 's/^!java-method-compilation = !{}/!java-method-compilation = !{!4}/' %s | opt -passes='jeandle-oop-comparisons,expand-narrow-oop-cast,rewrite-statepoints-for-gc,function(jeandle-narrow-oop-marker)' -verify-each -S | FileCheck %s --check-prefixes=CHECK,BASE
 
 target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
 declare void @poll()
@@ -50,6 +51,7 @@ attributes #0 = { "java-method"="0" "use-compressed-oops" }
 !1 = !{!"branch_weights", i32 1, i32 9}
 !2 = !{!"branch_weights", i32 9, i32 1}
 !3 = !{i1 true}
+!4 = !{i1 true, i1 false}
 
 ; The poll has a bypass. The load at the join keeps the decoded reference
 ; live across the poll, so the frame state can share its single root.
@@ -248,10 +250,13 @@ define i32 @walk(ptr addrspace(3) %head) #0 gc "hotspotgc" {
 ; CHECK: %next.ptr = getelementptr i8, ptr addrspace(1) [[W]], i64 16
 ; CHECK: latch:
 ; CHECK-NEXT: @llvm.experimental.gc.statepoint
-; CHECK-SAME: "gc-live"(ptr addrspace(3) %next, ptr addrspace(3) %node.narrow)
-; CHECK-SAME: "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) [[P]], i64 458768, ptr addrspace(3) %node.narrow,
+; ZERO-SAME: "gc-live"(ptr addrspace(3) %next, ptr addrspace(3) %node.narrow)
+; ZERO-SAME: "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) [[P]], i64 458768, ptr addrspace(3) %node.narrow,
+; BASE-SAME: "gc-live"(ptr addrspace(3) %next, ptr addrspace(1) [[W]])
+; BASE-SAME: "deopt"(i64 0, i32 1, i32 1, i64 12, ptr addrspace(1) [[W]], i64 458768, ptr addrspace(3) %next)
 ; CHECK-NEXT: %next.relocated = call coldcc ptr addrspace(3) @llvm.experimental.gc.relocate.p3
-; CHECK-NEXT: %node.narrow.relocated = call coldcc ptr addrspace(3) @llvm.experimental.gc.relocate.p3
+; ZERO-NEXT: %node.narrow.relocated = call coldcc ptr addrspace(3) @llvm.experimental.gc.relocate.p3
+; BASE-NEXT: call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate.p1
 ; CHECK-NEXT: br label %loop
   entry:
     %head.wide = addrspacecast ptr addrspace(3) %head to ptr addrspace(1)
@@ -299,5 +304,23 @@ loop:
 exit:
   ret void
   uselistorder ptr addrspace(1) %w, { 3, 2, 1, 0 }
+}
+
+; The tentative narrow select is rolled back because the leaf still
+; requires a wide value. It cannot justify a new narrow root at observe.
+define i1 @rolled_back_merge(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %c) #0 gc "hotspotgc" {
+; CHECK-LABEL: @rolled_back_merge(
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK-SAME: "gc-live"(ptr addrspace(1) {{%[0-9]+}}, ptr addrspace(1) {{%[0-9]+}})
+; CHECK: %same = icmp eq ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %x = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  call void @observe(ptr addrspace(1) %w)
+  %same = icmp eq ptr addrspace(1) %w, %x
+  %sel = select i1 %c, ptr addrspace(1) %w, ptr addrspace(1) null
+  %nz = icmp ne ptr addrspace(1) %sel, null
+  call void @leaf(ptr addrspace(1) %sel)
+  %r = and i1 %nz, %same
+  ret i1 %r
 }
 ; CHECK: attributes #[[ATTR]] = { {{.*}}"use-compressed-oops"

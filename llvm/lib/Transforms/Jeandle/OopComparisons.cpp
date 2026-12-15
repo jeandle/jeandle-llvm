@@ -216,6 +216,8 @@ class OopComparisonFolder {
     bool Guarded = false;
     // The fact is recorded for the later simplifiers.
     Instruction *Assume = nullptr;
+    // A surviving decode here would introduce work into the loop.
+    bool AllDecodesOutsideLoop = false;
     // The rewrite pays off and the merge is not restored.
     bool Kept = false;
     // The decoded inputs and their narrow sources.
@@ -289,9 +291,10 @@ class OopComparisonFolder {
   // the decoded reference still needs its own root. Statepoint rewriting
   // includes call arguments and deopt operands as well as later uses.
   bool addsRoot(AddrSpaceCastInst &Decode, ICmpInst &Cmp,
-                ArrayRef<Instruction *> WideUses) const {
+                ArrayRef<Instruction *> WideUses,
+                const SmallPtrSetImpl<User *> &Tentative) const {
     // Bound both CFG exploration and use-list walks for shared operands.
-    // When the cost is unclear, prefer the cheap zero-based decode.
+    // When the cost is unclear, avoid keeping both representations live.
     unsigned Budget = 64;
     SmallVector<Instruction *, 4> Worklist{&Cmp};
     SmallPtrSet<BasicBlock *, 8> Visited;
@@ -311,6 +314,9 @@ class OopComparisonFolder {
         for (Use &U : Decode.getOperand(0)->uses()) {
           if (!Budget--)
             return true;
+          // A tentative merge may be rolled back after this decision.
+          if (Tentative.contains(U.getUser()))
+            continue;
           if (U.getUser() == CB || DT.dominates(CB, U)) {
             NarrowLive = true;
             break;
@@ -355,6 +361,10 @@ class OopComparisonFolder {
       if (!getNullTested(*Cmp))
         Enqueue(*Cmp, Seen);
 
+    SmallPtrSet<User *, 8> Tentative;
+    if (!Worklist.empty())
+      for (Merge &M : Merges)
+        Tentative.insert(M.Narrow);
     while (!Worklist.empty()) {
       auto *Decode = Worklist.pop_back_val();
       SmallVector<Instruction *, 4> WideUses;
@@ -383,7 +393,8 @@ class OopComparisonFolder {
       if (RequiredByComparison.contains(Decode))
         WideUses.append(Pairs.begin(), Pairs.end());
       for (ICmpInst *Cmp : Pairs)
-        if (addsRoot(*Decode, *Cmp, WideUses) && KeepWide.insert(Cmp).second)
+        if (addsRoot(*Decode, *Cmp, WideUses, Tentative) &&
+            KeepWide.insert(Cmp).second)
           Enqueue(*Cmp, RequiredByComparison);
     }
   }
@@ -906,6 +917,13 @@ class OopComparisonFolder {
     if (!NarrowTy)
       return false;
 
+    // Record the original placement before folding any input comparisons.
+    // A list walk already decodes a new node on the backedge.
+    if (const Loop *L = LI.getLoopFor(I.getParent()))
+      M.AllDecodesOutsideLoop =
+          none_of(M.Decodes,
+                  [L](AddrSpaceCastInst *Cast) { return L->contains(Cast); });
+
     // Only search for guards after ruling out ordinary wide inputs.
     if (Guarded) {
       for (unsigned Idx = 0; Idx < Phi->getNumIncomingValues(); ++Idx) {
@@ -1078,7 +1096,7 @@ public:
               ++PendingComparisons[Decode];
         if (isCandidate(*Cmp))
           Cmps.push_back(Cmp);
-      } else if (auto *CB = dyn_cast<CallBase>(&I); CB && ZeroBased) {
+      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
         HasSafepoint = HasSafepoint || !callsGCLeafFunction(CB, TLI);
       }
     }
@@ -1118,6 +1136,13 @@ public:
             return !It->second;
           });
       M.Kept = InputsRetired || removesDecode(M);
+      // Check uses with this merge tentatively available. When the inputs
+      // were decoded outside the loop, even a decode on the non-null edge
+      // could repeat on each iteration. Require it to disappear entirely.
+      if (M.Kept && M.AllDecodesOutsideLoop &&
+          any_of(M.Decode->uses(),
+                 [&](const Use &U) { return !isNarrowableUse(U); }))
+        M.Kept = false;
       if (M.Kept)
         releaseComparisons(M);
     }

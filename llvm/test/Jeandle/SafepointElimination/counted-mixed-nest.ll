@@ -7,6 +7,7 @@
 ; LARGE: latch:
 ; LARGE: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %inc) ]
 ; BAD: loop with header 'outer' in function 'mixed' has an uncovered backedge
+; BAD: loop with header 'outer' in function 'int_tree' has an uncovered backedge
 ; BAD-NOT: SafepointCoverageVerifier:
 
 declare hotspotcc void @jeandle.safepoint_poll()
@@ -69,6 +70,8 @@ exit:
 define void @int_tree(i32 noundef %n) "java-method" {
 ; CHECK-LABEL: @int_tree(
 ; CHECK-NOT: call hotspotcc void @jeandle.safepoint_poll
+; CHECK: latch:
+; CHECK: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %inc) ]
 ; CHECK: ret void
 entry:
   br label %outer

@@ -1,7 +1,11 @@
 ; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
+; RUN: sed -e 's/icmp sgt/icmp ugt/g' -e 's/icmp slt/icmp ult/g' %s | opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -S | FileCheck %s
 ; RUN: sed 's/i32 4095/i32 4/' %s | opt -verify-each -passes='loop-simplify,lcssa,safepoint-strip-mining' -S | FileCheck %s --check-prefix=SHORT
 
 ; RUN: sed 's/br i1 %%positive, label %loop, label %exit/br label %loop/; /result =/s/\[ 0, %entry \], \[ %%sum, %loop \]/[ %%sum, %loop ]/' %s | opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -S | FileCheck %s --check-prefix=POST
+; RUN: sed 's/icmp slt/icmp ult/g; s/br i1 %%positive, label %loop, label %exit/br label %loop/; /result =/s/\[ 0, %entry \], \[ %%sum, %loop \]/[ %%sum, %loop ]/' %s | opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -S | FileCheck %s --check-prefix=UPOST
+; UPOST: [[TEST:%.*]] = icmp ult i32 %outer.iv, %n
+; UPOST: %outer.batch.last.valid = select i1 [[TEST]], i32 %outer.batch.last, i32 0
 ; POST: %outer.batch.last.valid = select i1 {{.*}}, i32 %outer.batch.last, i32 0
 ; POST: %outer.batch.chunk = call i32 @llvm.umin.i32(i32 %outer.batch.last.valid, i32 2999)
 

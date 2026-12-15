@@ -1327,7 +1327,7 @@ bool jeandle::SafepointLoopAnalysis::isInnermostJavaLoop(Loop &L) const {
 // In a reducible nest a parent iteration can enter each direct child at
 // most once. A fixed interval counts header visits, including siblings
 // and visits to the parent that skip a child. Without a fixed interval
-// only mixed nests need a total work bound. Use the lightweight-loop
+// apply a total work bound to Java nests. Use the lightweight-loop
 // budget from Graal's LoopSafepointEliminationPhase with an instruction
 // count in place of profile-weighted cycles.
 uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
@@ -1336,9 +1336,9 @@ uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
     return It->second;
   if (!checkLoop(L))
     return 0;
-  constexpr uint64_t MixedNestBudget = 4'000'000;
-  bool Mixed = !isStripMiningEnabled();
-  uint64_t Budget = Mixed ? MixedNestBudget : getLoopStripMiningIter();
+  constexpr uint64_t NestBudget = 4'000'000;
+  bool CountInstructions = !isStripMiningEnabled();
+  uint64_t Budget = CountInstructions ? NestBudget : getLoopStripMiningIter();
   uint64_t Trips = SE.getSmallConstantMaxTripCount(&L);
   if (LoweredLVI && (!Trips || Trips > Budget))
     Trips = getAlignedPrefixTrips(L, *LoweredLVI, *this);
@@ -1346,7 +1346,7 @@ uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
   uint64_t Total = 0;
   if (Trips && Trips <= Budget) {
     uint64_t PerIteration = 1;
-    if (Mixed) {
+    if (CountInstructions) {
       PerIteration = 0;
       for (BasicBlock *BB : L.blocks()) {
         if (LI.getLoopFor(BB) != &L)
@@ -1756,8 +1756,8 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
     auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
     if (!Inserted)
       return It->second;
-    // Every child needs its own proof. An independently bounded long
-    // induction cannot exempt an arbitrarily large enclosing int nest.
+    // Keep the counted-loop exemption for leaves. For Java nests,
+    // independent bounds on the children do not bound the total work.
     // Propagate the origin through short nests and through IV narrowing.
     if (!checkLoop(L))
       return false;
@@ -1768,7 +1768,7 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
       Mixed |= LongNests.contains(Child) ||
                findOptionMDForLoop(Child, Metadata::LongCountedInner);
     }
-    if (Mixed && !getBoundedNestWork(L))
+    if (!isInnermostJavaLoop(L) && !getBoundedNestWork(L))
       return false;
     bool LoweredInt = LoweredLVI && hasIntCountedOrigin(L.getLoopID());
     bool Counted =
