@@ -502,7 +502,12 @@ bool llvm::jeandle::hasStableBatchBase(Value *Base,
          I->getOpcode() == Instruction::Add ||
          I->getOpcode() == Instruction::Sub ||
          I->getOpcode() == Instruction::Xor ||
-         I->getOpcode() == Instruction::And)) {
+         I->getOpcode() == Instruction::And ||
+         ((I->getOpcode() == Instruction::Mul ||
+           I->getOpcode() == Instruction::UDiv ||
+           I->getOpcode() == Instruction::LShr ||
+           I->getOpcode() == Instruction::Shl) &&
+          isa<ConstantInt>(I->getOperand(1))))) {
       if (!Work.spend(I->getNumOperands()))
         return false;
       append_range(Pending, I->operands());
@@ -1409,15 +1414,33 @@ static Value *stripNarrowIntUpdate(Value *V, unsigned &Bits, bool &Unsigned) {
   return V;
 }
 
+// Limit the reloaded-bound exemption to read-only scans. An ordered access,
+// a write or a call with side effects may be part of a progress protocol.
+static bool isReadOnlyScan(Loop &L, jeandle::SafepointWorkBudget &Work) {
+  if (!L.isInnermost())
+    return false;
+  for (BasicBlock *BB : L.blocks()) {
+    if (!Work.spend(BB->size()))
+      return false;
+    for (Instruction &I : *BB)
+      if (I.mayHaveSideEffects() && !jeandle::isSafepointPoll(I))
+        return false;
+  }
+  return true;
+}
+
 // Recognize the recurrence actually tested on every backedge. A finite SCEV
 // trip count alone also describes native long IVs and modular int recurrences.
 static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
                              ICmpInst &Cmp, ICmpInst::Predicate Pred,
-                             Value *Checked, Value *Limit, ScalarEvolution &SE,
-                             DominatorTree &DT, bool LoweredInt) {
+                             Value *Checked, Value *Limit,
+                             jeandle::SafepointLoopAnalysis &A,
+                             bool LoweredInt) {
   Type *CmpTy = Checked->getType();
-  if (!CmpTy->isIntegerTy() || !L.isLoopInvariant(Limit))
+  if (!CmpTy->isIntegerTy())
     return false;
+  auto &SE = A.SE;
+  auto &DT = A.DT;
   Value *V = Checked;
   unsigned Bits = 32;
   bool NarrowUnsigned = false;
@@ -1463,6 +1486,23 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   if (!Stride)
     return false;
   Value *Operand = Stride->Operand;
+  if (!L.isLoopInvariant(Limit)) {
+    auto *Load = dyn_cast<LoadInst>(Limit);
+    auto *C = dyn_cast<ConstantInt>(Operand);
+    if (!Load || !Load->isUnordered() ||
+        !L.isLoopInvariant(Load->getPointerOperand()) ||
+        !CmpTy->isIntegerTy(32) || Checked != V || Next != Update || !C ||
+        !C->getValue().abs().isOne() ||
+        (Pred != ICmpInst::ICMP_SLT && Pred != ICmpInst::ICMP_SGT) ||
+        !isReadOnlyScan(L, A.Work))
+      return false;
+    // The poll can prevent LICM of an ordinary field load. Even if the
+    // value changes, a strict test leaves room for another unit step.
+    // Use the extreme endpoint only for the proof, including the first
+    // update of a post-tested loop. Keep the actual comparison untouched.
+    Limit = ConstantInt::getSigned(
+        CmpTy, Pred == ICmpInst::ICMP_SLT ? INT32_MAX : INT32_MIN);
+  }
   APInt Step(VBits, 0);
   if (auto *C = dyn_cast<ConstantInt>(Operand)) {
     Step = C->getValue();
@@ -1653,7 +1693,7 @@ static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
     if (!L.contains(Br->getSuccessor(0)))
       Pred = ICmpInst::getInversePredicate(Pred);
     Value *Checked = Cmp->getOperand(0), *Limit = Cmp->getOperand(1);
-    if (L.isLoopInvariant(Checked)) {
+    if (L.isLoopInvariant(Checked) || isa<LoadInst>(Checked)) {
       std::swap(Checked, Limit);
       Pred = ICmpInst::getSwappedPredicate(Pred);
     }
@@ -1663,8 +1703,8 @@ static bool isIntCountedLoop(Loop &L, jeandle::SafepointLoopAnalysis &A,
         LoweredInt ||
         (AfterLowering &&
          hasIntCountedOrigin(Br->getMetadata(LLVMContext::MD_loop)));
-    if (isIntCountedExit(L, Latch, Entry, *Cmp, Pred, Checked, Limit, A.SE,
-                         A.DT, LoweredExit))
+    if (isIntCountedExit(L, Latch, Entry, *Cmp, Pred, Checked, Limit, A,
+                         LoweredExit))
       return true;
   }
   return false;

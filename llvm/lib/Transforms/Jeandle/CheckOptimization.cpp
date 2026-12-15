@@ -71,6 +71,7 @@
 #include "llvm/Transforms/Utils/LoopPeel.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Utils/UnrollLoop.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -241,9 +242,101 @@ bool llvm::foldProfiledLoopRangeChecks(Function &F,
   return !Checks.empty();
 }
 
+// The latch of a strip-mined scan has no trip profile when the scan may
+// stop early. The profile of the side exit itself still describes how
+// often we have to leave a partially processed group of elements.
+static bool isColdExitScan(Loop &L) {
+  if (L.getNumBlocks() != 2 || L.getHeader()->getParent()->hasOptSize() ||
+      !jeandle::isMarkedStripMinedInner(L) ||
+      jeandle::getBatchTripCountLimit(L) < 32 || !L.isLoopSimplifyForm())
+    return false;
+  // Leave check failures to the regular unroller. Its deopt handling can
+  // already choose a larger factor, for example on a reference array.
+  auto *Exit = dyn_cast<BranchInst>(L.getHeader()->getTerminator());
+  auto *Latch = dyn_cast<BranchInst>(L.getLoopLatch()->getTerminator());
+  if (!Exit || !Exit->isConditional() || !Latch || !Latch->isConditional() ||
+      !L.isLoopExiting(L.getHeader()) || !L.isLoopExiting(L.getLoopLatch()) ||
+      hasBranchWeightOrigin(*Exit) || isJavaCheckBranch(*Exit))
+    return false;
+  uint64_t Stop, Continue;
+  if (!extractBranchWeights(*Exit, Stop, Continue))
+    return false;
+  if (L.contains(Exit->getSuccessor(0)))
+    std::swap(Stop, Continue);
+  // At most one stop per sixteen full four-lane groups.
+  if (!Continue || Stop > Continue / 64)
+    return false;
+
+  // Commoning two reads of the same element can drop array.access.
+  // Require a read through a varying Java heap address in either case.
+  bool ReadsHeap = false;
+  unsigned Size = 0;
+  for (BasicBlock *BB : L.blocks()) {
+    if (BB->getTerminator()->getMetadata("loop_constrainer.loop.clone"))
+      return false;
+    for (Instruction &I : *BB) {
+      if (++Size > 20)
+        return false;
+      if (auto *Load = dyn_cast<LoadInst>(&I)) {
+        if (!Load->isUnordered())
+          return false;
+        Value *Ptr = Load->getPointerOperand();
+        ReadsHeap |=
+            jeandle::isWideOopType(Ptr->getType()) && !L.isLoopInvariant(Ptr);
+      } else if (auto *AI = dyn_cast<AssumeInst>(&I)) {
+        if (AI->hasOperandBundles() || !jeandle::canCloneCheckCall(*AI))
+          return false;
+      } else if (isa<CallBase>(I) || I.mayHaveSideEffects() ||
+                 I.mayReadOrWriteMemory()) {
+        return false;
+      }
+    }
+  }
+  return ReadsHeap;
+}
+
+static bool unrollColdExitScan(Loop &L, FunctionAnalysisManager &FAM,
+                               jeandle::CheckGrowthBudget &Growth) {
+  constexpr unsigned Factor = 4;
+  // Include a scalar remainder and its dispatch in the growth estimate.
+  unsigned Cost =
+      Factor * (L.getHeader()->size() + L.getLoopLatch()->size()) + 16;
+  if (!Growth.fits(Cost, 0))
+    return false;
+  Function &F = *L.getHeader()->getParent();
+  auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+  if (!L.isLCSSAForm(DT))
+    return false;
+  auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+  unsigned Max = SE.getSmallConstantMaxTripCount(&L);
+  if ((Max && Max < 32) ||
+      isa<SCEVCouldNotCompute>(SE.getExitCount(&L, L.getLoopLatch())))
+    return false;
+  // The standard runtime unroller normally requires the side exit to
+  // deoptimize. A profiled rare break is also predictable. Let LLVM split
+  // the remainder and update the live-out values for every exit.
+  UnrollLoopOptions Options{};
+  Options.Count = Factor;
+  Options.Runtime = true;
+  Options.RuntimeUnrollMultiExit = true;
+  Options.SCEVExpansionBudget = 16;
+  auto Result = UnrollLoop(&L, Options, &FAM.getResult<LoopAnalysis>(F), &SE,
+                           &DT, &FAM.getResult<AssumptionAnalysis>(F),
+                           &FAM.getResult<TargetIRAnalysis>(F),
+                           &FAM.getResult<OptimizationRemarkEmitterAnalysis>(F),
+                           /*PreserveLCSSA=*/true);
+  if (Result == LoopUnrollResult::Unmodified)
+    return false;
+  if (Result == LoopUnrollResult::PartiallyUnrolled)
+    L.setLoopAlreadyUnrolled();
+  Growth.charge(Cost, 0);
+  return true;
+}
+
 PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
                                              FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || !CheckUnrollPolicy || F.isDeclaration() ||
+      F.hasOptNone() ||
       F.getInstructionCount() > jeandle::CheckGrowthBudget::MaxInstructions ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
@@ -252,6 +345,7 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
   ScalarEvolution *SE = nullptr;
   jeandle::CheckGrowthBudget Growth(F);
   unsigned Visited = 0;
+  SmallVector<Loop *, 4> Scans;
   for (Loop *L : LI.getLoopsInPreorder()) {
     if (++Visited > 128)
       break;
@@ -268,8 +362,11 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
         }))
       continue;
     auto Trips = getLoopEstimatedTripCount(L);
-    if (!Trips)
+    if (!Trips) {
+      if (isColdExitScan(*L))
+        Scans.push_back(L);
       continue;
+    }
     bool ArrayAccess = false, LeafTraversal = true;
     unsigned Instructions = 0;
     uint64_t StateOperands = 0;
@@ -304,9 +401,12 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
     // and remainder for up to two groups of eight in that case.
     // For checked IRCE clones a new latch can carry the poll interval as
     // its weight, which overestimates the number of remaining iterations.
+    // OSR resumes an invocation selected by its backedge activity. The
+    // average over earlier calls does not estimate its remaining work.
     bool DisableRuntime =
         Residual ||
-        (Counted && (*Trips <= 8 || (*Trips <= 16 && !L->getExitingBlock())));
+        (Counted && !F.hasFnAttribute(jeandle::Attribute::OSREntry) &&
+         (*Trips <= 8 || (*Trips <= 16 && !L->getExitingBlock())));
     if (!DisableRuntime && (!LeafTraversal || *Trips < 16 || Counted))
       continue;
     // A short runtime loop otherwise pays for both unroll dispatch and an
@@ -333,8 +433,12 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
     NewID->replaceOperandWith(0, NewID);
     L->setLoopID(NewID);
   }
-  // Only transformation hints changed; all CFG and value analyses remain valid.
-  return PreservedAnalyses::all();
+  // Only mutate the CFG after the metadata walk. These innermost loops
+  // are disjoint and UnrollLoop updates LI, DT, SE and the assumption cache.
+  bool Unrolled = false;
+  for (Loop *L : Scans)
+    Unrolled |= unrollColdExitScan(*L, FAM, Growth);
+  return Unrolled ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 namespace {

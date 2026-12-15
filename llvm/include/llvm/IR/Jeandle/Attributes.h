@@ -24,6 +24,9 @@ public:
 
   static constexpr const char *JavaMethod = "java-method";
 
+  /// The entry resumes a live interpreter frame.
+  static constexpr const char *OSREntry = "jeandle.osr-entry";
+
   static constexpr const char *JavaAccessorMethod = "java-accessor-method";
 
   /// Function contract: "none" promises no Java heap writes, including all

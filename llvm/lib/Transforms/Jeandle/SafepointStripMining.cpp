@@ -1402,7 +1402,8 @@ struct OuterLoopFrame {
   SmallVector<PHINode *, 4> OuterReducNext;
   BranchInst *OuterBr = nullptr;
   Value *InnerLimit = nullptr;
-  Value *ExactAdvance = nullptr;
+  enum LatchKind { Relational, ExactEndpoint, TripCount };
+  LatchKind Kind = Relational;
 };
 
 // Create the four outer-loop blocks, reroute the inner preheader into the new
@@ -1492,6 +1493,25 @@ static Constant *getAlignedStep(const StripMinePlan &Plan) {
   return ConstantInt::get(Start->getType(), Step);
 }
 
+static std::optional<unsigned> getSourceTripEstimate(Loop &L, BranchInst &Br);
+
+// With a variable end, a non-unit step can overshoot the last element.
+// The relational latch then needs a new no-wrap proof for each batch.
+// Amortize an explicit trip counter only on long, profiled scans.
+static bool useStrideTripCount(const StripMinePlan &Plan) {
+  const StripMineShape &Shape = Plan.Shape;
+  if (!jeandle::isStripMiningEnabled() || !Plan.IsSigned || Shape.Inclusive ||
+      !Shape.Increasing || !Plan.IVPhi->getType()->isIntegerTy(32) ||
+      isa<Constant>(Plan.Limit) || Plan.AbsStepN == Plan.ChunkIters ||
+      Plan.ChunkIters < 32 || Plan.L->getNumBlocks() != 1 ||
+      Shape.Header->getParent()->hasOptSize())
+    return false;
+  // Keep the relational latch when CheckLoopUnrollPolicy would suppress
+  // runtime unrolling for a single group of eight iterations.
+  auto Trips = getSourceTripEstimate(*Plan.L, *Shape.ExitingBr);
+  return Trips && *Trips > 8;
+}
+
 // Fill InnerEntry with the per-batch limit clamp so a batch never exceeds N
 // iterations while still respecting the real loop limit. The signed and
 // unsigned paths differ only here:
@@ -1516,6 +1536,24 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
     Value *KeepEnd = B.CreateICmp(Shape.ContinuePredicate, BatchEnd, Limit,
                                   "outer.cap.cond");
     InnerLimit = B.CreateSelect(KeepEnd, BatchEnd, Limit, "outer.inner.limit");
+  } else if (useStrideTripCount(Plan)) {
+    // For IV < Limit the distance fits in the unsigned IV width, even
+    // across signed zero. The post-tested form executes once even if the
+    // initial IV is already at or above the limit. In both cases the
+    // clamped backedge count is in [0, ChunkIters - 1].
+    Value *Distance = B.CreateSub(Limit, Frame.OuterIV, "outer.batch.dist");
+    Value *Last = B.CreateSub(Distance, B.getInt32(1), "outer.batch.last");
+    if (!Shape.FirstIterationGuaranteed)
+      Last = B.CreateSelect(B.CreateICmpSLT(Frame.OuterIV, Limit), Last,
+                            B.getInt32(0), "outer.batch.last.valid");
+    Value *Chunk = B.CreateBinaryIntrinsic(
+        Intrinsic::umin, Last, ConstantInt::get(Ty, Plan.AbsStepN - 1), nullptr,
+        "outer.batch.chunk");
+    Value *Step = ConstantInt::get(Ty, Plan.AbsStepN.udiv(Plan.ChunkIters));
+    Value *Backedges = B.CreateUDiv(Chunk, Step, "outer.batch.backedges");
+    InnerLimit = B.CreateAdd(Backedges, B.getInt32(1), "outer.batch.trips",
+                             /*HasNUW=*/true, /*HasNSW=*/true);
+    Frame.Kind = OuterLoopFrame::TripCount;
   } else if (Shape.FirstIterationGuaranteed && !Shape.Inclusive &&
              (AlignedStep || Ty->isIntegerTy(64) ||
               !Plan.L->getExitingBlock() ||
@@ -1541,10 +1579,11 @@ static void clampInnerLimit(StripMinePlan &Plan, Type *Ty, Value *Limit,
           Intrinsic::umax, Chunk,
           AlignedStep ? AlignedStep : ConstantInt::get(Ty, 1), nullptr,
           AlignedStep ? "outer.batch.advance" : "outer.batch.trips");
-      Frame.ExactAdvance = Chunk;
+      Frame.Kind = Shape.Increasing ? OuterLoopFrame::ExactEndpoint
+                                    : OuterLoopFrame::TripCount;
     }
-    if (Frame.ExactAdvance && !Shape.Increasing)
-      InnerLimit = Frame.ExactAdvance;
+    if (Frame.Kind == OuterLoopFrame::TripCount)
+      InnerLimit = Chunk;
     else
       InnerLimit = Shape.Increasing
                        ? B.CreateNSWAdd(IV, Chunk, "outer.inner.limit")
@@ -1578,12 +1617,12 @@ static void rewireInnerHeaderForBatch(StripMinePlan &Plan,
 
   Value *Bound = Frame.InnerLimit;
   auto Pred = Shape.ContinuePredicate;
-  if (Frame.ExactAdvance) {
+  if (Frame.Kind != OuterLoopFrame::Relational) {
     // The endpoint is reachable exactly, including the final partial
     // batch. Keep the original induction for addressing and deopt state.
     Pred = ICmpInst::ICMP_NE;
     Plan.ExitCmp->setSameSign(false);
-    if (!Shape.Increasing) {
+    if (Frame.Kind == OuterLoopFrame::TripCount) {
       Type *Ty = Plan.IVPhi->getType();
       auto *Tick = PHINode::Create(Ty, 2, "inner.tick", Shape.Header->begin());
       Tick->addIncoming(ConstantInt::get(Ty, 0), Frame.InnerEntry);
@@ -1593,7 +1632,6 @@ static void rewireInnerHeaderForBatch(StripMinePlan &Plan,
                       /*HasNUW=*/true, /*HasNSW=*/true);
       Tick->addIncoming(Next, Shape.Latch);
       Plan.ExitCmp->setOperand(1 - Shape.LimitOperandIdx, Next);
-      Bound = Frame.ExactAdvance;
     }
   }
   Plan.ExitCmp->setOperand(Shape.LimitOperandIdx, Bound);

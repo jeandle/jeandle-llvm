@@ -262,8 +262,13 @@ ConstantRange getCountRangeOnEdge(Value *V, BasicBlock *Pred,
           Range(Cast->getOperand(0)).castOp(Cast->getOpcode(), R.getBitWidth()),
           Prefer);
   } else if (auto *Bin = dyn_cast<BinaryOperator>(V)) {
+    // A strided batch tests the unclamped distance on the entry edge.
+    // Recompute the number of whole steps, including narrowed divisions.
     if (Bin->getOpcode() == Instruction::Sub ||
-        Bin->getOpcode() == Instruction::Add)
+        Bin->getOpcode() == Instruction::Add ||
+        ((Bin->getOpcode() == Instruction::UDiv ||
+          Bin->getOpcode() == Instruction::LShr) &&
+         isa<ConstantInt>(Bin->getOperand(1))))
       return R.intersectWith(
           Range(Bin->getOperand(0))
               .binaryOp(Bin->getOpcode(), Range(Bin->getOperand(1))),
@@ -367,6 +372,63 @@ static APInt getChunkUpperBound(Value *Chunk, ScalarEvolution &SE) {
   return AtLeastOne && Max.isZero() ? Max + 1 : Max;
 }
 
+// Index widening may leave the prologue's exit merge in i32. Its two
+// inputs must be the original batch base and a lossless advance from that
+// same base. A truncation that can drop high bits would restart the batch.
+static Value *getNarrowPrefixBase(Loop &L, Value *Start,
+                                  jeandle::SafepointLoopAnalysis &A) {
+  auto *Merge = dyn_cast<PHINode>(Start);
+  if (!Merge || !Merge->getType()->isIntegerTy(32) ||
+      Merge->getNumIncomingValues() != 2)
+    return nullptr;
+  for (unsigned I : {0u, 1u}) {
+    auto *Trunc = dyn_cast<TruncInst>(Merge->getIncomingValue(I));
+    if (!Trunc || !Trunc->hasNoUnsignedWrap())
+      continue;
+    Value *Base = Merge->getIncomingValue(1 - I);
+    Value *Next = Trunc->getOperand(0);
+    Value *Counter;
+    if (!match(Next, m_NUWAdd(m_Value(Counter), m_One())))
+      continue;
+    auto *IV = dyn_cast<PHINode>(Counter);
+    if (!IV)
+      continue;
+    Loop *Prefix = A.LI.getLoopFor(IV->getParent());
+    if (!Prefix || Prefix == &L ||
+        Prefix->getParentLoop() != L.getParentLoop() ||
+        IV->getParent() != Prefix->getHeader() ||
+        !Prefix->isLoopInvariant(Base) ||
+        !A.Work.spend(IV->getNumIncomingValues()))
+      continue;
+    BasicBlock *Latch = Prefix->getLoopLatch();
+    BasicBlock *Entry = Prefix->getLoopPredecessor();
+    if (!Latch || !Entry || IV->getIncomingValueForBlock(Latch) != Next ||
+        !match(IV->getIncomingValueForBlock(Entry), m_ZExt(m_Specific(Base))))
+      continue;
+    if (jeandle::hasStableBatchBase(Base, A.Work))
+      return Base;
+  }
+  return nullptr;
+}
+
+// A range assumption on every header visit keeps the widened IV in the
+// nonnegative signed int domain, including iterations with a side exit.
+static bool hasIntIndexRange(PHINode &IV, jeandle::SafepointLoopAnalysis &A) {
+  if (!A.Work.spend(IV.getParent()->size()))
+    return false;
+  for (Instruction &I : *IV.getParent()) {
+    auto *AI = dyn_cast<AssumeInst>(&I);
+    Value *Length;
+    if (AI &&
+        match(AI->getArgOperand(0),
+              m_SpecificICmp(ICmpInst::ICMP_ULT, m_Specific(&IV),
+                             m_Value(Length))) &&
+        A.SE.getUnsignedRangeMax(A.SE.getSCEV(Length)).ule(INT32_MAX))
+      return true;
+  }
+  return false;
+}
+
 // O3 widens the array index but can leave the batch limit and the latch
 // test in i32. A unit step cannot cross INT_MAX on the first update or
 // after a successful signed less-than test.
@@ -422,6 +484,22 @@ bool hasWidenedBatch(Loop &L, jeandle::SafepointLoopAnalysis &A,
   Value *Start = IV->getIncomingValueForBlock(Pred);
   auto *Merge = dyn_cast<PHINode>(Start);
   auto *Init = dyn_cast<ZExtInst>(Start);
+  if (Init && cast<BinaryOperator>(Next)->hasNoUnsignedWrap()) {
+    if (Value *Base = getNarrowPrefixBase(L, Init->getOperand(0), A)) {
+      if (Widened && P == ICmpInst::ICMP_ULT &&
+          match(Sum, m_c_UMin(m_Intrinsic<Intrinsic::uadd_sat>(m_Specific(Base),
+                                                               m_Value(Chunk)),
+                              m_Value())))
+        return getChunkUpperBound(Chunk, A.SE).ule(Budget);
+      // A continuing latch passes its next IV to the header, where the
+      // range check proves the truncation exact. Wrapping the upper
+      // endpoint can only shorten the remaining signed distance.
+      if (!Widened && match(Limit, m_c_Add(m_Specific(Base), m_Value(Chunk))) &&
+          getChunkUpperBound(Chunk, A.SE).ule(Budget) &&
+          hasIntIndexRange(*IV, A))
+        return true;
+    }
+  }
   bool Prefix = false;
   if (Merge) {
     // A peeled prefix can only shorten the remaining signed distance.

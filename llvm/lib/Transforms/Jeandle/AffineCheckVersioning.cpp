@@ -27,6 +27,7 @@
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
@@ -389,10 +390,24 @@ bool consumesPoison(Value *V, Value *Cond, unsigned &Budget,
   });
 }
 
+// A strict signed continuation test excludes INT_MAX on the edge that
+// computes the next batch's lower bound. Check the edge at the add and
+// still require its operand to be defined. In i1 the bit pattern 1 is -1.
+bool isGuardedIncrement(Instruction *I) {
+  Value *X;
+  if (I->getType()->isIntegerTy(1) ||
+      !match(I, m_c_NSWAdd(m_Value(X), m_One())) || I->hasNoUnsignedWrap())
+    return false;
+  unsigned Bits = X->getType()->getIntegerBitWidth();
+  auto *Max = ConstantInt::get(X->getContext(), APInt::getSignedMaxValue(Bits));
+  return isImpliedByDomCondition(ICmpInst::ICMP_SLT, X, Max, I,
+                                 I->getModule()->getDataLayout()) == true;
+}
+
 // Prove the closed graph of integer operations by induction over PHIs. Entry
-// values must be defined. A poison-producing incoming value is only accepted
-// when poison would already make its predecessor's branch undefined. This
-// proves an existing value without speculating its computation in the guard.
+// values must be defined. A flagged increment needs a proof that it cannot
+// wrap or that a preceding branch already consumed it. This proves an
+// existing value without speculating its computation in the guard.
 bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
                           DominatorTree &DT, unsigned &Budget) {
   if (!hasBoundedValueGraph(V, Budget))
@@ -432,8 +447,9 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
     // operands. Keep all poison-generating annotations unless an edge proves
     // their result is non-poison; do not infer that fact from SCEV's flags.
     if (!QueryBudget || !I || !I->getType()->isIntegerTy() ||
-        !isa<PHINode, BinaryOperator, CastInst>(I) ||
-        (canCreateUndefOrPoison(cast<Operator>(I)) && !NonPoisonEdge))
+        !isa<PHINode, BinaryOperator, CastInst, MinMaxIntrinsic>(I) ||
+        (canCreateUndefOrPoison(cast<Operator>(I)) && !NonPoisonEdge &&
+         !isGuardedIncrement(I)))
       return false;
     if (auto *Phi = dyn_cast<PHINode>(I)) {
       for (unsigned N = 0; N != Phi->getNumIncomingValues(); ++N) {
@@ -445,6 +461,9 @@ bool isDefinedInvariantAt(Value *V, Instruction *At, AssumptionCache &AC,
             consumesPoison(Incoming, Br->getCondition(), QueryBudget);
         Work.emplace_back(Incoming, NonPoison);
       }
+    } else if (auto *MinMax = dyn_cast<MinMaxIntrinsic>(I)) {
+      Work.emplace_back(MinMax->getLHS(), false);
+      Work.emplace_back(MinMax->getRHS(), false);
     } else {
       for (Value *Op : I->operand_values())
         Work.emplace_back(Op, false);
@@ -521,8 +540,14 @@ public:
         return;
       }
       if (L->isLoopInvariant(V) && (!I || DT.dominates(I, At)) &&
-          isDefinedInvariantAt(V, At, AC, DT, Budget))
-        Available.try_emplace(SE.getSCEV(V), V);
+          isDefinedInvariantAt(V, At, AC, DT, Budget)) {
+        const SCEV *Expr = SE.getSCEV(V);
+        // Unknowns already name an existing SSA value. isDefinedStart
+        // checks it directly, including cyclic batch bounds.
+        if (isa<SCEVUnknown>(Expr))
+          continue;
+        Available.try_emplace(Expr, V);
+      }
       if (I)
         for (Value *Op : I->operands())
           Work.push_back(Op);
@@ -663,16 +688,20 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
       Cmp->getOperand(0)->getType()->getIntegerBitWidth() > 64)
     return;
   Instruction *At = L->getLoopPreheader()->getTerminator();
-  Value *Index = Cmp->getOperand(0);
-  Value *Length = getLength(Cmp->getOperand(1), L, DT, AC, At);
-  auto Pred = Cmp->getPredicate();
-  if (!Length) {
-    Index = Cmp->getOperand(1);
-    Length = getLength(Cmp->getOperand(0), L, DT, AC, At);
+  Value *Index = Cmp->getOperand(0), *Bound = Cmp->getOperand(1);
+  auto Pred = Success ? Cmp->getPredicate() : Cmp->getInversePredicate();
+  if (Pred == ICmpInst::ICMP_UGT || Pred == ICmpInst::ICMP_SGT) {
+    std::swap(Index, Bound);
     Pred = ICmpInst::getSwappedPredicate(Pred);
   }
-  if (!Success)
-    Pred = ICmpInst::getInversePredicate(Pred);
+  // An unsigned maximum with the starting IV preserves the first failing
+  // index of a batch. Proving the stronger original bound suffices even if
+  // the maximum itself has no known signed range.
+  Value *Original;
+  if (Pred == ICmpInst::ICMP_ULT && Index == Plan.IV &&
+      match(Bound, m_c_UMax(m_Specific(Plan.Init), m_Value(Original))))
+    Bound = Original;
+  Value *Length = getLength(Bound, L, DT, AC, At);
   if (!Length || (Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_SLT))
     return emitMissed(
         ORE, L, "Length",
@@ -680,8 +709,8 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
 
   // InstCombine folds (x < 2^k) && (y < 2^k) into (x | y) < 2^k.
   // Every operand must satisfy the endpoint proof before replacing this leaf.
-  auto *Bound = dyn_cast<ConstantInt>(Length);
-  bool SplitOr = Bound && Bound->getValue().isPowerOf2();
+  auto *ConstantBound = dyn_cast<ConstantInt>(Length);
+  bool SplitOr = ConstantBound && ConstantBound->getValue().isPowerOf2();
   SmallVector<Value *, 8> Indices{Index};
   SmallVector<RangeCheck, 4> Ranges;
   unsigned Nodes = 0;
@@ -929,7 +958,14 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
              : Pred != ICmpInst::ICMP_SGT && Pred != ICmpInst::ICMP_SGE &&
                    Pred != ICmpInst::ICMP_UGT && Pred != ICmpInst::ICMP_UGE))
       return std::nullopt;
-    if (!isDefinedAt(Init, At, AC, DT) || !isDefinedAt(Limit, At, AC, DT))
+    unsigned Budget = 256;
+    auto Available = [&](Value *V) {
+      return DT.dominates(V, At) &&
+             (isDefinedAt(V, At, AC, DT) ||
+              (L->getParentLoop() &&
+               isDefinedInvariantAt(V, At, AC, DT, Budget)));
+    };
+    if (!Available(Init) || !Available(Limit))
       return Miss("ControllerOperands",
                   "loop bounds are not defined and available at entry");
   }
@@ -1376,6 +1412,17 @@ Value *buildAccessGuard(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
 Value *buildTripGuard(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
                       IRBuilder<> &B, ScalarEvolution &SE,
                       const SimplifyQuery &Q) {
+  // For an increasing unit IV stopped by equality, a strictly ordered
+  // half-open interval proves both progress and every access directly.
+  // The length is nonnegative, so both endpoints fit the signed domain.
+  // Equal or reversed endpoints keep the original post-tested loop.
+  if (Plan.Predicate == ICmpInst::ICMP_NE && Plan.Step.isOne() &&
+      Ranges.size() == 1 && Ranges.front().Check->Index == Plan.IV &&
+      Ranges.front().Check->Length->getType() == Plan.IV->getType()) {
+    Value *Ordered = B.CreateICmpULT(Plan.Init, Plan.Limit);
+    Value *Fits = B.CreateICmpULE(Plan.Limit, Ranges.front().Check->Length);
+    return B.CreateAnd(Ordered, Fits, "affine.range");
+  }
   Loop *L = Plan.L;
   bool CheckMin, CheckMax;
   unsigned Bits = getGuardWidth(Plan, Ranges, Q, CheckMin, CheckMax);

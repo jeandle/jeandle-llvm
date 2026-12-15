@@ -54,13 +54,27 @@ static bool mayParseInlinee(Module &M) {
   return false;
 }
 
+// Barrier insertion is the last pass to look these templates up by name.
+// After it runs, keep only the barriers reachable through real IR uses.
+// Oop encode/decode still need their roots for expansion after O3.
+static bool isBarrierTemplate(const Function &F) {
+  StringRef Name = F.getName();
+  return Name == "jeandle.pre_barrier" || Name == "jeandle.post_barrier" ||
+         Name == "jeandle.pre_barrier_loaded" ||
+         Name == "jeandle.card_table_barrier" ||
+         Name == "jeandle.g1_pre_barrier" ||
+         Name == "jeandle.g1_pre_barrier_loaded" ||
+         Name == "jeandle.g1_pre_barrier_loaded_narrow" ||
+         Name == "jeandle.g1_post_barrier";
+}
+
 PreservedAnalyses JavaOperationDeletion::run(Module &M,
                                              ModuleAnalysisManager &MAM) {
   // Parsing or replaying a new inlinee resolves template operations by name.
   bool KeepParserEntries = S == BeforeInline && mayParseInlinee(M);
 
   SmallPtrSet<Function *, 32> Candidates;
-  SmallPtrSet<Function *, 32> Lowered;
+  SmallPtrSet<Function *, 32> Unpin;
   for (Function &F : M) {
     auto Attr = F.getFnAttribute(jeandle::Attribute::LowerPhase);
     unsigned Phase;
@@ -70,11 +84,13 @@ PreservedAnalyses JavaOperationDeletion::run(Module &M,
       continue;
     if (S == Final || Phase <= (S == BeforeO3 ? 1u : 0u)) {
       Candidates.insert(&F);
-      Lowered.insert(&F);
+      Unpin.insert(&F);
     } else if (F.hasLocalLinkage()) {
       // High-tier passes can synthesize calls to exported templates. A
       // private entry point needed by name must be rooted in llvm.used.
       Candidates.insert(&F);
+      if (S == BeforeO3 && Phase == 9 && isBarrierTemplate(F))
+        Unpin.insert(&F);
     }
   }
 
@@ -83,11 +99,10 @@ PreservedAnalyses JavaOperationDeletion::run(Module &M,
   collectUsedGlobalVariables(M, Used, false);
   collectUsedGlobalVariables(M, Used, true);
   if (any_of(Used, [&](GlobalValue *GV) {
-        return Lowered.contains(dyn_cast<Function>(GV));
+        return Unpin.contains(dyn_cast<Function>(GV));
       })) {
-    removeFromUsedLists(M, [&](Constant *C) {
-      return Lowered.contains(dyn_cast<Function>(C));
-    });
+    removeFromUsedLists(
+        M, [&](Constant *C) { return Unpin.contains(dyn_cast<Function>(C)); });
     Changed = true;
   }
 
