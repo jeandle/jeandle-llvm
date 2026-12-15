@@ -28,6 +28,11 @@ public:
   static constexpr const char *JavaMethodCompilation =
       "java-method-compilation";
 
+  // VM authorization to fault on the first page at a nonzero heap base.
+  // Both flags are absent when the page is not protected.
+  static constexpr const char *HeapGuardSize = "jeandle.heap-guard-size";
+  static constexpr const char *HeapGuardShift = "jeandle.heap-guard-shift";
+
   static constexpr const char *DynamicCallPatchSize = "dynamic-call-patch-size";
 
   static constexpr const char *StaticCallPatchSize = "static-call-patch-size";

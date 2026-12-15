@@ -38,6 +38,10 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
+#include "llvm/Transforms/Scalar/IndVarSimplify.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
@@ -1677,6 +1681,77 @@ static void updateBatchProfile(StripMinePlan &Plan, OuterLoopFrame &Frame) {
                    /*IsExpected=*/false);
 }
 
+// A full batch followed by one pure iteration can end with straight-line
+// arithmetic and a return poll. Keep the boundary poll until the normal
+// unroll cost model has actually exposed that path.
+static bool isTailArithmetic(Instruction &I) {
+  return isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(I) &&
+         isSafeToSpeculativelyExecute(&I);
+}
+
+static bool isPlainPoll(const CallInst &Poll) {
+  return isSafepointPoll(Poll) && !Poll.isConvergent() &&
+         Poll.getNumOperandBundles() == 1 &&
+         Poll.getOperandBundle(LLVMContext::OB_deopt) &&
+         !Poll.hasFnAttr(jeandle::Attribute::StatepointID) &&
+         !Poll.hasFnAttr(jeandle::Attribute::StatepointNumPatchBytes) &&
+         !Poll.hasFnAttr(jeandle::Attribute::StripMinedExitPoll);
+}
+
+static CallInst *getTerminalBatchReturn(const StripMinePlan &Plan,
+                                        ScalarEvolution &SE) {
+  if (!Plan.ExitCoverage || Plan.ChunkIters < 2 ||
+      Plan.L->getNumBlocks() != 1 || Plan.L->getParentLoop() ||
+      !isPlainPoll(*Plan.PollToMove) ||
+      jeandle::isStripMinedPoll(*Plan.PollToMove) ||
+      !isa<ReturnInst>(Plan.Shape.ExitBB->getTerminator()))
+    return nullptr;
+  auto *ReturnPoll =
+      dyn_cast<CallInst>(&*Plan.Shape.ExitBB->getFirstNonPHIIt());
+  if (!ReturnPoll || !isPlainPoll(*ReturnPoll) ||
+      !isa<ReturnInst>(ReturnPoll->getNextNode()) ||
+      jeandle::isStripMinedPoll(*ReturnPoll))
+    return nullptr;
+  unsigned Cost = 0;
+  for (Instruction &I : *Plan.Shape.Header) {
+    if (&I == Plan.PollToMove || isa<PHINode, BranchInst>(I))
+      continue;
+    if (++Cost > 8 || !isTailArithmetic(I))
+      return nullptr;
+  }
+  unsigned Trips = SE.getSmallConstantTripCount(Plan.L);
+  return Trips && Trips - 1 == Plan.ChunkIters ? ReturnPoll : nullptr;
+}
+
+static void simplifyTerminalBatch(Function &F, FunctionAnalysisManager &AM,
+                                  WeakTrackingVH ReturnPoll) {
+  AM.invalidate(F, PreservedAnalyses::none());
+  LoopPassManager LPM;
+  LPM.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
+  LPM.addPass(LoopFullUnrollPass());
+  FunctionPassManager PM;
+  PM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM)));
+  PM.addPass(SimplifyCFGPass());
+  PM.run(F, AM);
+
+  // The original exit poll must still be the last operation. Inspect
+  // only its own block, outside all loops, with no intervening calls,
+  // memory accesses, or exceptional control flow.
+  auto *End = dyn_cast_or_null<CallInst>(ReturnPoll);
+  if (!End || !isPlainPoll(*End) || !isa<ReturnInst>(End->getNextNode()) ||
+      AM.getResult<LoopAnalysis>(F).getLoopFor(End->getParent()))
+    return;
+  unsigned Cost = 0;
+  for (Instruction *I = End->getPrevNode(); I; I = I->getPrevNode()) {
+    if (jeandle::isStripMinedPoll(*I) && isPlainPoll(cast<CallInst>(*I))) {
+      I->eraseFromParent();
+      return;
+    }
+    if (++Cost > 8 || !isTailArithmetic(*I))
+      return;
+  }
+}
+
 void applyStripMinePlan(StripMinePlan &Plan) {
   Loop *L = Plan.L;
   StripMineShape &Shape = Plan.Shape;
@@ -1883,6 +1958,13 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
     Plans.push_back(std::move(*Plan));
   }
 
+  // The unroll pipeline works on the whole function. Run it early only
+  // when the terminal batch is the only loop, leaving unrelated loops
+  // and their coverage proofs untouched.
+  CallInst *TerminalReturn = nullptr;
+  if (!Versioning && !LongCounted && Loops.size() == 1 && Plans.size() == 1)
+    TerminalReturn = getTerminalBatchReturn(Plans.front(), SE);
+
   // Versioning maintains DT/LI for cloning. Plain wrapping only uses the
   // unchanged block membership of each source loop. Never query SE or
   // MemorySSA after moving a poll.
@@ -1894,6 +1976,8 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
     else
       applyStripMinePlan(Plan);
   }
+  if (TerminalReturn)
+    simplifyTerminalBatch(F, AM, TerminalReturn);
   return !Changed && Plans.empty() ? PreservedAnalyses::all()
                                    : PreservedAnalyses::none();
 }

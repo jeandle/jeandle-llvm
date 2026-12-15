@@ -922,8 +922,9 @@ bool specializeConstantClassCheck(CallInst *CI,
           CI->getArgOperand(1)->getType() ||
       !WithOffset->getFunctionType()->getParamType(2)->isIntegerTy(32))
     return false;
-  // Only specialize primary-super checks, where the constant offset also
-  // removes the secondary-super branch. Preserve the canonical secondary path.
+  // The offset helper compares the target's fixed offset with the VM's
+  // cache offset. For secondary supers it still checks identity and scans
+  // the table on a cache miss. Only the layout is constant, not the cache.
   GlobalVariable *SecondaryOffset = CI->getModule()->getGlobalVariable(
       "Klass.secondary_super_cache_offset", true);
   auto *Secondary =
@@ -932,8 +933,7 @@ bool specializeConstantClassCheck(CallInst *CI,
           ? dyn_cast<ConstantInt>(SecondaryOffset->getInitializer())
           : nullptr;
   int Offset = CB.GetSuperCheckOffset(Klass);
-  if (Offset < 0 || !Secondary || !Secondary->getType()->isIntegerTy(32) ||
-      Secondary->getValue().getLimitedValue() == static_cast<uint32_t>(Offset))
+  if (Offset < 0 || !Secondary || !Secondary->getType()->isIntegerTy(32))
     return false;
   IRBuilder<> Builder(CI);
   SmallVector<OperandBundleDef, 1> Bundles;

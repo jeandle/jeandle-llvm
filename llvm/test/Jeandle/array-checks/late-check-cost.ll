@@ -77,3 +77,43 @@ exit:
 }
 
 !0 = !{!"function_entry_count", i64 100}
+
+; A dedicated poll on the backedge makes the batch decision the latch's
+; sole predecessor instead of the latch itself. This is still loop control.
+; RUN: sed 's/icmp slt i32 %next, %n$/icmp slt i32 %next, 1024/' %s | opt -passes=jeandle-late-check-optimization -debug-pass-manager -disable-output 2>&1 | FileCheck %s --check-prefix=CONSTANT
+; CONSTANT: Running pass: CheckOptimization on trailing_poll
+; CONSTANT: Running analysis: ScalarEvolutionAnalysis on trailing_poll
+; CHECK: Running pass: CheckOptimization on trailing_poll
+; UNPROFILED: Running pass: CheckOptimization on trailing_poll
+; UNPROFILED: Running analysis: ScalarEvolutionAnalysis on trailing_poll
+define i32 @trailing_poll(ptr addrspace(1) noundef nonnull %array, i32 noundef %n) !prof !0 {
+entry:
+  %len = call i32 @jeandle.arraylength(ptr addrspace(1) %array)
+  %enter = icmp sgt i32 %n, 0
+  br i1 %enter, label %outer, label %end
+outer:
+  %base = phi i32 [0, %entry], [%next, %poll]
+  %sum = phi i32 [0, %entry], [%added, %poll]
+  %distance = sub i32 %n, %base
+  %batch = call i32 @llvm.smin.i32(i32 %distance, i32 1000)
+  %limit = add i32 %base, %batch
+  br label %inner
+inner:
+  %i = phi i32 [%base, %outer], [%next, %inner]
+  %s = phi i32 [%sum, %outer], [%added, %inner]
+  %p = getelementptr i32, ptr addrspace(1) %array, i32 %i
+  %v = load i32, ptr addrspace(1) %p
+  %added = add i32 %s, %v
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp slt i32 %next, %limit
+  br i1 %more, label %inner, label %check
+check:
+  %again = icmp slt i32 %next, %n
+  br i1 %again, label %poll, label %end
+poll:
+  call void @jeandle.safepoint_poll() "jeandle.strip-mined-poll" [ "deopt"(i32 %next) ]
+  br label %outer
+end:
+  %result = phi i32 [0, %entry], [%added, %check]
+  ret i32 %result
+}

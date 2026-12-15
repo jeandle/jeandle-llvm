@@ -202,7 +202,9 @@ Value *accessIndex(Instruction &I, Loop &L, const DataLayout &DL) {
          Cast->getOpcode() == Instruction::SExt) &&
         Cast->getSrcTy()->isIntegerTy(32))
       Index = Cast->getOperand(0);
-  return Index->getType()->isIntegerTy(32) ? Index : nullptr;
+  return Index->getType()->isIntegerTy(32) || Index->getType()->isIntegerTy(64)
+             ? Index
+             : nullptr;
 }
 
 // A header PHI's backedge input has already been consumed by the latch branch
@@ -401,14 +403,19 @@ Verdict elimination(Loop &L, ArrayRef<LengthSource> Lengths, DominatorTree &DT,
           continue;
         // CheckFacts handles native-width expressions and dominance facts;
         // SCEV can additionally prove the induction over current loop edges.
-        Proven |= bool(jeandle::proveUnsignedLessThan(Index, Source.Length, &I,
-                                                      DT, AC, &SE));
+        if (Index->getType() == Source.Length->getType())
+          Proven |= bool(jeandle::proveUnsignedLessThan(Index, Source.Length,
+                                                        &I, DT, AC, &SE));
         bool Defined =
             definedIndex(Index, I, L, DT, AC) &&
             jeandle::isCheckValueDefined(Source.Length, &AC, &I, &DT);
         if (!Proven && Defined) {
           const SCEV *IndexS = SE.getSCEV(Index);
+          // IndVars may have widened the IV. Compare in the access domain;
+          // truncating the index would hide out-of-range high bits.
           const SCEV *LengthS = SE.getSCEV(Source.Length);
+          if (Index->getType() != Source.Length->getType())
+            LengthS = SE.getZeroExtendExpr(LengthS, Index->getType());
           Proven =
               SE.isKnownPredicateAt(ICmpInst::ICMP_ULT, IndexS, LengthS, &I) ||
               SE.isKnownViaInduction(ICmpInst::ICMP_ULT, IndexS, LengthS);

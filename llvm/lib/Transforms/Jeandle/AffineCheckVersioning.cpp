@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/AffineCheckVersioning.h"
+#include "LoopInduction.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -74,11 +75,19 @@ struct RangeCheck {
   const SCEV *Step;
   Value *Length;
   bool SuccessOnTrue;
+  int64_t Scale;
 };
 
 struct CheckCondition {
   BranchInst *Branch;
   SmallVector<Instruction *, 8> Nodes;
+};
+
+// A natural exit can bound the accessed indices without computing an
+// exact number of iterations. A nonzero batch size is an additional cap.
+struct AccessBounds {
+  jeandle::InductionExit Control;
+  unsigned BatchSize;
 };
 
 struct VersionPlan {
@@ -94,6 +103,18 @@ struct VersionPlan {
   SmallVector<RangeCheck, 4> Checks;
   SmallVector<CheckCondition, 4> Conditions;
   SmallVector<BasicBlock *, 8> Exits;
+  std::optional<AccessBounds> Access;
+
+  void useTripCount(unsigned Trips) {
+    assert(Trips && "expected a positive trip bound");
+    Type *CountTy = Type::getInt32Ty(IV->getContext());
+    Init = ConstantInt::get(CountTy, 0);
+    Limit = ConstantInt::get(CountTy, Trips);
+    Step = APInt(32, 1);
+    Predicate = ICmpInst::ICMP_ULT;
+    UsesTripCount = true;
+    Access.reset();
+  }
 
   unsigned conditionCost() const {
     unsigned Size = 0;
@@ -590,7 +611,7 @@ void emitMissed(OptimizationRemarkEmitter &ORE, Loop *L, const char *Name,
 static bool isControllerMidpoint(Value *V, const VersionPlan &Plan,
                                  ScalarEvolution &SE) {
   if (!V->getType()->isIntegerTy(32) || !match(Plan.Init, m_Zero()) ||
-      Plan.UsesTripCount || !Plan.Step.isOne() ||
+      Plan.Access || Plan.UsesTripCount || !Plan.Step.isOne() ||
       (Plan.Predicate != ICmpInst::ICMP_ULT &&
        Plan.Predicate != ICmpInst::ICMP_SLT) ||
       !match(V, m_LShr(m_c_Add(m_Specific(Plan.IV), m_Specific(Plan.Limit)),
@@ -602,6 +623,35 @@ static bool isControllerMidpoint(Value *V, const VersionPlan &Plan,
          SE.isLoopEntryGuardedByCond(Plan.L, Plan.Predicate,
                                      SE.getSCEV(Plan.Init),
                                      SE.getSCEV(Plan.Limit));
+}
+
+// The two recurrences are modular i32 expressions. A constant ratio of
+// their steps is enough to reconstruct the final index from its modular
+// start and the signed change in the controller, even for a wrapped offset.
+std::optional<int64_t> getIndexScale(const SCEVAddRecExpr *Index,
+                                     const AccessBounds &Bounds,
+                                     ScalarEvolution &SE) {
+  if (!Index->getType()->isIntegerTy(32))
+    return std::nullopt;
+  const SCEV *Step = Index->getStepRecurrence(SE);
+  const auto &Control = Bounds.Control;
+  const SCEV *Stride = SE.getSCEV(Control.Step.Operand);
+  if (Control.Step.Subtract)
+    Stride = SE.getNegativeSCEV(Stride);
+  if (Step == Stride)
+    return 1;
+  if (auto *C = dyn_cast<SCEVConstant>(Step)) {
+    if (Stride->isOne() || Stride->isAllOnesValue())
+      return C->getAPInt().getSExtValue() * (Stride->isOne() ? 1 : -1);
+  }
+  if (auto *Product = dyn_cast<SCEVMulExpr>(Step))
+    if (auto *Scale = dyn_cast<SCEVConstant>(Product->getOperand(0))) {
+      if (SE.getMulExpr(Stride, Scale) == Step)
+        return Scale->getAPInt().getSExtValue();
+      if (SE.getMulExpr(Stride, SE.getNegativeSCEV(Scale)) == Step)
+        return -Scale->getAPInt().getSExtValue();
+    }
+  return std::nullopt;
 }
 
 void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
@@ -663,7 +713,16 @@ void collectRangeCheck(ICmpInst *Cmp, bool Success, Loop *L,
       return emitMissed(
           ORE, L, "UnsafeStart",
           "index start or step cannot be safely expanded at loop entry");
-    Ranges.push_back({Cmp, V, Start, Step, Length, Success});
+    int64_t Scale = 0;
+    if (Plan.Access) {
+      auto Ratio = getIndexScale(AR, *Plan.Access, SE);
+      if (!Ratio && !Plan.Access->BatchSize)
+        return emitMissed(ORE, L, "ControllerStep",
+                          "requires a constant nonzero controller step or a "
+                          "constant scale relative to the controller");
+      Scale = Ratio.value_or(0);
+    }
+    Ranges.push_back({Cmp, V, Start, Step, Length, Success, Scale});
   }
   // Bound both entry work and the number of conditions removed per version.
   if (Checks.size() + Ranges.size() <= 8)
@@ -731,6 +790,35 @@ void finalizeAffineClone(ArrayRef<BasicBlock *> Blocks, StringRef Suffix,
     }
 }
 
+// For a unit step a strict current-IV test is equivalent to an inclusive
+// next-IV test in the non-wrapping domain. The guard checks this domain
+// even for the final update of the loop.
+bool canBoundAccess(const jeandle::InductionExit &Control, Loop &L,
+                    AssumptionCache &AC, DominatorTree &DT) {
+  if (!Control.IV->getType()->isIntegerTy(32) ||
+      !ICmpInst::isSigned(Control.Predicate))
+    return false;
+  if (Control.TestsCurrent) {
+    auto Step = jeandle::getConstantAddStep(Control.Next, Control.IV);
+    if (!Step || isInclusive(Control.Predicate) ||
+        !(Control.Predicate == ICmpInst::ICMP_SLT ? Step->isOne()
+                                                  : Step->isAllOnes()))
+      return false;
+  }
+  BasicBlock *Preheader = L.getLoopPreheader();
+  Instruction *At = Preheader->getTerminator();
+  unsigned Budget = 256;
+  for (Value *V : {Control.IV->getIncomingValueForBlock(Preheader),
+                   Control.Limit, Control.Step.Operand}) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      if (!DT.dominates(I, At))
+        return false;
+    if (!isDefinedInvariantAt(V, At, AC, DT, Budget))
+      return false;
+  }
+  return true;
+}
+
 std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
                                        DominatorTree &DT, AssumptionCache &AC,
                                        OptimizationRemarkEmitter &ORE,
@@ -765,80 +853,90 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
       }
     }
   }
-  auto Bounds = L->getBounds(SE);
-  PHINode *IV = L->getInductionVariable(SE);
-  if (!Bounds || !IV || !IV->getType()->isIntegerTy() ||
-      IV->getType()->getIntegerBitWidth() > 64)
+  BasicBlock *Latch = L->getLoopLatch();
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  auto Control = Br ? jeandle::InductionExit::match(*L, *Br, L->getHeader())
+                    : std::nullopt;
+  if (!Control || Control->IV->getType()->getIntegerBitWidth() > 64)
     return Miss("ControllerShape",
                 "unsupported induction variable or loop bounds");
-  auto Step = jeandle::getConstantAddStep(&Bounds->getStepInst(), IV);
-  if (!Step || Step->isZero())
-    return Miss("ControllerStep",
-                "requires a constant nonzero controller step");
-  auto *Br = dyn_cast<BranchInst>(L->getLoopLatch()->getTerminator());
-  auto *Cmp = Br && Br->isConditional() ? dyn_cast<ICmpInst>(Br->getCondition())
-                                        : nullptr;
-  if (!Cmp || (Br->getSuccessor(0) != L->getHeader() &&
-               Br->getSuccessor(1) != L->getHeader()))
+  unsigned Backedge = Br->getSuccessor(0) != L->getHeader();
+  BasicBlock *ExitBlock = Br->getSuccessor(!Backedge);
+  if (ExitBlock->getTerminatingDeoptimizeCall())
     return std::nullopt;
-  unsigned Backedge = Br->getSuccessor(0) == L->getHeader() ? 0 : 1;
-  if (Br->getSuccessor(1 - Backedge)->getTerminatingDeoptimizeCall())
+  BasicBlock *Preheader = L->getLoopPreheader();
+  Instruction *At = Preheader->getTerminator();
+  if (!isa<BranchInst>(At))
     return std::nullopt;
-  Value *Init = &Bounds->getInitialIVValue();
-  Value *Limit = &Bounds->getFinalIVValue();
-  auto Pred = Cmp->getPredicate();
-  bool UsesTripCount = Cmp->getOperand(0) == IV || Cmp->getOperand(1) == IV;
-  if (UsesTripCount) {
-    // InstCombine can express a fixed batch boundary in terms of the
-    // current tick. SCEV accounts for the final iteration and modular wrap.
-    unsigned Trips = SE.getSmallConstantTripCount(L, L->getLoopLatch());
-    if (!Trips)
-      return std::nullopt;
-    Type *CountTy = Type::getInt32Ty(IV->getContext());
-    Init = ConstantInt::get(CountTy, 0);
-    Limit = ConstantInt::get(CountTy, Trips);
-    Step = APInt(32, 1);
-    Pred = ICmpInst::ICMP_ULT;
-  } else {
-    if (Cmp->getOperand(0) == Limit &&
-        Cmp->getOperand(1) == &Bounds->getStepInst())
-      Pred = ICmpInst::getSwappedPredicate(Pred);
-    else if (Cmp->getOperand(0) != &Bounds->getStepInst() ||
-             Cmp->getOperand(1) != Limit)
-      return std::nullopt;
-    if (Backedge == 1)
-      Pred = ICmpInst::getInversePredicate(Pred);
+
+  // Only the sole predecessor of the batch latch tests the natural exit
+  // on every continuing iteration. A bypassable break gives no such bound.
+  BranchInst *Natural = nullptr;
+  unsigned BatchSize = 0;
+  if (L->getParentLoop() && any_of(*ExitBlock, jeandle::isStripMinedPoll)) {
+    BasicBlock *Body = Latch->getSinglePredecessor();
+    auto *Exit = Body ? dyn_cast<BranchInst>(Body->getTerminator()) : nullptr;
+    if (Exit)
+      if (auto Bound = jeandle::InductionExit::match(*L, *Exit, Latch)) {
+        BasicBlock *End = Exit->getSuccessor(Exit->getSuccessor(0) == Latch);
+        unsigned Cap = SE.getSmallConstantTripCount(L, Latch);
+        if (!End->getTerminatingDeoptimizeCall() && Cap && Cap <= INT32_MAX &&
+            canBoundAccess(*Bound, *L, AC, DT)) {
+          Natural = Exit;
+          Control = Bound;
+          BatchSize = Cap;
+        }
+      }
   }
-  bool Increasing = !Step->isNegative();
-  if (Pred != ICmpInst::ICMP_NE &&
-      (Increasing
-           ? Pred != ICmpInst::ICMP_SLT && Pred != ICmpInst::ICMP_SLE &&
-                 Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_ULE
-           : Pred != ICmpInst::ICMP_SGT && Pred != ICmpInst::ICMP_SGE &&
-                 Pred != ICmpInst::ICMP_UGT && Pred != ICmpInst::ICMP_UGE))
-    return std::nullopt;
-  Instruction *At = L->getLoopPreheader()->getTerminator();
-  if (!isa<BranchInst>(At) || !L->isLoopInvariant(Init) ||
-      !L->isLoopInvariant(Limit) || Init->getType() != Limit->getType() ||
-      !isDefinedAt(Init, At, AC, DT) || !isDefinedAt(Limit, At, AC, DT))
-    return Miss("ControllerOperands",
-                "loop bounds are not defined and available at entry");
+  PHINode *IV = Control->IV;
+  Value *Init = IV->getIncomingValueForBlock(Preheader);
+  Value *Limit = Control->Limit;
+  auto Step = jeandle::getConstantAddStep(Control->Next, IV);
+  auto Pred = Control->Predicate;
   VersionPlan Plan{L,
                    IV,
                    Init,
                    Limit,
-                   *Step,
+                   Step.value_or(APInt(32, 0)),
                    Pred,
-                   UsesTripCount,
+                   false,
                    Size + StateOperands,
                    StateOperands,
                    {},
                    {},
+                   {},
                    {}};
+  unsigned FixedTrips = Control->TestsCurrent && !BatchSize
+                            ? SE.getSmallConstantTripCount(L, Latch)
+                            : 0;
+  if (FixedTrips) {
+    // InstCombine can express a fixed batch boundary in terms of the
+    // current tick. SCEV accounts for the final iteration and modular wrap.
+    Plan.useTripCount(FixedTrips);
+  } else if (Control->TestsCurrent || !Step || BatchSize) {
+    if (!BatchSize && !canBoundAccess(*Control, *L, AC, DT))
+      return Miss("ControllerOperands",
+                  "cannot bound this induction variable at loop entry");
+    if (Control->TestsCurrent)
+      Plan.Predicate = ICmpInst::getNonStrictPredicate(Pred);
+    Plan.Access = AccessBounds{*Control, BatchSize};
+  } else {
+    bool Increasing = !Step->isNegative();
+    if (Pred != ICmpInst::ICMP_NE &&
+        (Increasing
+             ? Pred != ICmpInst::ICMP_SLT && Pred != ICmpInst::ICMP_SLE &&
+                   Pred != ICmpInst::ICMP_ULT && Pred != ICmpInst::ICMP_ULE
+             : Pred != ICmpInst::ICMP_SGT && Pred != ICmpInst::ICMP_SGE &&
+                   Pred != ICmpInst::ICMP_UGT && Pred != ICmpInst::ICMP_UGE))
+      return std::nullopt;
+    if (!isDefinedAt(Init, At, AC, DT) || !isDefinedAt(Limit, At, AC, DT))
+      return Miss("ControllerOperands",
+                  "loop bounds are not defined and available at entry");
+  }
   SCEVExpander Expander(SE, "affine");
   for (BasicBlock *BB : L->blocks()) {
     auto *Check = dyn_cast<BranchInst>(BB->getTerminator());
-    if (!Check || !Check->isConditional() || Check == Br)
+    if (!Check || !Check->isConditional() || Check == Br || Check == Natural)
       continue;
     bool Success = L->contains(Check->getSuccessor(0));
     if (Success == L->contains(Check->getSuccessor(1)))
@@ -856,6 +954,12 @@ std::optional<VersionPlan> planVersion(Loop *L, ScalarEvolution &SE,
   }
   if (Plan.Checks.empty())
     return std::nullopt;
+  // A dynamic index may be unrelated to the natural exit. Keep the
+  // independent full-batch proof in that case, without attributing any
+  // direction or no-wrap guarantee to the natural induction variable.
+  if (BatchSize &&
+      any_of(Plan.Checks, [](const RangeCheck &Check) { return !Check.Scale; }))
+    Plan.useTripCount(BatchSize);
   L->getUniqueExitBlocks(Plan.Exits);
   // The exits are dedicated before cloning. Each incoming value needs a
   // cloned counterpart, and each live-out may need two dedicated-exit PHIs.
@@ -1067,8 +1171,9 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
                            const GuardProfile &Profile,
                            TargetTransformInfo &TTI, unsigned &CloneBudget) {
   Loop *L = Plan.L;
-  if (Plan.UsesTripCount || !Plan.IV->getType()->isIntegerTy(32) ||
-      !match(Plan.Init, m_Zero()) || !Plan.Step.isOne() ||
+  if (Plan.Access || Plan.UsesTripCount ||
+      !Plan.IV->getType()->isIntegerTy(32) || !match(Plan.Init, m_Zero()) ||
+      !Plan.Step.isOne() ||
       (Plan.Predicate != ICmpInst::ICMP_SLT &&
        Plan.Predicate != ICmpInst::ICMP_ULT) ||
       Plan.IV->getIncomingValueForBlock(L->getLoopPreheader()) != Plan.Init ||
@@ -1215,44 +1320,66 @@ bool constrainAffinePrefix(VersionPlan &Plan, ScalarEvolution &SE,
   return true;
 }
 
-bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
-                  LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
-                  OptimizationRemarkEmitter &ORE, const GuardProfile &Profile,
-                  jeandle::CheckGrowthBudget &Growth, unsigned &CloneBudget) {
-  Loop *L = Plan.L;
-  BasicBlock *CheckBB = L->getLoopPreheader();
-  Instruction *At = CheckBB->getTerminator();
-  SCEVExpander Expander(SE, "affine.start");
-  SCEVExpanderCleaner Cleaner(Expander);
-  SmallVector<ExpandedRange, 4> Ranges;
-  for (const RangeCheck &Check : Plan.Checks) {
-    if (any_of(Ranges, [&](const ExpandedRange &R) {
-          return R.Check->Start == Check.Start && R.Check->Step == Check.Step &&
-                 R.Check->Length == Check.Length;
-        }))
-      continue;
-    Value *First =
-        Expander.expandCodeFor(Check.Start, Check.Start->getType(), At);
-    Value *Step = Expander.expandCodeFor(Check.Step, Check.Step->getType(), At);
-    Ranges.push_back({&Check, First, Step});
+// A post-tested loop always visits its initial IV. On the selected path
+// the step has the direction of the exit and even the last update stays
+// within i32. The endpoint may overestimate the distance, so the natural
+// exit must remain in the loop.
+Value *buildAccessGuard(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
+                        IRBuilder<> &B) {
+  const AccessBounds &Bounds = *Plan.Access;
+  const auto &Control = Bounds.Control;
+  bool Increasing = Plan.Predicate == ICmpInst::ICMP_SLT ||
+                    Plan.Predicate == ICmpInst::ICMP_SLE;
+  Type *Ty = B.getInt64Ty();
+  Value *Base = B.CreateSExt(Plan.Init, Ty);
+  Value *Limit = B.CreateSExt(Plan.Limit, Ty);
+  Value *Step = B.CreateSExt(Control.Step.Operand, Ty);
+  if (Control.Step.Subtract)
+    Step = B.CreateNeg(Step);
+  Value *Guard =
+      B.CreateICmp(Increasing ? ICmpInst::ICMP_SGT : ICmpInst::ICMP_SLT, Step,
+                   B.getInt64(0));
+  if (!isInclusive(Plan.Predicate))
+    Limit = B.CreateAdd(Limit, B.getInt64(Increasing ? -1 : 1));
+  if (Bounds.BatchSize) {
+    Value *Advance = B.CreateMul(Step, B.getInt64(Bounds.BatchSize - 1));
+    Limit =
+        B.CreateBinaryIntrinsic(Increasing ? Intrinsic::smin : Intrinsic::smax,
+                                Limit, B.CreateAdd(Base, Advance));
   }
-  // Expansion uses modular starts. Remove inferred poison flags before range
-  // queries so a successful loop check cannot prove its own entry predicate.
-  for (Instruction *I : Expander.getAllInsertedInstructions())
-    I->dropPoisonGeneratingFlags();
-  SimplifyQuery Q(At->getModule()->getDataLayout(), &DT, &AC, At);
+  // Apply the one-visit minimum last. Even a rejected step in the wrong
+  // direction then leaves both endpoints in the signed i32 domain.
+  Value *Last = B.CreateBinaryIntrinsic(
+      Increasing ? Intrinsic::smax : Intrinsic::smin, Base, Limit);
+  Value *Next = B.CreateAdd(Last, Step);
+  Value *NoWrap = Increasing ? B.CreateICmpSLE(Next, B.getInt64(INT32_MAX))
+                             : B.CreateICmpSGE(Next, B.getInt64(INT32_MIN));
+  Guard = B.CreateAnd(Guard, NoWrap, "affine.no_wrap");
+  Value *Delta = B.CreateSub(Last, Base);
+  for (const ExpandedRange &R : Ranges) {
+    Value *First = B.CreateSExt(R.First, Ty);
+    // A signed i32 start plus a scale of magnitude at most 2^31 times
+    // a difference of two i32 values fits signed i64 on the selected path.
+    Value *End =
+        R.Check->Index == Plan.IV
+            ? Last
+            : B.CreateAdd(First,
+                          B.CreateMul(Delta, B.getInt64(R.Check->Scale)));
+    Value *Length = B.CreateZExtOrTrunc(R.Check->Length, Ty);
+    Value *Safe = B.CreateAnd(B.CreateICmpULT(First, Length),
+                              B.CreateICmpULT(End, Length), "affine.range");
+    Guard = B.CreateAnd(Guard, Safe, "affine.safe");
+  }
+  return Guard;
+}
+
+Value *buildTripGuard(const VersionPlan &Plan, ArrayRef<ExpandedRange> Ranges,
+                      IRBuilder<> &B, ScalarEvolution &SE,
+                      const SimplifyQuery &Q) {
+  Loop *L = Plan.L;
   bool CheckMin, CheckMax;
   unsigned Bits = getGuardWidth(Plan, Ranges, Q, CheckMin, CheckMax);
-  IntegerType *Wide = IntegerType::get(At->getContext(), Bits);
-  // Build entry arithmetic without changing the CFG. A short candidate may
-  // discard both this block and all speculative SCEV expansion.
-  BasicBlock *GuardBB =
-      BasicBlock::Create(At->getContext(), "", CheckBB->getParent());
-  auto RemoveGuard = make_scope_exit([&] {
-    GuardBB->dropAllReferences();
-    GuardBB->eraseFromParent();
-  });
-  IRBuilder<> B(GuardBB);
+  IntegerType *Wide = IntegerType::get(B.getContext(), Bits);
   bool Signed = !ICmpInst::isUnsigned(Plan.Predicate);
   bool Increasing = !Plan.Step.isNegative();
   Value *Init = B.CreateIntCast(Plan.Init, Wide, Signed, "affine.init");
@@ -1366,6 +1493,46 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
     Guard = B.CreateAnd(Guard, Safe, "affine.safe");
   }
 
+  return Guard;
+}
+
+bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
+                  LoopInfo &LI, AssumptionCache &AC, TargetTransformInfo &TTI,
+                  OptimizationRemarkEmitter &ORE, const GuardProfile &Profile,
+                  jeandle::CheckGrowthBudget &Growth, unsigned &CloneBudget) {
+  Loop *L = Plan.L;
+  BasicBlock *CheckBB = L->getLoopPreheader();
+  Instruction *At = CheckBB->getTerminator();
+  SCEVExpander Expander(SE, "affine.start");
+  SCEVExpanderCleaner Cleaner(Expander);
+  SmallVector<ExpandedRange, 4> Ranges;
+  for (const RangeCheck &Check : Plan.Checks) {
+    if (any_of(Ranges, [&](const ExpandedRange &R) {
+          return R.Check->Start == Check.Start && R.Check->Step == Check.Step &&
+                 R.Check->Length == Check.Length;
+        }))
+      continue;
+    Value *First =
+        Expander.expandCodeFor(Check.Start, Check.Start->getType(), At);
+    Value *Step = Expander.expandCodeFor(Check.Step, Check.Step->getType(), At);
+    Ranges.push_back({&Check, First, Step});
+  }
+  // Expansion uses modular starts. Remove inferred poison flags before range
+  // queries so a successful loop check cannot prove its own entry predicate.
+  for (Instruction *I : Expander.getAllInsertedInstructions())
+    I->dropPoisonGeneratingFlags();
+  SimplifyQuery Q(At->getModule()->getDataLayout(), &DT, &AC, At);
+  // Build entry arithmetic without changing the CFG. A short candidate may
+  // discard both this block and all speculative SCEV expansion.
+  BasicBlock *GuardBB =
+      BasicBlock::Create(At->getContext(), "", CheckBB->getParent());
+  auto RemoveGuard = make_scope_exit([&] {
+    GuardBB->dropAllReferences();
+    GuardBB->eraseFromParent();
+  });
+  IRBuilder<> B(GuardBB);
+  Value *Guard = Plan.Access ? buildAccessGuard(Plan, Ranges, B)
+                             : buildTripGuard(Plan, Ranges, B, SE, Q);
   WeakTrackingVH Result(Guard);
   for (Instruction &I : make_early_inc_range(*GuardBB))
     if (Value *V = simplifyInstruction(&I, Q)) {
@@ -1535,6 +1702,8 @@ bool applyVersion(VersionPlan &Plan, ScalarEvolution &SE, DominatorTree &DT,
   OldTerm->eraseFromParent();
   if (WidenCheckedIndices)
     widenCheckedIndexUses(Plan, Ranges, SE, Growth, ReservedIR);
+  if (Plan.Access)
+    Plan.Access->Control.Next->setHasNoSignedWrap();
   removeProvedConditions(Plan);
   addStringMetadataToLoop(L, VersionedMD, 1);
   addStringMetadataToLoop(Slow, VersionedMD, 1);

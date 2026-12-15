@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
+#include "LoopInduction.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LazyValueInfo.h"
@@ -641,7 +642,8 @@ uint64_t llvm::jeandle::getBatchTripCountLimit(Loop &L) {
 // The outer IV can lose range information at a loop merge. Check the
 // incoming values on the edges guarded by the outer continuation test.
 bool jeandle::SafepointLoopAnalysis::batchBaseInRange(
-    Value *Base, const ConstantRange &Allowed, Instruction *At) {
+    Value *Base, const ConstantRange &Allowed, Instruction *At,
+    unsigned Depth) {
   if (Allowed.contains(SE.getSignedRange(SE.getSCEV(Base))) ||
       (LoweredLVI &&
        Allowed.contains(LoweredLVI->getConstantRange(Base, At, false))))
@@ -656,6 +658,31 @@ bool jeandle::SafepointLoopAnalysis::batchBaseInRange(
                                      : SE.getSignedRange(SE.getSCEV(U.get()));
     if (Allowed.contains(Range))
       return true;
+    if (LoweredLVI && Depth && isa<PHINode>(U.get()) &&
+        batchBaseInRange(U.get(), Allowed, Pred->getTerminator(), Depth - 1))
+      return true;
+    // IRCE can freeze the value passed from a pre-loop to a post-loop.
+    // A freeze of poison can choose UINT_MAX. Only look through it if
+    // each incoming seed is a constant or tested by the incoming branch.
+    if (auto *F = dyn_cast<FreezeInst>(U.get()); LoweredLVI && F) {
+      auto *Merge = dyn_cast<PHINode>(F->getOperand(0));
+      if (Merge && Work.spend(Merge->getNumIncomingValues()) &&
+          hasStableBatchBase(Merge, Work) &&
+          llvm::all_of(Merge->incoming_values(), [&](const Use &Seed) {
+            if (auto *C = dyn_cast<ConstantInt>(Seed.get()))
+              return Allowed.contains(C->getValue());
+            BasicBlock *From = Merge->getIncomingBlock(Seed);
+            auto *Br = dyn_cast<BranchInst>(From->getTerminator());
+            auto *Test = Br && Br->isConditional()
+                             ? dyn_cast<ICmpInst>(Br->getCondition())
+                             : nullptr;
+            return Test && Test->getOperand(0) == Seed.get() &&
+                   Br->getSuccessor(0) != Br->getSuccessor(1) &&
+                   Allowed.contains(LoweredLVI->getConstantRangeOnEdge(
+                       Seed.get(), From, Merge->getParent()));
+          }))
+        return true;
+    }
     // Poll lowering can put a diamond between the outer continuation
     // test and the backedge. Only use a comparison on the incoming SSA
     // value whose selected edge dominates this particular predecessor.
@@ -670,10 +697,20 @@ bool jeandle::SafepointLoopAnalysis::batchBaseInRange(
           Br->getSuccessor(0) == Br->getSuccessor(1))
         continue;
       auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
-      if (!Cmp ||
-          (Cmp->getOperand(0) != U.get() && Cmp->getOperand(1) != U.get()))
+      if (!Cmp)
         continue;
-      bool Swap = Cmp->getOperand(1) == U.get();
+      // The main-loop exit can pass umin(end, limit) to the post-loop
+      // after testing end <u limit. The minimum inherits that upper bound.
+      auto Matches = [&](Value *Op) {
+        using namespace PatternMatch;
+        return Op == U.get() ||
+               (LoweredLVI &&
+                match(U.get(), m_c_UMin(m_Specific(Op), m_Value())) &&
+                hasStableBatchBase(Op, Work));
+      };
+      bool Swap = !Matches(Cmp->getOperand(0));
+      if (Swap && !Matches(Cmp->getOperand(1)))
+        continue;
       auto R = SE.getSignedRange(SE.getSCEV(Cmp->getOperand(!Swap)));
       for (unsigned I : {0u, 1u}) {
         BasicBlock *To = Br->getSuccessor(I);
@@ -681,8 +718,11 @@ bool jeandle::SafepointLoopAnalysis::batchBaseInRange(
                        : !DT.dominates(BasicBlockEdge(BB, To), Pred))
           continue;
         auto P = I ? Cmp->getInversePredicate() : Cmp->getPredicate();
-        if (Allowed.contains(ConstantRange::makeAllowedICmpRegion(
-                Swap ? CmpInst::getSwappedPredicate(P) : P, R)))
+        auto Bound = ConstantRange::makeAllowedICmpRegion(
+            Swap ? CmpInst::getSwappedPredicate(P) : P, R);
+        if (Cmp->getOperand(Swap) != U.get())
+          Bound = Bound.umin(ConstantRange::getFull(Bound.getBitWidth()));
+        if (Allowed.contains(Bound))
           return true;
       }
     }
@@ -707,6 +747,22 @@ bool jeandle::SafepointLoopAnalysis::hasBoundedPostTestedLimit(
         R.getUnsignedMax().ule(Budget) && hasStableBatchBase(End, Work))
       return true;
   }
+
+  // Exclude the only base for which base + 1 would wrap. Lowering can
+  // drop nuw when a batch starts at the result of a preceding loop.
+  Value *UnsignedCap, *First;
+  if (Budget &&
+      match(End, m_c_UMax(m_c_UMin(m_Intrinsic<Intrinsic::uadd_sat>(
+                                       m_Specific(Base), m_Value(UnsignedCap)),
+                                   m_Value()),
+                          m_Value(First))) &&
+      match(First, m_Add(m_Specific(Base), m_One())))
+    return hasStableBatchBase(End, Work) &&
+           SE.getUnsignedRangeMax(SE.getSCEV(UnsignedCap)).ule(Budget) &&
+           (cast<BinaryOperator>(First)->hasNoUnsignedWrap() ||
+            excludesBatchValue(
+                Base, APInt::getMaxValue(Base->getType()->getIntegerBitWidth()),
+                At));
 
   // A zero-extended batch end can lose nuw when its entry test moves
   // to the previous latch. Prove the positive distance in the source
@@ -736,6 +792,57 @@ bool jeandle::SafepointLoopAnalysis::hasBoundedPostTestedLimit(
   return hasStableBatchBase(End, Work) &&
          SE.getUnsignedRangeMax(SE.getSCEV(Chunk)).ule(Budget) &&
          excludesBatchValue(Base, APInt::getSignedMaxValue(Bits), At);
+}
+
+// After peeling K iterations the post-tested recurrence starts at base+K.
+// Its first guard proves chunk > 1, since a signed overflow of base+chunk
+// would put the sum below the nonwrapping base+1. Each peeled exit must
+// then exclude the next possible distance, including a saturated last lane.
+static bool hasPeeledBatchLimit(Loop &L, Value *Start, Value *Limit,
+                                uint64_t Budget,
+                                jeandle::SafepointWorkBudget &Work) {
+  using namespace PatternMatch;
+  Value *Base, *End, *First, *Chunk, *Distance;
+  const APInt *Peeled, *Cap;
+  if (!Start->getType()->isIntegerTy(32) ||
+      !match(Start, m_NSWAdd(m_Value(Base), m_APInt(Peeled))) ||
+      !Peeled->isStrictlyPositive() ||
+      !match(Limit, m_SMax(m_Value(End), m_Value(First))) ||
+      !match(First, m_Add(m_Specific(Base), m_One())) ||
+      !match(End, m_Add(m_Specific(Base), m_Value(Chunk))) ||
+      !match(Chunk, m_Trunc(m_UMin(m_SMax(m_Value(Distance), m_Zero()),
+                                   m_APInt(Cap)))) ||
+      Cap->ugt(Budget) || Cap->ugt(INT32_MAX) ||
+      Cap->ult(Peeled->getZExtValue()) ||
+      !jeandle::hasStableBatchBase(Limit, Work))
+    return false;
+
+  BasicBlock *Next = L.getHeader();
+  BasicBlock *BB = L.getLoopPredecessor();
+  for (uint64_t K = Peeled->getZExtValue(); BB && Work.spend(); --K) {
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    auto *Test = Br && Br->isConditional()
+                     ? dyn_cast<ICmpInst>(Br->getCondition())
+                     : nullptr;
+    if (!Test || Br->getSuccessor(0) == Br->getSuccessor(1))
+      return false;
+    auto P = Br->getSuccessor(0) == Next ? Test->getPredicate()
+                                         : Test->getInversePredicate();
+    if (K == 1)
+      return P == ICmpInst::ICMP_SLT && Test->getOperand(0) == First &&
+             Test->getOperand(1) == End;
+    if (Test->getOperand(0) != Distance)
+      return false;
+    // At K == cap every distance >= K already exhausted the batch.
+    // On this continuation the residual loop will be unreachable.
+    bool Last = *Cap == K;
+    if (P != (Last ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_NE) ||
+        !match(Test->getOperand(1), m_SpecificInt(K - Last)))
+      return false;
+    Next = BB;
+    BB = BB->getSinglePredecessor();
+  }
+  return false;
 }
 
 bool jeandle::SafepointLoopAnalysis::hasBoundedBatchTripCount(
@@ -803,7 +910,9 @@ bool jeandle::SafepointLoopAnalysis::hasBoundedBatchTripCount(
         // Only an exact unit update visits every value up to the endpoint.
         if (Offset && Step->getAPInt().isOne() &&
             getConstantAddStep(Checked, &Phi) == Step->getAPInt() &&
-            hasBoundedPostTestedLimit(Start, Limit, Cmp, Budget))
+            (hasBoundedPostTestedLimit(Start, Limit, Cmp, Budget) ||
+             (LoweredLVI &&
+              hasPeeledBatchLimit(L, Start, Limit, Budget, Work))))
           return true;
         continue;
       case ICmpInst::ICMP_SLT:
@@ -1211,15 +1320,20 @@ bool jeandle::SafepointLoopAnalysis::isInnermostJavaLoop(Loop &L) const {
 }
 
 // In a reducible nest a parent iteration can enter each direct child at
-// most once. Count header visits across the nest, bounding even sequential
-// siblings and visits to the parent that skip a child.
+// most once. A fixed interval counts header visits, including siblings
+// and visits to the parent that skip a child. Without a fixed interval
+// only mixed nests need a total work bound. Use the lightweight-loop
+// budget from Graal's LoopSafepointEliminationPhase with an instruction
+// count in place of profile-weighted cycles.
 uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
   auto It = NestWorkCache.find(&L);
   if (It != NestWorkCache.end())
     return It->second;
   if (!checkLoop(L))
     return 0;
-  uint64_t Budget = getShortLoopBudget();
+  constexpr uint64_t MixedNestBudget = 4'000'000;
+  bool Mixed = !isStripMiningEnabled();
+  uint64_t Budget = Mixed ? MixedNestBudget : getLoopStripMiningIter();
   uint64_t Trips = SE.getSmallConstantMaxTripCount(&L);
   if (LoweredLVI && (!Trips || Trips > Budget))
     Trips = getAlignedPrefixTrips(L, *LoweredLVI, *this);
@@ -1227,6 +1341,29 @@ uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
   uint64_t Total = 0;
   if (Trips && Trips <= Budget) {
     uint64_t PerIteration = 1;
+    if (Mixed) {
+      PerIteration = 0;
+      for (BasicBlock *BB : L.blocks()) {
+        if (LI.getLoopFor(BB) != &L)
+          continue;
+        if (!Work.spend(BB->size()))
+          return 0;
+        PerIteration += llvm::count_if(*BB, [](Instruction &I) {
+          return !isSafepointPoll(I) && !I.isDebugOrPseudoInst();
+        });
+      }
+      if (PerIteration > Budget / Trips)
+        return 0;
+      // Graal can remove the enclosing poll when full unrolling makes
+      // the parent a leaf. Apply DefaultLoopPolicies' size and trip
+      // limits to the bounded long child without requiring duplication.
+      if (LongNests.contains(&L) && isInnermostJavaLoop(L)) {
+        constexpr unsigned MaxTrips = 600;
+        unsigned MaxGrowth = SE.getSmallConstantTripCount(&L) ? 800 : 700;
+        if (Trips > MaxTrips || (Trips - 1) * PerIteration > MaxGrowth)
+          return 0;
+      }
+    }
     for (Loop *Child : L.getSubLoops()) {
       if (isNativeIntrinsicLoop(*Child))
         continue;
@@ -1322,12 +1459,46 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   if (!Update)
     return false;
   Bits = std::min(Bits, VBits);
-  using namespace PatternMatch;
-  ConstantInt *C;
-  bool Sub = match(Update, m_Sub(m_Specific(Phi), m_ConstantInt(C)));
-  if (!Sub && !match(Update, m_c_Add(m_Specific(Phi), m_ConstantInt(C))))
+  auto Stride = jeandle::InductionStep::match(Update, Phi);
+  if (!Stride)
     return false;
-  APInt Step = Sub ? -C->getValue() : C->getValue();
+  Value *Operand = Stride->Operand;
+  APInt Step(VBits, 0);
+  if (auto *C = dyn_cast<ConstantInt>(Operand)) {
+    Step = C->getValue();
+  } else {
+    // Only a monotone, untruncated int recurrence can use the extreme
+    // stride for its wrap margin. It advances at least one unit each
+    // iteration. Equality also needs divisibility by the actual stride.
+    if (VBits != 32 || Checked != V || Next != Update || Cmp.isEquality() ||
+        !L.isLoopInvariant(Operand) ||
+        !isGuaranteedNotToBeUndef(Operand, nullptr, Update, &DT))
+      return false;
+    const SCEV *Delta = SE.getSCEV(Operand);
+    // A versioned loop may establish the direction only on its fast
+    // entry. With a nonwrapping signed update, no maximum stride is
+    // needed to prove that the induction crosses its signed endpoint.
+    if (Update->hasNoSignedWrap() &&
+        (ICmpInst::isSigned(Pred) || Cmp.hasSameSign())) {
+      auto SignedPred = ICmpInst::getSignedPredicate(Pred);
+      bool Up =
+          SignedPred == ICmpInst::ICMP_SLT || SignedPred == ICmpInst::ICMP_SLE;
+      auto Direction =
+          Up != Stride->Subtract ? ICmpInst::ICMP_SGT : ICmpInst::ICMP_SLT;
+      return SE.isAvailableAtLoopEntry(Delta, &L) &&
+             SE.isLoopEntryGuardedByCond(&L, Direction, Delta,
+                                         SE.getZero(Delta->getType()));
+    }
+    ConstantRange Range = SE.getSignedRange(Delta);
+    if (Range.getSignedMin().isStrictlyPositive())
+      Step = Range.getSignedMax();
+    else if (Range.getSignedMax().isNegative())
+      Step = Range.getSignedMin();
+    else
+      return false;
+  }
+  if (Stride->Subtract)
+    Step = -Step;
   if (!Step.isSignedIntN(32) || Step.isZero() || Step.abs().ugt(INT32_MAX / 2))
     return false;
 
@@ -1380,6 +1551,11 @@ static bool isIntCountedExit(Loop &L, BasicBlock *Latch, BasicBlock *Entry,
   }
   std::optional<ScalarEvolution::LoopGuards> Guards;
   auto OnEntry = [&](ICmpInst::Predicate P, const SCEV *A, const SCEV *B) {
+    // An entry guard cannot constrain a different use of undef. Keep
+    // unconditional range facts such as the full-width unit-stride bound.
+    if ((A == Start && !isGuaranteedNotToBeUndef(Initial)) ||
+        ((A == End || B == End) && !isGuaranteedNotToBeUndef(Limit)))
+      return SE.isKnownPredicate(P, A, B);
     if (SE.isLoopEntryGuardedByCond(&L, P, A, B))
       return true;
     if (!LoweredInt && !Equality)
@@ -1523,8 +1699,8 @@ static bool isBoundedLongLoop(Loop &L, ScalarEvolution &SE) {
 const char *jeandle::SafepointLoopAnalysis::getCountedSourceTag(Loop &L) const {
   if (getLoopStripMiningIter() || LoweredLVI || !ShortLoopCache.lookup(&L))
     return nullptr;
-  return BoundedLongLoops.contains(&L) ? Metadata::BoundedLong
-                                       : Metadata::IntCounted;
+  return L.isInnermost() && LongNests.contains(&L) ? Metadata::BoundedLong
+                                                   : Metadata::IntCounted;
 }
 
 bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
@@ -1540,11 +1716,19 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
     auto [It, Inserted] = ShortLoopCache.try_emplace(&L, false);
     if (!Inserted)
       return It->second;
-    // Without periodic strip mining, each enclosing counted induction is
-    // independent. Require every nested loop to have its own proof. Recursive
-    // insertion may invalidate It.
-    if (!checkLoop(L) ||
-        !llvm::all_of(L.getSubLoops(), [&](Loop *C) { return isExempt(*C); }))
+    // Every child needs its own proof. An independently bounded long
+    // induction cannot exempt an arbitrarily large enclosing int nest.
+    // Propagate the origin through short nests and through IV narrowing.
+    if (!checkLoop(L))
+      return false;
+    bool Mixed = false;
+    for (Loop *Child : L.getSubLoops()) {
+      if (!isExempt(*Child))
+        return false;
+      Mixed |= LongNests.contains(Child) ||
+               findOptionMDForLoop(Child, Metadata::LongCountedInner);
+    }
+    if (Mixed && !getBoundedNestWork(L))
       return false;
     bool LoweredInt = LoweredLVI && hasIntCountedOrigin(L.getLoopID());
     bool Counted =
@@ -1559,9 +1743,12 @@ bool jeandle::SafepointLoopAnalysis::isExempt(Loop &L) {
     if (!Counted && !LoweredInt && isInnermostJavaLoop(L) &&
         (!LoweredLVI || getIntLoopAttribute(&L, Metadata::BoundedLong) == 1) &&
         isBoundedLongLoop(L, SE)) {
-      BoundedLongLoops.insert(&L);
+      LongNests.insert(&L);
       Counted = true;
     }
+    if (Counted &&
+        (Mixed || getIntLoopAttribute(&L, Metadata::BoundedLong) == 1))
+      LongNests.insert(&L);
     ShortLoopCache[&L] = Counted;
     return Counted;
   }

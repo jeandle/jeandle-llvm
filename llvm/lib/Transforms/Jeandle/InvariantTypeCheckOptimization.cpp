@@ -23,18 +23,28 @@
 #include "llvm/Transforms/Scalar/SimpleLoopUnswitch.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
 
 using namespace llvm;
 
-static CallInst *arrayStorePredicate(Instruction &I) {
+static CallInst *typePredicate(Instruction &I) {
   auto *CI = dyn_cast<CallInst>(&I);
-  if (!CI || CI->arg_size() != 2 || !CI->getType()->isIntegerTy(1) ||
-      CI->hasOperandBundles() || CI->isConvergent() || CI->cannotDuplicate() ||
-      CI->isMustTailCall() || !CI->doesNotThrow() ||
-      !CI->hasFnAttr("gc-leaf-function"))
+  if (!CI || CI->hasOperandBundles() || CI->isConvergent() ||
+      CI->cannotDuplicate() || CI->doesNotReturn() || CI->isMustTailCall() ||
+      !CI->doesNotThrow() || !CI->hasFnAttr("gc-leaf-function"))
     return nullptr;
   Function *Callee = CI->getCalledFunction();
-  if (!Callee || Callee->getName() != "jeandle.array_store_check")
+  if (!Callee || Callee->isVarArg() ||
+      CI->getCallingConv() != Callee->getCallingConv())
+    return nullptr;
+  if (Callee->getName() == "jeandle.load_klass") {
+    if (CI->arg_size() != 1 || !CI->getType()->isPointerTy() ||
+        CI->getType()->getPointerAddressSpace() != 0 || !CI->hasOneUse() ||
+        !isa<ICmpInst>(*CI->user_begin()) ||
+        !cast<ICmpInst>(*CI->user_begin())->isEquality())
+      return nullptr;
+  } else if (Callee->getName() != "jeandle.array_store_check" ||
+             CI->arg_size() != 2 || !CI->getType()->isIntegerTy(1))
     return nullptr;
   for (Value *Argument : CI->args())
     if (!Argument->getType()->isPointerTy() ||
@@ -69,15 +79,22 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
       if (LI.getLoopFor(BB) != L)
         continue;
       for (Instruction &I : *BB) {
-        CallInst *CI = arrayStorePredicate(I);
+        CallInst *CI = typePredicate(I);
         if (!CI)
           continue;
         if (++Candidates > 256)
           break;
-        Value *Stored = CI->getArgOperand(0), *Array = CI->getArgOperand(1);
-        if (!L->isLoopInvariant(Stored) || !L->isLoopInvariant(Array) ||
-            !jeandle::isCheckValueDefined(Stored, &AC, Point, &DT) ||
-            !jeandle::knownDefinedNonNull(Array, Point, DT, AC, LI) ||
+        // Exact array casts become load_klass plus a comparison in
+        // ConstantFieldFolding. The object need not yet be a known array.
+        Value *Object = CI->getArgOperand(CI->arg_size() - 1);
+        if (CI->arg_size() == 2) {
+          Value *Stored = CI->getArgOperand(0);
+          if (!L->isLoopInvariant(Stored) ||
+              !jeandle::isCheckValueDefined(Stored, &AC, Point, &DT))
+            continue;
+        }
+        if (!L->isLoopInvariant(Object) ||
+            !jeandle::knownDefinedNonNull(Object, Point, DT, AC, LI) ||
             !Safety.isGuaranteedToExecute(*CI, &DT, L))
           continue;
         Moves.emplace_back(CI, Point);
@@ -97,8 +114,14 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
   // guaranteed execution with defined operands and a nonnull array cannot
   // introduce a Java fault, a safepoint, or work on a zero-trip entry. Keep
   // exception/deopt decisions at their original points for bounds precedence.
-  for (auto [CI, Point] : Moves)
+  for (auto [CI, Point] : Moves) {
     CI->moveBefore(Point->getIterator());
+    if (CI->arg_size() == 1) {
+      auto *Cmp = cast<ICmpInst>(*CI->user_begin());
+      if (isa<Constant>(Cmp->getOperand(1)))
+        Cmp->moveBefore(Point->getIterator());
+    }
+  }
   PreservedAnalyses CFG;
   CFG.preserveSet<CFGAnalyses>();
   FAM.invalidate(F, CFG);
@@ -110,6 +133,9 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
   PM.addPass(createFunctionToLoopPassAdaptor(SimpleLoopUnswitchPass(true)));
   PM.addPass(InstCombinePass());
   PM.addPass(SimplifyCFGPass());
+  // Restore dedicated preheaders on the success edge for length motion.
+  PM.addPass(LoopSimplifyPass());
+  PM.addPass(LCSSAPass());
   PM.run(F, FAM);
   return PreservedAnalyses::none();
 }

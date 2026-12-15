@@ -14,6 +14,8 @@
 #include "llvm/Analysis/InlineAdvisor.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
@@ -39,15 +41,29 @@ namespace {
 // Keep the semantic operation through PEA. At this point small constant
 // ranges can still fold into the caller, but a dynamic range needs only one
 // call to the VM's type-specialized leaf, regardless of the array length.
-static bool lowerHashCodeToStub(CallBase &CB) {
+static bool lowerHashCodeToStub(CallBase &CB, bool SingleSite) {
   auto Kind = jeandle::decodeVectorizedHashCode(CB);
   if (!Kind || !isa<CallInst>(CB) || CB.isMustTailCall() ||
       CB.hasOperandBundles() || CB.getCallingConv() != CallingConv::Hotspot_JIT)
     return false;
   auto *Length = dyn_cast<ConstantInt>(CB.getArgOperand(2));
-  // One full group of four 16-lane accumulators fits the inline budget.
-  constexpr int MaxInlineLength = 64;
-  if (Length && Length->getSExtValue() <= MaxInlineLength)
+  if (jeandle::isInlineHashCodeLength(CB.getArgOperand(2)))
+    return false;
+
+  if (!Length && computeConstantRange(CB.getArgOperand(2), /*ForSigned=*/true)
+                     .getSignedMax()
+                     .sle(7))
+    return false;
+
+  // A single whole-array int hash can fold both the seed and starting
+  // displacement throughout the vector tiers. Avoid duplicating the kernel
+  // when the caller contains more than one hash operation.
+  if (!Length && SingleSite && *Kind == 10 &&
+      CB.getModule()->getTargetTriple().getArch() == Triple::x86_64 &&
+      isa<ConstantInt>(CB.getArgOperand(1)) &&
+      cast<ConstantInt>(CB.getArgOperand(1))->isZero() &&
+      isa<ConstantInt>(CB.getArgOperand(3)) &&
+      cast<ConstantInt>(CB.getArgOperand(3))->isOne())
     return false;
 
   // Older template modules and standalone IR may have no installed stubs.
@@ -249,7 +265,7 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();
       if (Phase == 1 && F.getName() == "jeandle.vectorized_hashcode" &&
-          lowerHashCodeToStub(*CB)) {
+          lowerHashCodeToStub(*CB, Calls.size() == 1)) {
         Changed = true;
         if (FAM)
           FAM->invalidate(*Caller, PreservedAnalyses::none());

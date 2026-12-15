@@ -106,11 +106,19 @@ emit("handle", synthetic, offset=4092)
 # CHECK-LABEL: @always_null(
 # CHECK: icmp eq i1 {{%.*}}, false
 emit("always_null", expected="false")
+# Calls before the field can observe a null argument.
+# CHECK-LABEL: @early_forward(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("early_forward", before="call void @opaque(ptr addrspace(1) %arg)")
+# Forwarding after the read needs no extra speculation.
 # CHECK-LABEL: @forwarded(
-# CHECK: br i1 %{{.*}}, label %check, label %speculate
+# CHECK: br i1 true, label %check, label %speculate
 emit("forwarded", after="call void @opaque(ptr addrspace(1) %arg)")
+# CHECK-LABEL: @handle_forwarded(
+# CHECK: br i1 true, label %check, label %speculate
+emit("handle_forwarded", synthetic, after="call void @opaque(ptr addrspace(1) %arg)")
 # CHECK-LABEL: @two_reads(
-# CHECK: br i1 %{{.*}}, label %check, label %speculate
+# CHECK: br i1 true, label %check, label %speculate
 emit("two_reads", after="%other = load i32, ptr addrspace(1) %addr")
 # Both reads use the non-null fact from the first field check.
 # CHECK-LABEL: @two_fields(

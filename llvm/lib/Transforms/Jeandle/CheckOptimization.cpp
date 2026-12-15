@@ -50,6 +50,7 @@
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
 #include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
+#include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Scalar/ConstraintElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/GuardWidening.h"
@@ -958,6 +959,7 @@ static bool isColdNullGuard(BranchInst &BI, ICmpInst *Cmp,
 // field read can use the same non-null fact even at a larger offset.
 static bool startsWithFieldRead(BasicBlock *BB,
                                 const SmallPtrSetImpl<LoadInst *> &Reads,
+                                ArrayRef<CallBase *> Forwarded,
                                 DominatorTree &DT, unsigned &Budget) {
   while (BB && BB->getSinglePredecessor()) {
     for (Instruction &I : *BB) {
@@ -974,6 +976,11 @@ static bool startsWithFieldRead(BasicBlock *BB,
             Offset.isNegative() || Offset.uge(PageSize) ||
             DL.getTypeStoreSize(Load->getType()).getFixedValue() >
                 PageSize - Offset.getZExtValue())
+          return false;
+        // An opaque call after a successful read cannot benefit from a
+        // separate speculative guard on the same argument.
+        if (!all_of(Forwarded,
+                    [&](CallBase *CB) { return DT.dominates(Load, CB); }))
           return false;
         return all_of(Reads, [&](LoadInst *Other) {
           return Other == Load || DT.dominates(Load, Other);
@@ -997,6 +1004,7 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
   ICmpInst *Cmp = nullptr;
   SmallPtrSet<LoadInst *, 4> Reads;
   SmallVector<CallInst *, 4> LaterProfiles;
+  SmallVector<CallBase *, 4> Forwarded;
   for (Use &U : Arg->uses()) {
     if (!Budget)
       return false;
@@ -1009,21 +1017,32 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
       LaterProfiles.push_back(Other);
       continue;
     }
+    if (auto *Call = dyn_cast<CallBase>(U.getUser());
+        Call && Call->isArgOperand(&U) &&
+        Call->getCalledFunction() != Marker.getCalledFunction() &&
+        !isa<IntrinsicInst>(Call)) {
+      Forwarded.push_back(Call);
+      continue;
+    }
     if (!Cmp && isa<ICmpInst>(U.getUser())) {
       Cmp = cast<ICmpInst>(U.getUser());
       continue;
     }
     auto *Addr = dyn_cast<GetElementPtrInst>(U.getUser());
-    if (!Addr || Addr->getNumIndices() != 1 || !Addr->hasAllConstantIndices() ||
-        !Addr->hasOneUse())
+    if (!Addr || Addr->getNumIndices() != 1 || !Addr->hasAllConstantIndices())
       return false;
-    auto *Load = dyn_cast<LoadInst>(*Addr->user_begin());
-    if (!Load || !Load->isUnordered())
-      return false;
-    Type *Ty = Load->getType();
-    if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
-      return false;
-    Reads.insert(Load);
+    for (User *User : Addr->users()) {
+      if (!Budget)
+        return false;
+      --Budget;
+      auto *Load = dyn_cast<LoadInst>(User);
+      if (!Load || !Load->isUnordered())
+        return false;
+      Type *Ty = Load->getType();
+      if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
+        return false;
+      Reads.insert(Load);
+    }
   }
   if (!Cmp || Reads.empty() || !Cmp->isEquality() ||
       !isa<ConstantPointerNull>(Cmp->getOperand(1)) ||
@@ -1073,7 +1092,7 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
     if (U.getUser() != Guard && U.getUser() != Request && !isDeoptStateUse(U))
       return false;
   }
-  return startsWithFieldRead(Pass, Reads, DT, Budget);
+  return startsWithFieldRead(Pass, Reads, Forwarded, DT, Budget);
 }
 
 // A profile guard may only specialize checks exposed by the caller or an
@@ -1490,9 +1509,25 @@ PreservedAnalyses CheckOptimization::run(Function &F,
         break;
       }
       if (BI->isConditional()) {
+        BasicBlock *Latch = L->getLoopLatch();
+        // A post-tested batch puts the poll alone on the continuing edge.
+        // Recognize an ordered exit against an unconstrained int argument
+        // as loop control. Retain IV simplification for constants and
+        // range-bearing bounds (notably array lengths): they can expose
+        // exact trip counts and simplify the unrolled remainder.
+        auto *Cmp = dyn_cast<ICmpInst>(BI->getCondition());
+        auto *Limit = Cmp ? dyn_cast<Argument>(Cmp->getOperand(1)) : nullptr;
+        bool PollLatch = Profiled && Latch && !L->isInnermost() && Limit &&
+                         Limit->getType()->isIntegerTy(32) &&
+                         Limit->hasAttribute(Attribute::NoUndef) &&
+                         !Limit->hasAttribute(Attribute::Range) &&
+                         Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
+                         Latch->getSinglePredecessor() == &BB &&
+                         Latch->size() == 2 &&
+                         jeandle::isStripMinedPoll(Latch->front());
         bool LoopControl =
-            &BB == L->getLoopLatch() ||
-            (Profiled && &BB == L->getHeader() && L->getExitingBlock() == &BB);
+            &BB == Latch || (Profiled && (&BB == L->getHeader() || PollLatch) &&
+                             L->getExitingBlock() == &BB);
         HasLoopWork = !LoopControl || !isa<ICmpInst>(BI->getCondition()) ||
                       isJavaCheckBranch(*BI);
       }
@@ -1657,6 +1692,8 @@ PreservedAnalyses CheckOptimization::run(Function &F,
           jeandle::CheckGrowthBudget::MaxInstructions) {
     PM.addPass(LoopSimplifyPass());
     PM.addPass(LCSSAPass());
+    if (WithinBudget)
+      PM.addPass(InvariantTypeCheckOptimization());
     // Lowering and unswitching expose non-null loop entries that were still
     // guarded when array lengths were prepared above.
     if (HasArrayLength) {
@@ -1689,8 +1726,6 @@ PreservedAnalyses CheckOptimization::run(Function &F,
   if (HasLoops) {
     PM.addPass(LoopSimplifyPass());
     PM.addPass(LCSSAPass());
-    if (OptimizeChecks && WithinBudget)
-      PM.addPass(InvariantTypeCheckOptimization());
   }
   // A nested pass manager invalidates each child's analyses immediately.
   PreservedAnalyses PA = PM.run(F, FAM);

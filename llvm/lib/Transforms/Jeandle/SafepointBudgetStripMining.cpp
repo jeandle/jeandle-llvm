@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
+#include "LoopInduction.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -106,6 +107,18 @@ void setBatchWeights(BranchInst *Branch, uint64_t Iterations) {
   setBranchWeights(*Branch, {Continue, 1}, /*IsExpected=*/false);
 }
 
+// Versioning marks the source backedge. When a batch check becomes the
+// latch, keep that identity on the new backedge to avoid recursively
+// cloning an already checked fallback.
+void transferVersionedLoopID(BasicBlock *From, BranchInst *To) {
+  auto *Branch = From->getTerminator();
+  if (auto *ID = Branch->getMetadata(LLVMContext::MD_loop))
+    if (findOptionMDForLoopID(ID, "llvm.loop.jeandle.check.versioned")) {
+      To->setMetadata(LLVMContext::MD_loop, ID);
+      Branch->setMetadata(LLVMContext::MD_loop, nullptr);
+    }
+}
+
 // The source exit edges and their values remain untouched. Only the continuing
 // backedge is split: the independent counter either starts another source
 // iteration, or leaves the bounded inner loop and polls before the next batch.
@@ -164,7 +177,9 @@ void wrapLoop(Loop &L, CallInst &Poll, uint64_t Budget) {
   Tick->addIncoming(NextTick, Check);
   Value *Continue = B.CreateICmpULT(
       NextTick, ConstantInt::get(Tick->getType(), Budget), "batch.more");
-  setBatchWeights(B.CreateCondBr(Continue, Header, PollBB), Budget);
+  auto *CheckBr = B.CreateCondBr(Continue, Header, PollBB);
+  setBatchWeights(CheckBr, Budget);
+  transferVersionedLoopID(Latch, CheckBr);
 
   SmallVector<OperandBundleDef, 2> Bundles;
   for (unsigned I = 0; I != Poll.getNumOperandBundles(); ++I) {
@@ -321,7 +336,9 @@ void clonePollingIteration(const PollingIterationPlan &Plan, uint64_t Budget,
   Tick->addIncoming(NextTick, Check);
   Value *More = B.CreateICmpULT(
       NextTick, ConstantInt::get(Tick->getType(), Budget - 1), "batch.more");
-  setBatchWeights(B.CreateCondBr(More, FastHeader, Header), Budget - 1);
+  auto *CheckBr = B.CreateCondBr(More, FastHeader, Header);
+  setBatchWeights(CheckBr, Budget - 1);
+  transferVersionedLoopID(FastLatch, CheckBr);
 
   for (BasicBlock *BB : ClonedBlocks)
     for (Instruction &I : make_early_inc_range(*BB))
@@ -442,15 +459,82 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
 namespace {
 struct BatchLimit {
   Loop *L;
-  PHINode *IV;
-  BinaryOperator *Next;
-  Value *Limit;
+  jeandle::InductionExit Control;
   unsigned Trips;
+  bool Increasing;
+  ICmpInst *EntryGuard;
 };
+
+// For an equality exit, a unit step reaches the limit without crossing the
+// end of the ordered domain if the first batch starts strictly before it.
+// Every subsequent batch starts with the previous next IV, and only after
+// the same comparison proved it has not yet reached the invariant limit.
+bool hasOrderedBatchEntry(Loop &L, const jeandle::InductionExit &Control,
+                          BasicBlock *Poll, bool Increasing,
+                          ScalarEvolution &SE, DominatorTree &DT,
+                          ICmpInst *&EntryGuard) {
+  Loop *Outer = L.getParentLoop();
+  BasicBlock *Entry = Outer->getLoopPreheader();
+  if (!Entry || Outer->getHeader() != L.getLoopPreheader() ||
+      Outer->getLoopLatch() != Poll || !Outer->isLoopInvariant(Control.Limit))
+    return false;
+  auto *Base = dyn_cast<PHINode>(
+      Control.IV->getIncomingValueForBlock(Outer->getHeader()));
+  if (!Base || Base->getParent() != Outer->getHeader())
+    return false;
+  Value *Carried = Base->getIncomingValueForBlock(Poll);
+  if (auto *Phi = dyn_cast<PHINode>(Carried))
+    if (Phi->getParent() == Poll && Phi->getNumIncomingValues() == 1)
+      Carried = Phi->getIncomingValue(0);
+  if (Carried != Control.Next)
+    return false;
+  Value *Start = Base->getIncomingValueForBlock(Entry);
+  Instruction *At = Entry->getTerminator();
+  auto Ordered = Increasing ? ICmpInst::ICMP_ULT : ICmpInst::ICMP_UGT;
+  if (!isGuaranteedNotToBeUndef(Start, nullptr, At, &DT) ||
+      !isGuaranteedNotToBeUndef(Control.Limit, nullptr, At, &DT)) {
+    // A preceding constrained segment may supply a PHI whose definedness
+    // is unknown. A direct entry comparison lets us freeze its inputs once
+    // and use exactly those choices throughout the main loop.
+    BasicBlock *Pred = Entry->getSinglePredecessor();
+    auto *Br = Pred ? dyn_cast<BranchInst>(Pred->getTerminator()) : nullptr;
+    if (!Br || !Br->isConditional() ||
+        Br->getSuccessor(0) == Br->getSuccessor(1))
+      return false;
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Cmp || Cmp->hasSameSign() || !Cmp->hasOneUse())
+      return false;
+    auto P = Br->getSuccessor(0) == Entry ? Cmp->getPredicate()
+                                          : Cmp->getInversePredicate();
+    if (Cmp->getOperand(0) == Control.Limit && Cmp->getOperand(1) == Start)
+      P = ICmpInst::getSwappedPredicate(P);
+    else if (Cmp->getOperand(0) != Start || Cmp->getOperand(1) != Control.Limit)
+      return false;
+    if (P != Ordered && P != ICmpInst::getSignedPredicate(Ordered))
+      return false;
+    EntryGuard = Cmp;
+    return true;
+  }
+  auto *Init = SE.getSCEV(Start);
+  auto *End = SE.getSCEV(Control.Limit);
+  return SE.isLoopEntryGuardedByCond(Outer, Ordered, Init, End) ||
+         SE.isLoopEntryGuardedByCond(
+             Outer, ICmpInst::getSignedPredicate(Ordered), Init, End);
+}
+
+bool getNaturalWeights(BranchInst &Exit, BasicBlock *Latch, uint64_t &More,
+                       uint64_t &Finish) {
+  if (hasBranchWeightOrigin(Exit) || !extractBranchWeights(Exit, More, Finish))
+    return false;
+  if (Exit.getSuccessor(1) == Latch)
+    std::swap(More, Finish);
+  return true;
+}
 
 // Between the natural exit and the backedge the budget check must be
 // safe to execute even on the last iteration. Keep all other side exits.
-std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE) {
+std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE,
+                                          DominatorTree &DT) {
   if (!L.isInnermost() || !L.getParentLoop() || !L.isLoopSimplifyForm())
     return std::nullopt;
   BasicBlock *Latch = L.getLoopLatch();
@@ -460,7 +544,6 @@ std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE) {
   auto *Tick = dyn_cast<BranchInst>(Latch->getTerminator());
   auto *Exit = dyn_cast<BranchInst>(Body->getTerminator());
   if (!Tick || !Tick->isConditional() || !Exit || !Exit->isConditional() ||
-      Exit->getSuccessor(0) != Latch || L.contains(Exit->getSuccessor(1)) ||
       Exit->getMetadata("loop_constrainer.loop.clone"))
     return std::nullopt;
   BasicBlock *Poll = Tick->getSuccessor(Tick->getSuccessor(0) == L.getHeader());
@@ -471,19 +554,29 @@ std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE) {
     if (!isa<ICmpInst, CastInst>(I) && I.getOpcode() != Instruction::Add)
       return std::nullopt;
 
-  auto *Cmp = dyn_cast<ICmpInst>(Exit->getCondition());
-  if (!Cmp || Cmp->getPredicate() != ICmpInst::ICMP_SLT ||
-      !L.isLoopInvariant(Cmp->getOperand(1)))
+  auto Control = jeandle::InductionExit::match(L, *Exit, Latch);
+  if (!Control || (!Control->IV->getType()->isIntegerTy(32) &&
+                   !Control->IV->getType()->isIntegerTy(64)))
     return std::nullopt;
-  auto *Next = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
-  if (!Next || Next->getOpcode() != Instruction::Add ||
-      !Next->hasNoSignedWrap() ||
-      (!Next->getType()->isIntegerTy(32) && !Next->getType()->isIntegerTy(64)))
+  auto *Step = dyn_cast<ConstantInt>(Control->Step.Operand);
+  if (!Step || (!Step->isOne() && !Step->isMinusOne()))
     return std::nullopt;
-  auto *IV = dyn_cast<PHINode>(Next->getOperand(0));
-  auto *Step = dyn_cast<ConstantInt>(Next->getOperand(1));
-  if (!IV || IV->getParent() != L.getHeader() || !Step || !Step->isOne() ||
-      IV->getIncomingValueForBlock(Latch) != Next)
+  bool Increasing = Step->isOne() != Control->Step.Subtract;
+  auto Strict = Increasing ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_SGT;
+  ICmpInst *EntryGuard = nullptr;
+  if (Control->Predicate == ICmpInst::ICMP_NE) {
+    if (Control->TestsCurrent) {
+      // IndVars may express the natural exit as the last relative tick.
+      // Starting at zero reaches any unsigned endpoint with unit increments.
+      auto *Base = dyn_cast<ConstantInt>(
+          Control->IV->getIncomingValueForBlock(L.getLoopPreheader()));
+      if (!Increasing || !Base || !Base->isZero())
+        return std::nullopt;
+    } else if (!hasOrderedBatchEntry(L, *Control, Poll, Increasing, SE, DT,
+                                     EntryGuard))
+      return std::nullopt;
+  } else if (Control->Predicate != Strict ||
+             (!Control->TestsCurrent && !Control->Next->hasNoSignedWrap()))
     return std::nullopt;
   unsigned Trips = SE.getSmallConstantTripCount(&L, Latch);
   if (Trips < 2 || Trips > INT32_MAX)
@@ -494,11 +587,60 @@ std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE) {
   // plus the number of continuations per natural exit.
   constexpr unsigned MinProfiledTrips = 16;
   uint64_t More, Finish;
-  if (!hasBranchWeightOrigin(*Exit) &&
-      extractBranchWeights(*Exit, More, Finish) && Finish &&
+  if (getNaturalWeights(*Exit, Latch, More, Finish) && Finish &&
       More / Finish < MinProfiledTrips - 1)
     return std::nullopt;
-  return BatchLimit{&L, IV, Next, Cmp->getOperand(1), Trips};
+  return BatchLimit{&L, *Control, Trips, Increasing, EntryGuard};
+}
+
+// Keep the narrow Java state but let unrolling use one wide address base.
+// For an increasing index, sext(first) + tick lies in [-2^31, 2^32).
+// For a decreasing one, zext(first) - tick lies in the same interval.
+// Within that interval a nonnegative i32 truncation has exactly the wide
+// value. Other results were poison at the original zext nneg.
+void widenBatchAddresses(Loop &L, PHINode *Tick, IRBuilder<> &Entry) {
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Latch = L.getLoopLatch();
+  for (Instruction &I : *L.getHeader()) {
+    auto *Ext = dyn_cast<ZExtInst>(&I);
+    if (!Ext || !Ext->hasNonNeg() || !Ext->getSrcTy()->isIntegerTy(32) ||
+        !Ext->getDestTy()->isIntegerTy(64) || !Ext->hasOneUse() ||
+        !isa<GetElementPtrInst>(*Ext->user_begin()))
+      continue;
+    Value *Source = Ext->getOperand(0);
+    Value *Offset = nullptr;
+    if (auto *Add = dyn_cast<BinaryOperator>(Source)) {
+      if (Add->getOpcode() != Instruction::Add)
+        continue;
+      Source = Add->getOperand(0);
+      Offset = Add->getOperand(1);
+      if (L.isLoopInvariant(Source))
+        std::swap(Source, Offset);
+      if (!L.isLoopInvariant(Offset) || !isGuaranteedNotToBeUndef(Offset))
+        continue;
+    }
+    auto *IV = dyn_cast<PHINode>(Source);
+    if (!IV || IV->getParent() != L.getHeader())
+      continue;
+    auto Step =
+        jeandle::getConstantAddStep(IV->getIncomingValueForBlock(Latch), IV);
+    if (!Step || (!Step->isOne() && !Step->isAllOnes()))
+      continue;
+    Value *Base = IV->getIncomingValueForBlock(Preheader);
+    if (!isGuaranteedNotToBeUndefOrPoison(Base)) {
+      Base = Entry.CreateFreeze(Base);
+      IV->setIncomingValueForBlock(Preheader, Base);
+    }
+    // Form the modular sum before extending it. In particular the offset
+    // need not have the same sign as the first array index.
+    Value *First = Offset ? Entry.CreateAdd(Base, Offset) : Base;
+    First = Entry.CreateIntCast(First, Ext->getType(), Step->isOne());
+    IRBuilder<> B(Ext);
+    Value *Position = B.CreateZExtOrTrunc(Tick, Ext->getType());
+    Value *Wide = Step->isOne() ? B.CreateAdd(First, Position)
+                                : B.CreateSub(First, Position);
+    Ext->replaceAllUsesWith(Wide);
+  }
 }
 
 void foldBatchLimit(const BatchLimit &Plan) {
@@ -510,38 +652,70 @@ void foldBatchLimit(const BatchLimit &Plan) {
   auto *Exit = cast<BranchInst>(Body->getTerminator());
   unsigned PollEdge = Tick->getSuccessor(0) == L.getHeader();
   BasicBlock *Poll = Tick->getSuccessor(PollEdge);
-  BasicBlock *Done = Exit->getSuccessor(1);
+  BasicBlock *Done = Exit->getSuccessor(Exit->getSuccessor(0) == Latch);
   IRBuilder<> B(Preheader->getTerminator());
-  Value *Base = Plan.IV->getIncomingValueForBlock(Preheader);
-  Value *Limit = Plan.Limit;
+  const auto &Control = Plan.Control;
+  Value *Base = Control.IV->getIncomingValueForBlock(Preheader);
+  Value *Limit = Control.Limit;
+  if (ICmpInst *Guard = Plan.EntryGuard) {
+    BasicBlock *Entry = L.getParentLoop()->getLoopPreheader();
+    auto *OuterIV = cast<PHINode>(Base);
+    Value *Start = OuterIV->getIncomingValueForBlock(Entry);
+    IRBuilder<> AtGuard(Guard);
+    Value *Initial = AtGuard.CreateFreeze(Start, "batch.initial");
+    Value *End = AtGuard.CreateFreeze(Limit, "batch.end");
+    Guard->replaceUsesOfWith(Start, Initial);
+    Guard->replaceUsesOfWith(Limit, End);
+    OuterIV->setIncomingValueForBlock(Entry, Initial);
+    Limit = End;
+  }
   // Use a single choice on entry and at the dispatch even when speculative
   // hoisting has dropped noundef from the field load.
   if (!isGuaranteedNotToBeUndefOrPoison(Base)) {
     Base = B.CreateFreeze(Base, "batch.base");
-    Plan.IV->setIncomingValueForBlock(Preheader, Base);
+    Control.IV->setIncomingValueForBlock(Preheader, Base);
   }
   if (!isGuaranteedNotToBeUndefOrPoison(Limit))
     Limit = B.CreateFreeze(Limit, "batch.limit");
-  // The original signed update cannot wrap on a defined execution. The
-  // first iteration is unconditional, even if a field shrank since the poll.
-  // Compute the positive distance in unsigned arithmetic across the sign bit.
   Type *Ty = Base->getType();
-  Value *First = B.CreateAdd(Base, ConstantInt::get(Ty, 1));
-  Value *Stop = B.CreateBinaryIntrinsic(Intrinsic::smax, Limit, First);
-  Value *Count =
-      B.CreateBinaryIntrinsic(Intrinsic::umin, B.CreateSub(Stop, Base),
-                              ConstantInt::get(Ty, Plan.Trips));
+  bool Equality = Control.Predicate == ICmpInst::ICMP_NE;
+  Value *Stop = Limit;
+  if (!Equality) {
+    // The first iteration is unconditional, even if the bound shrank
+    // since the poll. A current-IV comparison counts continuations, while
+    // a next-IV comparison counts visits including the first one.
+    Value *First =
+        Control.TestsCurrent
+            ? Base
+            : B.CreateAdd(Base, ConstantInt::get(Ty, Plan.Increasing ? 1 : -1));
+    Stop = B.CreateBinaryIntrinsic(
+        Plan.Increasing ? Intrinsic::smax : Intrinsic::smin, Limit, First);
+  }
+  // A nonnegative distance between ordered endpoints fits the unsigned
+  // source width. Clamp before adding the extra current-IV visit.
+  Value *Distance =
+      Plan.Increasing ? B.CreateSub(Stop, Base) : B.CreateSub(Base, Stop);
+  Value *Count = B.CreateBinaryIntrinsic(
+      Intrinsic::umin, Distance,
+      ConstantInt::get(Ty, Plan.Trips - Control.TestsCurrent));
+  if (Control.TestsCurrent)
+    Count = B.CreateAdd(Count, ConstantInt::get(Ty, 1));
   // Keep the counter relative to the batch. Its range is independent of
   // the signed domain and width of the original induction variable.
   auto *Index = PHINode::Create(Ty, 2, "batch.index", L.getHeader()->begin());
   Index->addIncoming(ConstantInt::get(Ty, 0), Preheader);
+  if (Equality)
+    widenBatchAddresses(L, Index, B);
 
   // Only a full batch with more work takes the original poll edge. Keep
   // the natural exit's live-outs and the poll's deopt state distinct.
   BasicBlock *Dispatch = BasicBlock::Create(Latch->getContext(), "batch.exit",
                                             Latch->getParent(), Poll);
   B.SetInsertPoint(Dispatch);
-  auto *Route = B.CreateCondBr(B.CreateICmpSLT(Plan.Next, Limit), Poll, Done);
+  Value *Checked =
+      Control.TestsCurrent ? static_cast<Value *>(Control.IV) : Control.Next;
+  auto *Route = B.CreateCondBr(B.CreateICmp(Control.Predicate, Checked, Limit),
+                               Poll, Done);
   Done->replacePhiUsesWith(Body, Dispatch);
   Poll->replacePhiUsesWith(Latch, Dispatch);
   B.SetInsertPoint(Tick);
@@ -555,8 +729,7 @@ void foldBatchLimit(const BatchLimit &Plan) {
   // Preserve the probability of taking both original continuation edges.
   // A synthetic N:1 weight alone would make even one-trip loops look hot.
   uint64_t More, Finish;
-  if (!hasBranchWeightOrigin(*Exit) &&
-      extractBranchWeights(*Exit, More, Finish) && More <= UINT32_MAX &&
+  if (getNaturalWeights(*Exit, Latch, More, Finish) && More <= UINT32_MAX &&
       Finish <= UINT32_MAX) {
     uint64_t Natural = Finish * Plan.Trips;
     uint64_t Weights[] = {More * (Plan.Trips - 1), More + Natural};
@@ -574,9 +747,10 @@ PreservedAnalyses FoldBatchLimits::run(Function &F,
                                        FunctionAnalysisManager &AM) {
   auto &LI = AM.getResult<LoopAnalysis>(F);
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+  auto &OldDT = AM.getResult<DominatorTreeAnalysis>(F);
   SmallVector<BatchLimit, 4> Plans;
   for (Loop *L : LI.getLoopsInPreorder())
-    if (auto Plan = matchBatchLimit(*L, SE))
+    if (auto Plan = matchBatchLimit(*L, SE, OldDT))
       Plans.push_back(*Plan);
   if (Plans.empty())
     return PreservedAnalyses::all();

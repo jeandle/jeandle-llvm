@@ -25,6 +25,8 @@
 ; CHECK: missing_length: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (access-range-unknown)
 ; CHECK: frontend_address: loop loop: structural=Pass (single-latch-affine), elimination=Pass (current-access-proofs)
 
+; CHECK: widened_index: loop loop: structural=Pass (single-latch-affine), elimination=Pass (current-access-proofs)
+; CHECK: widened_bad: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (access-range-unknown)
 ; CHECK: lost_inventory: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (check-provenance-unknown)
 ; CHECK: wrong_receiver: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (access-range-unknown)
 ; CHECK: unproven_length: loop loop: structural=Pass (single-latch-affine), elimination=Unknown (access-range-unknown)
@@ -239,6 +241,44 @@ loop:
   store i32 1, ptr %p, !jeandle.array.access !3
   %next = add nuw i32 %i, 1
   %again = icmp ult i32 %next, %len
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void
+}
+define void @widened_index(ptr noundef nonnull %a) {
+entry:
+  %lp = getelementptr i8, ptr %a, i64 12
+  %data = getelementptr i8, ptr %a, i64 16
+  %len = load i32, ptr %lp, !jeandle.array.length !0, !noundef !1, !range !2
+  %base = getelementptr i8, ptr %a, i64 16
+  %wide = zext i32 %len to i64
+  %enter = icmp ult i32 0, %len
+  br i1 %enter, label %loop, label %exit
+loop:
+  %ix = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %p = getelementptr i32, ptr %base, i64 %ix
+  store i32 1, ptr %p, !jeandle.array.access !3
+  %next = add nuw i64 %ix, 1
+  %again = icmp ult i64 %next, %wide
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void
+}
+define void @widened_bad(ptr noundef nonnull %a) {
+entry:
+  %lp = getelementptr i8, ptr %a, i64 12
+  %data = getelementptr i8, ptr %a, i64 16
+  %len = load i32, ptr %lp, !jeandle.array.length !0, !noundef !1, !range !2
+  %base = getelementptr i8, ptr %a, i64 16
+  %wide = zext i32 %len to i64
+  %enter = icmp ult i32 0, %len
+  br i1 %enter, label %loop, label %exit
+loop:
+  %ix = phi i64 [ -1, %entry ], [ %next, %loop ]
+  %p = getelementptr i32, ptr %base, i64 %ix
+  store i32 1, ptr %p, !jeandle.array.access !3
+  %next = add nuw i64 %ix, 1
+  %again = icmp ult i64 %next, %wide
   br i1 %again, label %loop, label %exit
 exit:
   ret void

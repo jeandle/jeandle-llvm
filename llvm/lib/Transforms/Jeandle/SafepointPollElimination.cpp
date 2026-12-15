@@ -9,11 +9,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
+#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -425,9 +427,9 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
                                      ScalarEvolution &SE,
                                      SafepointPollEliminationMode Mode,
                                      bool DeferEmptyLoopDeletion,
-                                     jeandle::SafepointWorkBudget &Work) {
+                                     jeandle::SafepointWorkBudget &Work,
+                                     ArrayRef<Loop *> Loops) {
   jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
-  SmallVector<Loop *, 8> Loops(LI.getLoopsInPreorder());
   SmallPtrSet<Loop *, 8> DeferredEmptyLoops;
   if (DeferEmptyLoopDeletion) {
     for (Loop *L : Loops) {
@@ -510,12 +512,9 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
   auto &LI = AM.getResult<LoopAnalysis>(F);
   ReversePostOrderTraversal<const Function *> RPOT(&F);
   bool HasIrreducibleCFG = containsIrreducibleCFG<const BasicBlock *>(RPOT, LI);
-  if (HasIrreducibleCFG) {
-    LLVM_DEBUG(dbgs() << "poll-elimination<" << modeName(Mode)
-                      << ">: irreducible CFG in " << F.getName()
-                      << ", all polls preserved\n");
+  if (HasIrreducibleCFG &&
+      Mode == SafepointPollEliminationMode::LoopDeletionPrep)
     return PreservedAnalyses::all();
-  }
 
   jeandle::SafepointWorkBudget Work;
   if (Mode == SafepointPollEliminationMode::LoopDeletionPrep) {
@@ -553,11 +552,32 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
     PA.abandon<ScalarEvolutionAnalysis>();
     AM.invalidate(F, PA);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    Changed |= completeLoopPollDeletion(LI, DT, SE, Mode,
-                                        DeferEmptyLoopDeletion, Work);
+    auto Loops = LI.getLoopsInPreorder();
+    if (HasIrreducibleCFG) {
+      // A natural loop may contain an irreducible cycle, or supply its
+      // only poll. Optimize only entire, independently reducible SCCs.
+      auto &CI = AM.getResult<CycleAnalysis>(F);
+      SmallPtrSet<Loop *, 8> Independent;
+      for (Cycle *Top : CI.toplevel_cycles()) {
+        Loop *Root = LI.getLoopFor(Top->getHeader());
+        if (Root && Root->getHeader() == Top->getHeader() &&
+            Root->getNumBlocks() == Top->getNumBlocks() &&
+            llvm::all_of(depth_first(Top), [&](Cycle *C) {
+              return Work.spend() && C->isReducible();
+            }))
+          Independent.insert(Root);
+      }
+      llvm::erase_if(Loops, [&](Loop *L) {
+        return !Independent.contains(L->getOutermostLoop());
+      });
+    }
+    Changed |= completeLoopPollDeletion(
+        LI, DT, SE, Mode, DeferEmptyLoopDeletion && !HasIrreducibleCFG, Work,
+        Loops);
   }
 
-  Changed |= collapseRedundantPolls(
-      F, LI, DT, AM.getResult<TargetIRAnalysis>(F), NonLoopOnly, Work);
+  if (!HasIrreducibleCFG)
+    Changed |= collapseRedundantPolls(
+        F, LI, DT, AM.getResult<TargetIRAnalysis>(F), NonLoopOnly, Work);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

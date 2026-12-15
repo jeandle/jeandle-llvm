@@ -98,13 +98,13 @@ class SafepointLoopAnalysis {
   };
   DenseMap<Loop *, Coverage> CoverageCache;
   DenseMap<Loop *, bool> ShortLoopCache;
-  SmallPtrSet<Loop *, 4> BoundedLongLoops;
+  SmallPtrSet<Loop *, 4> LongNests;
   DenseMap<Loop *, bool> EmptyCache;
   DenseMap<Loop *, uint64_t> NestWorkCache;
   RequiredPolls PendingPolls;
   LazyValueInfo *LoweredLVI;
   bool batchBaseInRange(Value *Base, const ConstantRange &Allowed,
-                        Instruction *At);
+                        Instruction *At, unsigned Depth = 1);
   bool isNativeIntrinsicLoop(const Loop &L) const;
   uint64_t getBoundedNestWork(Loop &L);
   Coverage &getCoverage(Loop &L);

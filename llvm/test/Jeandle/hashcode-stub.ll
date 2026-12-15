@@ -61,6 +61,14 @@ define i32 @collision(ptr addrspace(1) %a, i32 %len, i32 %seed) {
   ret i32 %r
 }
 
+define i32 @bounded(ptr addrspace(1) %a, i32 %len, i32 %seed) {
+; CHECK-LABEL: define i32 @bounded(
+; CHECK: add i32 %seed, %n
+  %n = and i32 %len, 7
+  %r = call hotspotcc i32 @jeandle.vectorized_hashcode(ptr addrspace(1) %a, i32 0, i32 %n, i32 %seed, i32 8)
+  ret i32 %r
+}
+
 ; CHECK: declare hotspotcc i32 @jeandle_hashcode_byte(ptr addrspace(1) readonly captures(none), i32, i32, i32) #[[LEAF:[0-9]+]]
 ; CHECK: attributes #[[LEAF]] = { {{.*}}nounwind{{.*}}memory(argmem: read){{.*}}"gc-leaf-function"
 attributes #0 = { noinline optnone nounwind "gc-leaf-function" "lower-phase"="1" "jeandle.hashcode-stub.8"="jeandle_hashcode_byte" "jeandle.hashcode-stub.9"="incompatible" }
