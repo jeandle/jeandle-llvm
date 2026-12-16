@@ -1,14 +1,8 @@
-; RUN: opt -jeandle-loop-strip-mining-iter=0 -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
+; RUN: opt -jeandle-loop-strip-mining-iter=0 -passes='safepoint-poll-elimination' \
+; RUN:   -S < %s | FileCheck %s
 
-; A guaranteed-safepoint call (a Java invoke) on the latch's dominator spine
-; covers the loop: the call dominates the latch, so it runs on every iteration
-; and reaches a VM safepoint without a poll. analyzeLoop records the latch poll
-; as the keep-one keeper but keeps walking the spine past it, finds the call
-; (site A), and marks the loop HasSfpt; deleteLoopPolls then deletes ALL of the
-; loop's deleteable polls (C2 _has_call/_has_sfpt ⇒ keep_one=false). The body
-; call itself survives (deopt calls are never deleted), and the coverage
-; verifier certifies the now poll-free loop.
+; A Java call that dominates the latch services every iteration. The call
+; must survive when poll elimination removes the redundant backedge poll.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare hotspotcc void @java_method()

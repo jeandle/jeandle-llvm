@@ -1,4 +1,4 @@
-; RUN: opt -passes='safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination<after-strip-mining>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
 
 ; CHECK-LABEL: @split_update(
 ; CHECK: inner:

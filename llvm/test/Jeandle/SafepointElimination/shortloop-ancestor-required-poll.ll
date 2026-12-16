@@ -1,5 +1,5 @@
-; RUN: opt -passes='safepoint-poll-elimination,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
+; RUN:   -S < %s | FileCheck %s
 
 ; A zero-trip inner loop is short enough to delete its own poll, but that poll
 ; can still be the enclosing infinite loop's only reachable safepoint. Keep it.

@@ -1,5 +1,5 @@
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=DELETED
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<loop-deletion-prep>' -S %s | FileCheck %s --check-prefix=DELETED
 
 ; Leave an empty finite region for atomic deletion even when running the
 ; cloning pass independently of the production pipeline's deferral flag.

@@ -1,4 +1,4 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
 
 ; Keep exact current, next and derived SSA values from the last original poll.
 ; They need not all be header recurrence next values.

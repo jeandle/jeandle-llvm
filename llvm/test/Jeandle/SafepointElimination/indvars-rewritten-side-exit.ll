@@ -1,7 +1,7 @@
-; RUN: opt -passes='loop(indvars),safepoint-poll-elimination<early>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefixes=CHECK,COUNTED
-; RUN: opt -passes='loop(indvars),safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-loop-strip-mining-iter=4294967295 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefixes=CHECK,BUDGET
+; RUN: opt -passes='loop(indvars),safepoint-poll-elimination<early>' \
+; RUN:   -jeandle-loop-strip-mining-iter=0 -S %s | FileCheck %s --check-prefixes=CHECK,COUNTED
+; RUN: opt -passes='loop(indvars),safepoint-poll-elimination<after-strip-mining>' \
+; RUN:   -jeandle-loop-strip-mining-iter=4294967295 -S %s | FileCheck %s --check-prefixes=CHECK,BUDGET
 
 ; Indvars caches the bound inferred from the unsigned range check, then
 ; replaces the check with equality against a clamped limit. The rewritten

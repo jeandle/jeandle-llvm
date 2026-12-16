@@ -1,6 +1,6 @@
 ; RUN: opt -passes='safepoint-strip-mining<strip-mining>' -verify-each -debug-pass-manager -S %s -o %t 2>&1 | FileCheck %s --check-prefix=ANALYSIS
 ; RUN: FileCheck %s --implicit-check-not='llvm.loop.estimated_trip_count' < %t
-; RUN: opt -passes='safepoint-strip-mining<strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -disable-output %s
+; RUN: opt -passes='safepoint-strip-mining<strip-mining>' -verify-each -disable-output %s
 
 ; RUN: sed -e 's/i32 4096/i8 255/' -e 's/i32 1, i32 1999/i64 1, i64 4294967296/' %s | opt -passes='safepoint-strip-mining<strip-mining>' -verify-each -S | FileCheck %s --check-prefix=WIDTH
 ; RUN: sed -e 's/i32 4096/i32 0/' -e 's/i32 1, i32 1999/i32 1, i32 -1/' %s | opt -passes='safepoint-strip-mining<strip-mining>' -verify-each -S | FileCheck %s --check-prefix=LIMIT

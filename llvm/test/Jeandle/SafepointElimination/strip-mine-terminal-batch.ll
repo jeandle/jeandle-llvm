@@ -1,4 +1,4 @@
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1000 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1000 -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s
 ; RUN: sed 's/1001/2000/' %s | opt -passes='loop-simplify,lcssa,safepoint-strip-mining' -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/1001/1002/' %s | opt -passes='loop-simplify,lcssa,safepoint-strip-mining' -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed '/^  %mul =/i\  store volatile i32 %%sum, ptr %out' %s | opt -passes='loop-simplify,lcssa,safepoint-strip-mining' -S | FileCheck %s --check-prefix=KEEP

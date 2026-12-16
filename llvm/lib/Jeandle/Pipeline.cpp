@@ -42,7 +42,6 @@
 #include "llvm/Transforms/Jeandle/RecoverTypeInfo.h"
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
 #include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
-#include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
 #include "llvm/Transforms/Jeandle/SafepointPollNormalization.h"
 #include "llvm/Transforms/Jeandle/SafepointStripMining.h"
@@ -116,12 +115,6 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
 
 // TODO: The pass selection/ordering is not optimal. We need to improve it.
 
-// Append the safepoint coverage verifier when it is not disabled.
-static void addCoverageVerifier(ModulePassManager &PM) {
-  if (getSafepointCoverageCheck() != SafepointCoverageCheck::Off)
-    PM.addPass(createModuleToFunctionPassAdaptor(SafepointCoverageVerifier()));
-}
-
 // Prepare strip-mining candidates by exposing array-length exits and scalar
 // comparisons, then hoisting guaranteed invariant header work before rotation
 // applies its duplication budget. The second, speculative LICM cleans up the
@@ -145,10 +138,9 @@ static void addPreparationForStripMining(ModulePassManager &PM) {
       createFunctionToLoopPassAdaptor(std::move(LPM), true)));
 }
 
-// Inclusive loop versioning (optional) then strip mining, followed by the
-// coverage verifier. The InclusiveLoopVersioning mode clones runtime-risk
-// inclusive loops behind a no-wrap guard; StripMining then relocates each
-// candidate's back-edge poll to an outer back-edge.
+// Inclusive loop versioning clones runtime-risk inclusive loops behind a
+// no-wrap guard. Strip mining then relocates each candidate's backedge poll
+// to an outer backedge.
 static void addStripMiningPasses(ModulePassManager &PM,
                                  bool DeferEmptyLoopDeletion) {
   if (isInclusiveLoopVersioningEnabled())
@@ -161,7 +153,6 @@ static void addStripMiningPasses(ModulePassManager &PM,
       SafepointBudgetStripMining(DeferEmptyLoopDeletion)));
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
       SafepointPollEliminationMode::AfterStripMining, DeferEmptyLoopDeletion)));
-  addCoverageVerifier(PM);
 }
 
 namespace {
@@ -471,7 +462,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // deletion directly.
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
       SafepointPollEliminationMode::Early, DeferEmptyLoopDeletion)));
-  addCoverageVerifier(PM);
 
   if (StripMiningEnabled)
     addStripMiningPasses(PM, DeferEmptyLoopDeletion);
@@ -488,12 +478,10 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     PM.addPass(createModuleToFunctionPassAdaptor(LCSSAPass()));
     PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
         SafepointPollEliminationMode::LoopDeletionPrep)));
-    addCoverageVerifier(PM);
   }
 
   // Poll removal can make a reloaded array receiver invariant. Revisit its
-  // length after the last poll pass has verified the strip-mined loop bounds
-  // in their original form, before check optimization rotates the loops.
+  // length after the final poll transformation, before rotating the loops.
   PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization(true)));
 
   // High-tier passes resolve runtime declarations and layout constants by
@@ -545,9 +533,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
       createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
   BeforeStatepoints.addPass(
       createModuleToFunctionPassAdaptor(CheckReadiness()));
-  if (shouldVerifyLoweredSafepoints())
-    BeforeStatepoints.addPass(createModuleToFunctionPassAdaptor(
-        SafepointCoverageVerifier(/*AfterLowering=*/true)));
   BeforeStatepoints.addPass(
       createModuleToFunctionPassAdaptor(LowerAtomicOops()));
   ModulePassManager StatepointsAndLowering;

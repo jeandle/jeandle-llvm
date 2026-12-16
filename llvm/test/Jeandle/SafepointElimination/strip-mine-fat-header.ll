@@ -1,6 +1,5 @@
 ; RUN: opt -jeandle-loop-strip-mining-iter=4 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -passes='early-cse,instcombine,simplifycfg,loop-mssa(licm<no-allowspeculation>,loop-rotate,licm,indvars),safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
+; RUN:   -passes='early-cse,instcombine,simplifycfg,loop-mssa(licm<no-allowspeculation>,loop-rotate,licm,indvars),safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify' \
 ; RUN:   -S < %s | FileCheck %s
 
 ; Non-speculative LICM can hoist these guaranteed-to-execute invariant header

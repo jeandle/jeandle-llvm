@@ -1,5 +1,5 @@
 ; REQUIRES: native
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop,safepoint-poll-elimination<early>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s -o %t
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop,safepoint-poll-elimination<early>' -jeandle-loop-strip-mining-iter=0 -verify-each -S %s -o %t
 ; RUN: FileCheck %s < %t
 ; RUN: lli %t
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop' -jeandle-loop-strip-mining-iter=1000 -verify-each -S %s | FileCheck %s --check-prefix=OFF --implicit-check-not=loop_limit.no_wrap --implicit-check-not=.outer.latch

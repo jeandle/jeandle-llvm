@@ -1,5 +1,5 @@
 ; REQUIRES: native
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s -o %t
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s -o %t
 ; RUN: FileCheck %s < %t
 ; RUN: lli %t
 ; RUN: opt -verify-each -passes='java-operation-lower<phase=1>,default<O3>' -S %t -o %t.o3

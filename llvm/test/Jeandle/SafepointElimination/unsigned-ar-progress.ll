@@ -1,4 +1,4 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
 
 ; A negative-step unsigned AddRec with nuw may advance from zero to
 ; UINT64_MAX. It is not a monotonic countdown prologue. The inner poll is

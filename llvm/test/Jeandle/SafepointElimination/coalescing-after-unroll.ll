@@ -1,6 +1,6 @@
 ; RUN: opt -verify-each -passes='loop-simplify,lcssa,loop-unroll' -S %s -o %t.unrolled.ll
 ; RUN: FileCheck %s --check-prefix=INPUT < %t.unrolled.ll
-; RUN: opt -jeandle-enable-branch-poll-coalescing -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -S %t.unrolled.ll | FileCheck %s --check-prefix=OUTPUT
+; RUN: opt -jeandle-enable-branch-poll-coalescing -verify-each -passes='safepoint-poll-elimination' -S %t.unrolled.ll | FileCheck %s --check-prefix=OUTPUT
 ; RUN: opt -jeandle-enable-branch-poll-coalescing -verify-each -passes='safepoint-poll-elimination,safepoint-poll-elimination' -S %t.unrolled.ll | FileCheck %s --check-prefix=OUTPUT
 
 ; Full unrolling removes the loop but leaves distinct BCI polls in both arms

@@ -34,7 +34,6 @@ add_llvm_component_library(LLVMJeandleTransforms
   RecoverTypeInfo.cpp
   ProfileDevirtualization.cpp
   RepeatedConstantFolding.cpp
-  SafepointCoverageVerifier.cpp
   SafepointPollElimination.cpp
   SafepointPollNormalization.cpp
   SafepointStripMining.cpp

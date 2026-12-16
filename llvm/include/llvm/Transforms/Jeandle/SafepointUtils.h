@@ -20,12 +20,10 @@
 
 namespace llvm {
 
-class Function;
 class BasicBlock;
 class Instruction;
 class CallInst;
 class ConstantRange;
-class LoadInst;
 class Loop;
 class LoopInfo;
 class MemorySSA;
@@ -35,13 +33,10 @@ class SCEVAddRecExpr;
 class ScalarEvolution;
 class Value;
 class DominatorTree;
-class LazyValueInfo;
 
 namespace jeandle {
 
 bool isSafepointPoll(const Instruction &I);
-// Return the poll-word load only when the armed edge services requests.
-const LoadInst *getLoweredSafepointPoll(const BasicBlock &BB);
 bool isSafepoint(const Instruction &I);
 bool isGuaranteedSafepointCall(const Instruction &I);
 
@@ -54,9 +49,6 @@ uint64_t getLongCountedLoopIterations(const APInt &Step);
 bool isSafepointEliminationEnabled();
 bool isStripMiningEnabled();
 bool isInclusiveLoopVersioningEnabled();
-
-bool backedgeCountProvablyLessThan(Loop &L, uint64_t ExclusiveLimit,
-                                   ScalarEvolution &SE);
 
 bool loopWithinPollBudget(Loop &L, ScalarEvolution &SE);
 
@@ -98,14 +90,15 @@ class SafepointLoopAnalysis {
   };
   DenseMap<Loop *, Coverage> CoverageCache;
   DenseMap<Loop *, bool> ShortLoopCache;
-  SmallPtrSet<Loop *, 4> LongNests;
+  SmallPtrSet<Loop *, 4> BoundedLongLoops;
   DenseMap<Loop *, bool> EmptyCache;
   DenseMap<Loop *, uint64_t> NestWorkCache;
   RequiredPolls PendingPolls;
-  LazyValueInfo *LoweredLVI;
-  bool batchBaseInRange(Value *Base, const ConstantRange &Allowed,
-                        Instruction *At, unsigned Depth = 1);
-  bool isNativeIntrinsicLoop(const Loop &L) const;
+  bool batchBaseInRange(Value *Base, const ConstantRange &Allowed);
+  bool excludesBatchValue(Value *Base, const APInt &Bad);
+  // A post-tested batch must advance by at least one and at most Budget.
+  bool hasBoundedPostTestedLimit(Value *Base, Value *End, uint64_t Budget);
+  bool hasBoundedBatchTripCount(Loop &L, uint64_t TripLimit);
   uint64_t getBoundedNestWork(Loop &L);
   Coverage &getCoverage(Loop &L);
 
@@ -115,23 +108,12 @@ public:
   ScalarEvolution &SE;
   SafepointWorkBudget &Work;
   SafepointLoopAnalysis(LoopInfo &LI, DominatorTree &DT, ScalarEvolution &SE,
-                        SafepointWorkBudget &Work,
-                        LazyValueInfo *LoweredLVI = nullptr)
-      : LoweredLVI(LoweredLVI), LI(LI), DT(DT), SE(SE), Work(Work) {}
+                        SafepointWorkBudget &Work)
+      : LI(LI), DT(DT), SE(SE), Work(Work) {}
   bool checkLoop(Loop &L);
   bool hasCoverage(Loop &L, bool CallsOnly = false);
   // Numerical exemptions and all-path coverage use the current loop shape.
   bool isExempt(Loop &L);
-  bool excludesBatchValue(Value *Base, const APInt &Bad, Instruction *At);
-  // A post-tested batch must advance by at least one and at most Budget.
-  bool hasBoundedPostTestedLimit(Value *Base, Value *End, Instruction *At,
-                                 uint64_t Budget);
-  bool hasBoundedBatchTripCount(Loop &L, uint64_t TripLimit);
-  // Recover the signed batch base when all prologue paths advance from it.
-  Value *getWidenedBatchBase(PHINode &Start);
-  // After lowering, native scans do not add a Java nesting level.
-  bool isInnermostJavaLoop(Loop &L) const;
-  const char *getCountedSourceTag(Loop &L) const;
   bool hasIndependentCoverage(Loop &L, const RequiredPolls &Excluded);
   // Ancestor proofs must not depend on a poll another plan will move.
   void excludePlannedPolls(Loop &L);
@@ -173,9 +155,6 @@ bool isMarkedStripMinedInner(Loop &L);
 // The configured interval or, in long counted mode, this inner loop's limit.
 // Zero means the loop has no applicable batch bound.
 uint64_t getBatchTripCountLimit(Loop &L);
-
-// A count or base used by separate tests must not vary between uses.
-bool hasStableBatchBase(Value *Base, SafepointWorkBudget &Work);
 
 constexpr unsigned StripMineStrideOverflowWidenBits = 64;
 

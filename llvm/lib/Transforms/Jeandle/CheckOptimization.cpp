@@ -113,9 +113,9 @@ bool jeandle::CheckGrowthBudget::fits(uint64_t AddedIR, uint64_t AddedState) {
 }
 
 // Predication can leave behind an assume of the last lane's bounds check.
-// After the IR optimizations and coverage verification have consumed it,
-// keeping that use makes loop strength reduction bias the IV towards the
-// last lane and compute a separate exit expression on every iteration.
+// Once IR optimizations finish, keeping that use makes loop strength
+// reduction bias the IV towards the last lane and compute a separate
+// exit expression on every iteration.
 PreservedAnalyses DropLoweredRangeAssumes::run(Module &M,
                                                ModuleAnalysisManager &AM) {
   auto *Assume = Intrinsic::getDeclarationIfExists(&M, Intrinsic::assume);
@@ -352,14 +352,20 @@ PreservedAnalyses CheckLoopUnrollPolicy::run(Function &F,
       break;
     if (!L->isInnermost() || !L->getLoopLatch())
       continue;
+    // A long batch can include both full chunks and a short tail. Leave
+    // its unroll factor to LLVM even when the mean trip count is small.
     MDNode *ID = L->getLoopID();
     if (ID && any_of(drop_begin(ID->operands()), [](const MDOperand &Op) {
           auto *Node = dyn_cast_or_null<MDNode>(Op);
           auto *Name = Node && Node->getNumOperands()
                            ? dyn_cast<MDString>(Node->getOperand(0))
                            : nullptr;
-          return Name && (Name->getString().starts_with("llvm.loop.unroll.") ||
-                          Name->getString() == "llvm.loop.disable_nonforced");
+          if (!Name)
+            return false;
+          StringRef Kind = Name->getString();
+          return Kind == jeandle::Metadata::LongCountedInner ||
+                 Kind.starts_with("llvm.loop.unroll.") ||
+                 Kind == "llvm.loop.disable_nonforced";
         }))
       continue;
     auto Trips = getLoopEstimatedTripCount(L);

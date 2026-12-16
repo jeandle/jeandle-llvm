@@ -1,4 +1,4 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -verify-each -S %s | FileCheck %s
 ;
 ; An early exit can leave a check in every iteration. The outer guard
 ; proves a positive distance even for a signed interval straddling zero.

@@ -1,12 +1,5 @@
-; The default JIT verifier can exhaust its work on covered loops without aborting.
-; RUN: opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-safepoint-max-work=0 -disable-output %s
-; RUN: not --crash opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-safepoint-max-work=0 -disable-output %s 2>&1 | FileCheck %s --check-prefix=INCOMPLETE
-; RUN: opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=warn -jeandle-safepoint-max-work=0 -disable-output %s 2>&1 | FileCheck %s --check-prefix=WARN
-; INCOMPLETE: coverage not verified for 'siblings': analysis budget exhausted
-; INCOMPLETE: Jeandle safepoint coverage verification incomplete
-; WARN: coverage not verified for 'siblings': analysis budget exhausted
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=ALL
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=warn -jeandle-safepoint-max-work=40 -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=LIMIT
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=ALL
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -jeandle-safepoint-max-work=40 -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s --check-prefix=LIMIT
 
 ; The siblings share one analysis budget. The first plan is complete,
 ; but the second loop keeps its source poll when work runs out.

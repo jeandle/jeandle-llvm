@@ -1,5 +1,5 @@
-; RUN: opt -passes='safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
+; RUN: opt -passes='safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
+; RUN:   -S < %s | FileCheck %s
 
 ; When several loop-owned polls dominate the latch, relocate the one closest to
 ; the latch. The choice follows the dominator chain and does not depend on

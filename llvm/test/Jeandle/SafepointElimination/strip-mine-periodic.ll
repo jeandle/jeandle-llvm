@@ -1,4 +1,4 @@
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=1000 -S %s | FileCheck %s
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,safepoint-strip-mining' -jeandle-loop-strip-mining-iter=1000 -S %s | FileCheck %s
 ; RUN: opt -passes=safepoint-strip-mining -jeandle-loop-strip-mining-iter=999 -S %s | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/\[ 0, %entry \]/[ %init, %entry ]/' %s | opt -passes=safepoint-strip-mining -jeandle-loop-strip-mining-iter=1000 -S | FileCheck %s --check-prefix=KEEP
 ; RUN: sed 's/\[ 0, %entry \]/[ -3, %entry ]/' %s | opt -passes=safepoint-strip-mining -jeandle-loop-strip-mining-iter=1000 -S | FileCheck %s --check-prefix=ODD

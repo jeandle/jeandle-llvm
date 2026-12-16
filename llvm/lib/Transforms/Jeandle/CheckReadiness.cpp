@@ -25,6 +25,7 @@
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
@@ -73,6 +74,76 @@ bool unmodeledMemoryIntrinsic(Instruction &I) {
   auto *II = dyn_cast<IntrinsicInst>(&I);
   return II && II->mayReadOrWriteMemory() &&
          !II->onlyAccessesInaccessibleMemory();
+}
+
+struct PollTest {
+  const LoadInst *Word = nullptr;
+  bool Serviced = false;
+};
+
+PollTest matchPollBranch(const BasicBlock &BB, const BranchInst *Br) {
+  using namespace PatternMatch;
+  if (!Br || !Br->isConditional())
+    return {};
+  Value *Bits = Br->getCondition();
+  ConstantInt *Mask = nullptr;
+  unsigned Slow = 0;
+  if (auto *Cmp = dyn_cast<ICmpInst>(Bits)) {
+    if (!Cmp->isEquality() || !match(Cmp->getOperand(1), m_Zero()) ||
+        !match(Cmp->getOperand(0), m_And(m_Value(Bits), m_ConstantInt(Mask))))
+      return {};
+    Slow = Cmp->getPredicate() == ICmpInst::ICMP_EQ;
+  } else if (!match(Bits, m_Trunc(m_Value(Bits)))) {
+    return {};
+  }
+  auto *Load = dyn_cast<LoadInst>(Bits);
+  if (!Load || Load->getParent() != &BB || !Load->isVolatile() ||
+      Load->getPointerAddressSpace() != jeandle::TLSAddrSpace ||
+      !Load->getType()->isIntegerTy(
+          Load->getDataLayout().getPointerSizeInBits()))
+    return {};
+
+  // Only a TLS test leading to a handler identifies a candidate poll word.
+  // HotSpot services requests when the low bit is set.
+  PollTest Test;
+  for (unsigned Edge : {Slow, 1 - Slow}) {
+    for (const Instruction &I : *Br->getSuccessor(Edge)) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || !CB->getCalledFunction() ||
+          CB->getCalledFunction()->getName() != "safepoint_handler")
+        continue;
+      Test.Word = Load;
+      if (Edge == Slow && (!Mask || Mask->isOne()) &&
+          jeandle::isGuaranteedSafepointCall(I))
+        return {Load, true};
+    }
+  }
+  return Test;
+}
+
+const LoadInst *loweredPoll(const BasicBlock &BB, unsigned &UnknownPollWords) {
+  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+  if (!Br || !Br->isConditional())
+    return nullptr;
+  if (PollTest Test = matchPollBranch(BB, Br); Test.Word) {
+    UnknownPollWords += !Test.Serviced;
+    return Test.Serviced ? Test.Word : nullptr;
+  }
+
+  // A backedge and a return may test the same load in different blocks to
+  // preserve separate deopt states. Both arms must service that very load.
+  auto MatchArm = [&](const BasicBlock *Arm) -> PollTest {
+    if (Arm->getSinglePredecessor() != &BB || Arm->size() != 1)
+      return {};
+    return matchPollBranch(BB, dyn_cast<BranchInst>(Arm->getTerminator()));
+  };
+  PollTest Left = MatchArm(Br->getSuccessor(0));
+  PollTest Right = MatchArm(Br->getSuccessor(1));
+  if (Left.Serviced && Right.Serviced && Left.Word == Right.Word)
+    return Left.Word;
+  UnknownPollWords += Left.Word != nullptr;
+  UnknownPollWords += Right.Word && Right.Word != Left.Word;
+  return nullptr;
 }
 
 bool isAtomic(Instruction &I) {
@@ -598,14 +669,11 @@ PreservedAnalyses CheckReadiness::run(Function &F,
     unsigned Polls = 0, Atomics = 0, Barriers = 0;
     unsigned NestedPolls = 0, UnknownPollWords = 0;
     for (BasicBlock *BB : L->blocks()) {
-      const LoadInst *Lowered = jeandle::getLoweredSafepointPoll(*BB);
+      const LoadInst *Lowered = loweredPoll(*BB, UnknownPollWords);
       for (Instruction &I : *BB) {
         if (&I == Lowered || jeandle::isSafepointPoll(I)) {
           ++Polls;
           NestedPolls += LI.getLoopFor(BB) != L;
-        } else if (isa<LoadInst>(I) &&
-                   I.getMetadata(jeandle::Metadata::PollWord)) {
-          ++UnknownPollWords;
         }
         Atomics += isAtomic(I);
         Barriers += isa<FenceInst>(I) ||

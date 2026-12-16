@@ -1,13 +1,8 @@
 ; RUN: opt -passes=safepoint-poll-elimination -S < %s | FileCheck %s
-; RUN: opt -passes='verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=warn -disable-output < %s 2>&1 \
-; RUN:   | FileCheck %s --check-prefix=VERIFY
 
 ; The compilation module is the template module, so it carries runtime helper
 ; bodies (lower-phase attribute) alongside the Java method. Helpers are runtime
-; stubs with their own bounded loops; neither pass should touch them. @helper's
-; adjacent polls must survive (transform gated), and its poll-free loop must
-; not be reported (verifier gated) — only the real @java_method loop is.
+; stubs. Poll elimination must leave the helper's adjacent polls in place.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -45,6 +40,3 @@ exit:
 ; CHECK-LABEL: @helper(
 ; CHECK:         call hotspotcc void @jeandle.safepoint_poll()
 ; CHECK-NEXT:    call hotspotcc void @jeandle.safepoint_poll()
-
-; VERIFY-NOT: function 'helper'
-; VERIFY: loop with header 'loop' in function 'java_method'

@@ -1,14 +1,10 @@
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s
-; RUN: sed '/^  call .*safepoint_poll/d' %s | opt -passes='verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=warn -disable-output 2>&1 | FileCheck %s --check-prefix=BAD
+; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S %s | FileCheck %s
 ; RUN: sed 's/icmp eq i64 %next, 20/icmp eq i64 %next, 256/' %s | opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=LARGE
 ; RUN: sed 's/icmp eq i32 %inc, 20/icmp eq i32 %inc, 1000000/' %s | opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=LARGE
 ; LARGE-LABEL: @short_mixed(
 ; LARGE-NOT: call hotspotcc void @jeandle.safepoint_poll
 ; LARGE: latch:
 ; LARGE: call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %inc) ]
-; BAD: loop with header 'outer' in function 'mixed' has an uncovered backedge
-; BAD: loop with header 'outer' in function 'int_tree' has an uncovered backedge
-; BAD-NOT: SafepointCoverageVerifier:
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

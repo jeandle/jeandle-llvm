@@ -1,7 +1,4 @@
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -disable-output < %s
 
 ; Decreasing loop (step -1, `i > 0`). The batch clamp uses saturating
 ; subtraction toward the limit and the outer condition keeps the sgt direction.

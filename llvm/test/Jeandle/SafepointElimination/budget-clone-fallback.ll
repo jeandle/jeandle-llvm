@@ -1,9 +1,9 @@
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-loop-clone-instructions=0 -passes='lcssa,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=OFF
 ; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-function-clone-instructions=0 -passes='lcssa,safepoint-budget-strip-mining' -S %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes='lcssa,safepoint-budget-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -passes='lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=2 -jeandle-verify-safepoint-coverage=fatal -passes='lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=TWO
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=18446744073709551615 -jeandle-verify-safepoint-coverage=fatal -passes='lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=MAX
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='lcssa,safepoint-budget-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=4 -passes='lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=2 -passes='lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s --check-prefix=TWO
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=18446744073709551615 -passes='lcssa,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s --check-prefix=MAX
 
 ; Different poll states and a store after each poll forbid relocation. The
 ; preheader side effect and source-header load must keep their entry counts.

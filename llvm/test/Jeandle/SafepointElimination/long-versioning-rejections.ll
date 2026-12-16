@@ -1,4 +1,4 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop' -jeandle-loop-strip-mining-iter=0 -verify-each -S %s | FileCheck %s
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

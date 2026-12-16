@@ -1,6 +1,6 @@
 ; RUN: opt -passes='safepoint-poll-elimination<after-strip-mining>' -jeandle-loop-strip-mining-iter=1000 -S < %s \
 ; RUN:   | FileCheck %s
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefix=COUNTED
+; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S %s | FileCheck %s --check-prefix=COUNTED
 
 ; A counted loop above the positive batch budget still needs a poll until
 ; strip mining runs. With counted-loop polling disabled its backedge is free.

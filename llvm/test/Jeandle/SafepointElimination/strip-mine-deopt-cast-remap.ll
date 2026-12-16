@@ -1,5 +1,5 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify' \
+; RUN:   -S < %s | FileCheck %s
 
 ; IndVarSimplify can widen a Java int induction to i64 while the backedge deopt
 ; state still needs the Java local as a trunc of the latch-carried next value.

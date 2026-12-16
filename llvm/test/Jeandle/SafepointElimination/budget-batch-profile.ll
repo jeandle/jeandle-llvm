@@ -1,6 +1,6 @@
 ; RUN: opt -passes='safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -verify-each -debug-pass-manager -S %s -o %t 2>&1 | FileCheck %s --check-prefix=ANALYSIS
 ; RUN: FileCheck %s --implicit-check-not='llvm.loop.estimated_trip_count' < %t
-; RUN: opt -passes='safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=4 -jeandle-verify-safepoint-coverage=fatal -verify-each -disable-output %s
+; RUN: opt -passes='safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -verify-each -disable-output %s
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

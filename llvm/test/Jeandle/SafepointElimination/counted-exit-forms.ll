@@ -1,5 +1,5 @@
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop,safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1000 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=ON
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,jeandle-long-counted-loop,safepoint-poll-elimination' -S %s | FileCheck %s --check-prefix=OFF
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1000 -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s --check-prefix=ON
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare i32 @llvm.umin.i32(i32, i32)

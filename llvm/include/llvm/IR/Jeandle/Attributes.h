@@ -54,9 +54,8 @@ public:
   /// fast path that may deopt but never actually polls / reaches a VM
   /// safepoint every invocation. Mirrors C2's
   /// AllocateNode::AbstractLockNode::UnlockNode::CallLeafNode overriding
-  /// `guaranteed_safepoint()` to false. The coverage logic (loop analyze,
-  /// adjacency collapse, the coverage verifier) must treat such a call as NOT
-  /// covering a loop, so its surrounding polls are not deleted as redundant.
+  /// `guaranteed_safepoint()` to false. Poll elimination must keep the
+  /// surrounding polls when this is the only call on a backedge path.
   static constexpr const char *NotGuaranteedSafepoint =
       "jeandle.not-guaranteed-safepoint";
 

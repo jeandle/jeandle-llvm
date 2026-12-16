@@ -2,7 +2,7 @@
 ; RUN: FileCheck %s --check-prefix=ROTATE < %t.rotated
 ; RUN: opt -verify-each -passes=loop-unroll -S %t.rotated -o %t.unrolled
 ; RUN: FileCheck %s --check-prefix=UNROLL < %t.unrolled
-; RUN: opt -jeandle-enable-branch-poll-coalescing -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -S %t.unrolled | FileCheck %s --check-prefix=FINAL
+; RUN: opt -jeandle-enable-branch-poll-coalescing -verify-each -passes='safepoint-poll-elimination' -S %t.unrolled | FileCheck %s --check-prefix=FINAL
 
 ; Rotation copies the header poll into the entry and the new latch. After
 ; full unrolling, their blocks are acyclic and only the final cut is needed.

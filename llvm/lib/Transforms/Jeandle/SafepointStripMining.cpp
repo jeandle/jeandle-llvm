@@ -46,7 +46,6 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
-#include "llvm/Transforms/Utils/UnrollLoop.h"
 
 using namespace llvm;
 
@@ -1901,25 +1900,8 @@ void applyStripMinePlan(StripMinePlan &Plan) {
   // only after validating the complete strip-mined structure.
   PollToMove->eraseFromParent();
 
-  if (!jeandle::isStripMiningEnabled()) {
+  if (!jeandle::isStripMiningEnabled())
     addStringMetadataToLoop(L, jeandle::Metadata::LongCountedInner, N);
-    // LLVM constructs a fresh loop ID for a runtime-unrolled remainder.
-    // Pass the bound only to that descendant, keeping any caller directives.
-    MDNode *LoopID = L->getLoopID();
-    LLVMContext &Ctx = F->getContext();
-    SmallVector<Metadata *, 4> Options{
-        MDString::get(Ctx, LLVMLoopUnrollFollowupRemainder)};
-    if (MDNode *Old = findOptionMDForLoop(L, LLVMLoopUnrollFollowupRemainder))
-      append_range(Options, drop_begin(Old->operands()));
-    else
-      Options.push_back(
-          MDNode::get(Ctx, MDString::get(Ctx, "llvm.loop.unroll.disable")));
-    Options.push_back(
-        findOptionMDForLoop(L, jeandle::Metadata::LongCountedInner));
-    L->setLoopID(makePostTransformationMetadata(
-        Ctx, LoopID, {LLVMLoopUnrollFollowupRemainder},
-        {MDNode::get(Ctx, Options)}));
-  }
 
   LLVM_DEBUG(dbgs() << "  strip-mine: wrapped loop " << Shape.Header->getName()
                     << " (N=" << N << ", inclusive=" << Shape.Inclusive

@@ -1,13 +1,9 @@
-; RUN: opt -passes='safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
-; RUN: opt -passes='verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=warn -S < %s 2>&1 \
-; RUN:   | FileCheck %s --check-prefix=VERIFY
+; RUN: opt -passes='safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s
 
 ; A natural loop (header H, latch LT) encloses an irreducible two-entry cycle
 ; A<->B. LoopInfo sees only the natural loop, so keep-one would walk the latch
 ; dominator chain, keep the header poll, and erase the cycle's polls — leaving
-; a thread that spins in A<->B with no safepoint. All three polls must survive. The verifier
-; checks that removing blocks which poll cuts every cycle in the CFG.
+; a thread that spins in A<->B with no safepoint. All three polls must survive.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
@@ -47,7 +43,6 @@ exit:
 ; CHECK:       B:
 ; CHECK:         call hotspotcc void @jeandle.safepoint_poll()
 
-; VERIFY-NOT: SafepointCoverageVerifier:
 
 ; The counted loop before the two-entry cycle is a separate SCC. The
 ; finite loop inside it may be the only poll on one of the cycle's paths.

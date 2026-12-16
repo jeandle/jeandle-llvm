@@ -1,5 +1,11 @@
 ; RUN: opt -S -passes='character-intrinsic-lowering,instcombine,simplifycfg' -verify-each %s | FileCheck %s
 
+; RUN: opt -S -passes=character-intrinsic-specialization -verify-each %s | FileCheck %s --check-prefix=EARLY
+; EARLY-LABEL: @native_word(
+; EARLY: load atomic i16
+; EARLY-LABEL: @dynamic_scan(
+; EARLY: call hotspotcc i32 @jeandle.count_positives
+
 target datalayout = "e-p:64:64-p1:64:64"
 @arrayOopDesc.base_offset_in_bytes.byte = constant i32 24
 @arrayOopDesc.base_offset_in_bytes.char = constant i32 32

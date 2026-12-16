@@ -29,7 +29,6 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
-#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -232,8 +231,7 @@ bool collapseRedundantPolls(Function &F, LoopInfo &LI, DominatorTree &DT,
 // poll belongs to exactly one loop, including polls selected by ancestors.
 static bool deleteLoopPolls(Loop &L, LoopInfo &LI,
                             const RequiredPolls &Retained,
-                            SafepointPollEliminationMode Mode,
-                            const char *SourceTag) {
+                            SafepointPollEliminationMode Mode) {
   bool Changed = false;
   [[maybe_unused]] unsigned Total = 0, Kept = 0;
   for (BasicBlock *BB : L.blocks()) {
@@ -252,8 +250,6 @@ static bool deleteLoopPolls(Loop &L, LoopInfo &LI,
       Changed = true;
     }
   }
-  if (Changed && !Kept && SourceTag)
-    addStringMetadataToLoop(&L, SourceTag, 1);
   LLVM_DEBUG(if (Total) dbgs()
              << "  poll-elimination<" << modeName(Mode) << "> loop "
              << L.getHeader()->getName() << ": retained-poll-cut (kept " << Kept
@@ -464,8 +460,7 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
   bool Changed = false;
   for (Loop *L : llvm::reverse(Loops)) {
     if (!DeferredEmptyLoops.contains(L))
-      Changed |=
-          deleteLoopPolls(*L, LI, Retained, Mode, A.getCountedSourceTag(*L));
+      Changed |= deleteLoopPolls(*L, LI, Retained, Mode);
   }
   return Changed;
 }

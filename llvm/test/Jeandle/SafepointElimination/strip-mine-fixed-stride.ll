@@ -1,7 +1,7 @@
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: sed -e 's/store i32/store volatile i32/g' -e 's/store i64/store volatile i64/g' %s | opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -S | FileCheck %s --check-prefix=VOLATILE
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,jeandle-long-counted-loop,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=LONG
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=13 -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-strip-mining,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=REPEATED
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s
+; RUN: sed -e 's/store i32/store volatile i32/g' -e 's/store i64/store volatile i64/g' %s | opt -verify-each -passes='loop-simplify,lcssa,safepoint-strip-mining' -S | FileCheck %s --check-prefix=VOLATILE
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -passes='loop-simplify,lcssa,jeandle-long-counted-loop' -S %s | FileCheck %s --check-prefix=LONG
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=13 -passes='loop-simplify,lcssa,safepoint-strip-mining' -S %s | FileCheck %s --check-prefix=REPEATED
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

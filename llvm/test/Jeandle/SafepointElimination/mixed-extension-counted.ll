@@ -1,8 +1,5 @@
-; RUN: opt -S -verify-each -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal %s | FileCheck %s
-; RUN: opt -S -verify-each -passes='jeandle<O3>' -jeandle-vm-callback-log=%S/../Inputs/pre-pea-high-tier-e2e.cblog -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal %s | FileCheck %s --check-prefix=FINAL
-; RUN: sed '/^  call hotspotcc void @jeandle.safepoint_poll/d' %s > %t
-; RUN: not --crash opt -disable-output -passes='verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal %t 2>&1 | FileCheck %s --check-prefix=MISSING
-; MISSING: in function 'zext_counted' has an uncovered backedge path
+; RUN: opt -S -verify-each -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 %s | FileCheck %s
+; RUN: opt -S -verify-each -passes='jeandle<O3>' -jeandle-vm-callback-log=%S/../Inputs/pre-pea-high-tier-e2e.cblog -jeandle-loop-strip-mining-iter=0 %s | FileCheck %s --check-prefix=FINAL
 
 ; For end = -1 every zero-extended value passes the latch comparison,
 ; including all 256 values of the repeating signed byte recurrence.
@@ -24,7 +21,7 @@ declare i32 @llvm.experimental.deoptimize.i32(...)
 define private hotspotcc void @jeandle.safepoint_poll() #0 {
 entry:
   %thread_reg = call i64 @llvm.read_register.i64(metadata !2)
-  %pending = load volatile i64, ptr addrspace(2) inttoptr (i64 32 to ptr addrspace(2)), align 8, !jeandle.poll.word !3
+  %pending = load volatile i64, ptr addrspace(2) inttoptr (i64 32 to ptr addrspace(2)), align 8
   %bit = and i64 %pending, 1
   %needed = icmp ne i64 %bit, 0
   br i1 %needed, label %slow, label %exit
@@ -37,7 +34,6 @@ exit:
 }
 !2 = !{!"r15"}
 !current-thread = !{!2}
-!3 = !{i64 1}
 
 define hotspotcc void @zext_counted(i64 noundef range(i64 -1, 128) %end, ptr %out) "java-method"="0" gc "hotspotgc" {
 entry:

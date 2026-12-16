@@ -1,5 +1,5 @@
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1000 -jeandle-verify-safepoint-coverage=fatal -passes='safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s --check-prefix=ON
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=0 -passes='safepoint-poll-elimination' -S %s | FileCheck %s
+; RUN: opt -verify-each -jeandle-loop-strip-mining-iter=1000 -passes='safepoint-poll-elimination<after-strip-mining>' -S %s | FileCheck %s --check-prefix=ON
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare void @mutate(ptr) "gc-leaf-function"

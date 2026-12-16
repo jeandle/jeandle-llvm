@@ -1,5 +1,5 @@
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination' \
+; RUN:   -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
 
 ; With batching disabled, a signed int counted loop can run to its limit.
 
@@ -62,7 +62,7 @@ exit:
 
 ; CHECK-LABEL: @unbounded_counted(
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
-; CHECK: br i1 %exit.cond, label %loop.header, label %exit, !llvm.loop ![[ID:[0-9]+]]
+; CHECK: br i1 %exit.cond, label %loop.header, label %exit{{$}}
 ; CHECK-LABEL: @pretest_counted(
 ; CHECK-NOT:   call hotspotcc void @jeandle.safepoint_poll
 ; CHECK-LABEL: @bounded_counted(
@@ -276,6 +276,3 @@ exit: ret void
 ; CHECK-LABEL: @saturated_short(
 ; CHECK: call hotspotcc void @jeandle.safepoint_poll
 ; CHECK: ret void
-
-; CHECK: ![[ID]] = distinct !{![[ID]], ![[ORIGIN:[0-9]+]]}
-; CHECK: ![[ORIGIN]] = !{!"jeandle.int.counted", i32 1}

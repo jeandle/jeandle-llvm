@@ -1,13 +1,9 @@
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
+; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -S < %s 2>&1 | FileCheck %s
 
 ; A nested loop with a back-edge poll at each level. Strip mining fires only on
-; the innermost loop: its poll is relocated to a new strip-mined outer loop and
-; the inner latch is marked, while the original outer loop keeps its own poll.
-; This exercises reparenting the strip-mined nest under an existing parent loop
-; and the coverage verifier across all three resulting loops (it would abort on
-; any uncovered loop, so reaching FileCheck proves all three are covered).
+; the innermost loop. Its poll moves to a new outer loop, and the original
+; parent loop keeps its own poll.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

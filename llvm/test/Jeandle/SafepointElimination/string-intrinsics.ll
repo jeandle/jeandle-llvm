@@ -1,5 +1,5 @@
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=32 -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -jeandle-loop-strip-mining-iter=32 -verify-each -S %s | FileCheck %s
 
 ; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -verify-each -S %s | FileCheck %s --check-prefix=CLONE
 

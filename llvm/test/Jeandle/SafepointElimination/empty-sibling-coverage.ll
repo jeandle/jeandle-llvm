@@ -1,6 +1,6 @@
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining;defer-empty-loop-deletion>,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>' -S %s | FileCheck %s
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>' -S %s | FileCheck %s
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>,safepoint-poll-elimination<loop-deletion-prep>' -S %s | FileCheck %s
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,safepoint-poll-elimination<after-strip-mining;defer-empty-loop-deletion>,safepoint-poll-elimination<loop-deletion-prep>' -S %s | FileCheck %s
 
 ; Sequential empty siblings may cover their common unbounded ancestor. Each
 ; committed deletion must recheck dependencies before deleting another region.

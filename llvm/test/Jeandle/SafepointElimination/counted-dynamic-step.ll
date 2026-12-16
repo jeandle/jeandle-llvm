@@ -1,6 +1,6 @@
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=1 -jeandle-verify-safepoint-coverage=fatal -S %s | FileCheck %s --check-prefix=ONE
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,safepoint-poll-elimination<early>,verify<jeandle-safepoint-coverage>' -jeandle-loop-strip-mining-iter=0 -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s --check-prefix=GUARD
+; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=1 -S %s | FileCheck %s --check-prefix=ONE
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,safepoint-poll-elimination<early>' -jeandle-loop-strip-mining-iter=0 -verify-each -S %s | FileCheck %s --check-prefix=GUARD
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

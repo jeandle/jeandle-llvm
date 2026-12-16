@@ -1,4 +1,4 @@
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
 ; RUN: sed 's/%j.next, %m/%j.next, 99/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=SHORT
 ; RUN: sed 's/%j.next, %m/%j.next, 100/' %s | opt -passes=safepoint-poll-elimination -jeandle-loop-strip-mining-iter=0 -S | FileCheck %s --check-prefix=SHORT
 

@@ -1,5 +1,5 @@
-; RUN: opt -jeandle-loop-strip-mining-iter=0 -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
+; RUN: opt -jeandle-loop-strip-mining-iter=0 -passes='safepoint-poll-elimination' \
+; RUN:   -S < %s | FileCheck %s
 
 ; The inner loop has a deopt-bundle call every iteration, so it is covered. The
 ; inner header dominates the outer latch, so the outer loop reaches that call

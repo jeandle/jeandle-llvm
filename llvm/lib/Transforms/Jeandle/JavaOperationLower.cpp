@@ -12,7 +12,6 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/InlineAdvisor.h"
-#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/ConstantRange.h"
@@ -21,16 +20,9 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
-#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
-#include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
-#include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
-#include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "llvm/Transforms/Utils/LoopUtils.h"
-#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
 
@@ -132,37 +124,9 @@ static void reportOopInlineFailure(Function &Caller, Function &Callee,
     Caller.getContext().emitError(Message);
 }
 
-// SimplifyCFG may merge an unmarked Java backedge with a native scan's
-// exit and leave the scan's loop ID on the caller after full unrolling.
-// Give Java latches their own nonempty ID before inlining. Preserve any
-// existing directives, even on loops with differently annotated latches.
-static bool preserveJavaLoopIDs(Function &F, LoopInfo &LI) {
-  LLVMContext &C = F.getContext();
-  auto *Java = MDNode::get(
-      C, {MDString::get(C, jeandle::Metadata::NativeIntrinsicLoop),
-          ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(C), 0))});
-  bool Changed = false;
-  for (Loop *L : LI.getLoopsInPreorder()) {
-    MDNode *ID = nullptr;
-    SmallVector<BasicBlock *, 4> Latches;
-    L->getLoopLatches(Latches);
-    for (BasicBlock *BB : Latches) {
-      Instruction *Br = BB->getTerminator();
-      MDNode *Old = Br->getMetadata(LLVMContext::MD_loop);
-      if (Old && Old->getNumOperands() > 1)
-        continue;
-      if (!ID)
-        ID = makePostTransformationMetadata(C, nullptr, {}, {Java});
-      Br->setMetadata(LLVMContext::MD_loop, ID);
-      Changed = true;
-    }
-  }
-  return Changed;
-}
-
 static bool
 runImpl(Module &M, int Phase, std::string *Diagnostic,
-        FunctionAnalysisManager *FAM,
+        FunctionAnalysisManager &FAM,
         function_ref<AAResults &(Function &)> GetAAR, ProfileSummaryInfo &PSI,
         function_ref<AssumptionCache &(Function &)> GetAssumptionCache) {
   bool Changed = false;
@@ -191,16 +155,10 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
       jeandle::emitMemoryBarrier(
           B, Kind.value_or(jeandle::MemoryBarrierKind::AllocationInit));
       CB->eraseFromParent();
-      if (FAM)
-        FAM->invalidate(*Caller, PreservedAnalyses::none());
+      FAM.invalidate(*Caller, PreservedAnalyses::none());
       Changed = true;
     }
     Calls.clear();
-
-    if (FAM && jeandle::shouldVerifyLoweredSafepoints())
-      for (Function &F : M)
-        if (jeandle::isRootJavaMethodFunction(F))
-          Changed |= preserveJavaLoopIDs(F, FAM->getResult<LoopAnalysis>(F));
   }
 
   auto shouldInline = [Phase](const Function &F) -> bool {
@@ -249,28 +207,12 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
              "JavaOp definition must be viable for inlining");
     }
 
-    // Leaf JavaOps can introduce native loops after Java backedge polls have
-    // been processed. The verifier proves their trip bounds after inlining,
-    // where the maximum intrinsic input length is visible.
-    if (Phase == 1 && FAM && jeandle::shouldVerifyLoweredSafepoints() &&
-        !jeandle::isStripMiningEnabled() &&
-        F.hasFnAttribute("gc-leaf-function")) {
-      for (Loop *L : FAM->getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
-        if (L->isInnermost() &&
-            !getIntLoopAttribute(L, jeandle::Metadata::LeafIntrinsicLoop)) {
-          addStringMetadataToLoop(L, jeandle::Metadata::LeafIntrinsicLoop, 1);
-          Changed = true;
-        }
-      }
-    }
-
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();
       if (Phase == 1 && F.getName() == "jeandle.vectorized_hashcode" &&
           lowerHashCodeToStub(*CB, Calls.size() == 1)) {
         Changed = true;
-        if (FAM)
-          FAM->invalidate(*Caller, PreservedAnalyses::none());
+        FAM.invalidate(*Caller, PreservedAnalyses::none());
         continue;
       }
       InlineFunctionInfo IFI(GetAssumptionCache, &PSI, nullptr, nullptr);
@@ -287,9 +229,7 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
       }
 
       Changed = true;
-
-      if (FAM)
-        FAM->invalidate(*Caller, PreservedAnalyses::none());
+      FAM.invalidate(*Caller, PreservedAnalyses::none());
     }
   }
   return Changed;
@@ -311,7 +251,7 @@ PreservedAnalyses JavaOperationLower::run(Module &M,
   };
   auto &PSI = MAM.getResult<ProfileSummaryAnalysis>(M);
 
-  if (!runImpl(M, Phase, Diagnostic, &FAM, GetAAR, PSI, GetAssumptionCache))
+  if (!runImpl(M, Phase, Diagnostic, FAM, GetAAR, PSI, GetAssumptionCache))
     return PreservedAnalyses::all();
 
   PreservedAnalyses PA;

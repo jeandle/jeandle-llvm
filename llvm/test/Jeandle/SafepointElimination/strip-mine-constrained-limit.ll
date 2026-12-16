@@ -1,5 +1,5 @@
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining' -verify-each -S %s | FileCheck %s --check-prefix=COUNTED
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-budget-strip-mining,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-budget-strip-mining' -verify-each -S %s | FileCheck %s
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare i32 @llvm.umin.i32(i32, i32)

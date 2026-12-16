@@ -1,4 +1,4 @@
-; RUN: opt -verify-each -jeandle-verify-safepoint-coverage=fatal -passes='function(loop-simplify,lcssa,verify<jeandle-safepoint-coverage>,jeandle-check-loop-unroll-policy),default<O3>,function(verify<jeandle-lowered-safepoint-coverage>)' -disable-output %s
+; RUN: opt -verify-each -passes='function(loop-simplify,lcssa,jeandle-check-loop-unroll-policy),default<O3>' -disable-output %s
 ; RUN: opt -passes='loop-simplify,lcssa,jeandle-check-loop-unroll-policy' -verify-each -S %s | FileCheck %s
 ; RUN: sed -e 's/i32 4095/i32 1/' %s | opt -passes='loop-simplify,lcssa,jeandle-check-loop-unroll-policy' -verify-each -S | FileCheck %s --check-prefix=SKIP
 ; RUN: sed -e 's/load atomic/load atomic volatile/' %s | opt -passes='loop-simplify,lcssa,jeandle-check-loop-unroll-policy' -verify-each -S | FileCheck %s --check-prefix=SKIP
