@@ -38,6 +38,7 @@
 #include "llvm/Analysis/DemandedBits.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/IVDescriptors.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopAccessAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -1417,6 +1418,8 @@ convertTo(Instruction *I, const InstructionsState &S) {
 
 } // end anonymous namespace
 
+static bool isSimple(Instruction *I);
+
 static InstructionsState getSameOpcode(ArrayRef<Value *> VL,
                                        const TargetLibraryInfo &TLI);
 
@@ -1619,7 +1622,7 @@ static InstructionsState getSameOpcode(ArrayRef<Value *> VL,
           return InstructionsState::invalid();
       } else if (auto *LI = dyn_cast<LoadInst>(I)) {
         auto *BaseLI = cast<LoadInst>(MainOp);
-        if (!LI->isSimple() || !BaseLI->isSimple())
+        if (!isSimple(LI) || !isSimple(BaseLI))
           return InstructionsState::invalid();
       } else if (auto *Call = dyn_cast<CallInst>(I)) {
         auto *CallBase = cast<CallInst>(MainOp);
@@ -1716,12 +1719,13 @@ static MemoryLocation getLocation(Instruction *I) {
   return MemoryLocation();
 }
 
-/// \returns True if the instruction is not a volatile or atomic load/store.
+/// \returns True if the instruction permits vectorization of its memory
+/// accesses.
 static bool isSimple(Instruction *I) {
   if (LoadInst *LI = dyn_cast<LoadInst>(I))
-    return LI->isSimple();
+    return jeandle::isSimpleForVectorization(LI);
   if (StoreInst *SI = dyn_cast<StoreInst>(I))
-    return SI->isSimple();
+    return jeandle::isSimpleForVectorization(SI);
   if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(I))
     return !MI->isVolatile();
   return true;
@@ -2473,8 +2477,8 @@ public:
       auto *LI1 = dyn_cast<LoadInst>(V1);
       auto *LI2 = dyn_cast<LoadInst>(V2);
       if (LI1 && LI2) {
-        if (LI1->getParent() != LI2->getParent() || !LI1->isSimple() ||
-            !LI2->isSimple())
+        if (LI1->getParent() != LI2->getParent() || !isSimple(LI1) ||
+            !isSimple(LI2))
           return CheckSameEntryOrFail();
 
         std::optional<int64_t> Dist = getPointersDiff(
@@ -7140,15 +7144,14 @@ BoUpSLP::LoadsState BoUpSLP::canVectorizeLoads(
   if (DL->getTypeSizeInBits(ScalarTy) != DL->getTypeAllocSizeInBits(ScalarTy))
     return LoadsState::Gather;
 
-  // Make sure all loads in the bundle are simple - we can't vectorize
-  // atomic or volatile loads.
+  // Check the ordering of all loads in the bundle.
   PointerOps.clear();
   const size_t Sz = VL.size();
   PointerOps.resize(Sz);
   auto *POIter = PointerOps.begin();
   for (Value *V : VL) {
     auto *L = dyn_cast<LoadInst>(V);
-    if (!L || !L->isSimple())
+    if (!L || !isSimple(L))
       return LoadsState::Gather;
     *POIter = L->getPointerOperand();
     ++POIter;
@@ -7552,7 +7555,7 @@ BoUpSLP::findPartiallyOrderedLoads(const BoUpSLP::TreeEntry &TE) {
   BBs.reserve(TE.Scalars.size());
   for (Value *V : TE.Scalars) {
     auto *L = dyn_cast<LoadInst>(V);
-    if (!L || !L->isSimple())
+    if (!L || !isSimple(L))
       return std::nullopt;
     Ptrs.push_back(L->getPointerOperand());
     BBs.push_back(L->getParent());
@@ -9054,7 +9057,7 @@ BoUpSLP::collectUserStores(const BoUpSLP::TreeEntry *TE) const {
       auto *SI = dyn_cast<StoreInst>(U);
       // Test whether we can handle the store. V might be a global, which could
       // be used in a different function.
-      if (SI == nullptr || !SI->isSimple() || SI->getFunction() != F ||
+      if (SI == nullptr || !isSimple(SI) || SI->getFunction() != F ||
           !isValidElementType(SI->getValueOperand()->getType()))
         continue;
       // Skip entry if already
@@ -9218,7 +9221,7 @@ static void gatherPossiblyVectorizableLoads(
     auto *LI = dyn_cast<LoadInst>(V);
     if (!LI)
       continue;
-    if (R.isDeleted(LI) || R.isVectorized(LI) || !LI->isSimple())
+    if (R.isDeleted(LI) || R.isVectorized(LI) || !isSimple(LI))
       continue;
     bool IsFound = false;
     for (auto [Map, Data] : zip(ClusteredDistToLoad, ClusteredLoads)) {
@@ -9829,7 +9832,7 @@ static std::pair<size_t, size_t> generateKeySubkey(
   // Sort the loads by the distance between the pointers.
   if (auto *LI = dyn_cast<LoadInst>(V)) {
     Key = hash_combine(LI->getType(), hash_value(Instruction::Load), Key);
-    if (LI->isSimple())
+    if (isSimple(LI))
       SubKey = hash_value(LoadsSubkeyGenerator(Key, LI));
     else
       Key = SubKey = hash_value(LI);
@@ -10222,7 +10225,7 @@ BoUpSLP::TreeEntry::EntryState BoUpSLP::getScalarsVectorizationState(
         LLVM_DEBUG(dbgs() << "SLP: Gathering loads of non-packed type.\n");
       else if (any_of(VL, [](Value *V) {
                  auto *LI = dyn_cast<LoadInst>(V);
-                 return !LI || !LI->isSimple();
+                 return !LI || !isSimple(LI);
                }))
         LLVM_DEBUG(dbgs() << "SLP: Gathering non-simple loads.\n");
       else
@@ -10361,11 +10364,10 @@ BoUpSLP::TreeEntry::EntryState BoUpSLP::getScalarsVectorizationState(
       LLVM_DEBUG(dbgs() << "SLP: Gathering stores of non-packed type.\n");
       return TreeEntry::NeedToGather;
     }
-    // Make sure all stores in the bundle are simple - we can't vectorize
-    // atomic or volatile stores.
+    // Check the ordering of all stores in the bundle.
     for (Value *V : VL) {
       auto *SI = cast<StoreInst>(V);
-      if (!SI->isSimple()) {
+      if (!isSimple(SI)) {
         LLVM_DEBUG(dbgs() << "SLP: Gathering non-simple stores.\n");
         return TreeEntry::NeedToGather;
       }
@@ -13496,7 +13498,7 @@ void BoUpSLP::transformNodes() {
         auto *LI = dyn_cast<LoadInst>(V);
         if (!LI)
           continue;
-        if (isDeleted(LI) || isVectorized(LI) || !LI->isSimple())
+        if (isDeleted(LI) || isVectorized(LI) || !isSimple(LI))
           continue;
         gatherPossiblyVectorizableLoads(
             *this, V, *DL, *SE, *TTI,
@@ -23706,7 +23708,7 @@ void SLPVectorizerPass::collectSeedInstructions(BasicBlock *BB) {
     // Ignore store instructions that are volatile or have a pointer operand
     // that doesn't point to a scalar type.
     if (auto *SI = dyn_cast<StoreInst>(&I)) {
-      if (!SI->isSimple())
+      if (!isSimple(SI))
         continue;
       if (!isValidElementType(SI->getValueOperand()->getType()))
         continue;

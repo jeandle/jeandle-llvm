@@ -664,6 +664,9 @@ private:
   // LoopAccess analysis.
   LoopAccessInfoManager &LAIs;
 
+  // Only loops that need relaxed access checks own a private analysis.
+  bool HasUnorderedAccess = false;
+  std::unique_ptr<LoopAccessInfo> UnorderedLAI;
   const LoopAccessInfo *LAI = nullptr;
 
   /// Interface to emit optimization remarks.

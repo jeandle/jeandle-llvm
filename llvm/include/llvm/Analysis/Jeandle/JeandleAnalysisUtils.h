@@ -10,6 +10,9 @@
 #ifndef LLVM_ANALYSIS_JEANDLE_JEANDLEANALYSISUTILS_H
 #define LLVM_ANALYSIS_JEANDLE_JEANDLEANALYSISUTILS_H
 
+#include "llvm/IR/Instructions.h"
+#include "llvm/Support/Compiler.h"
+
 namespace llvm {
 class Value;
 class BasicBlock;
@@ -25,6 +28,26 @@ struct LVINullEdgeOracle {
   bool operator()(Value *V, BasicBlock *FromBB, BasicBlock *ToBB) const;
 };
 
+namespace jeandle {
+
+LLVM_ABI bool vectorizeUnordered();
+
+inline bool isUnorderedAtomicAccess(const Instruction &I) {
+  if (auto *L = dyn_cast<LoadInst>(&I))
+    return L->isAtomic() && L->isUnordered();
+  if (auto *S = dyn_cast<StoreInst>(&I))
+    return S->isAtomic() && S->isUnordered();
+  return false;
+}
+
+/// Only widen unordered accesses at vectorization sites. Scalar fallback
+/// paths retain the original ordering.
+template <typename LoadOrStore>
+bool isSimpleForVectorization(const LoadOrStore *I) {
+  return I->isSimple() || (I->isUnordered() && vectorizeUnordered());
+}
+
+} // namespace jeandle
 } // namespace llvm
 
 #endif

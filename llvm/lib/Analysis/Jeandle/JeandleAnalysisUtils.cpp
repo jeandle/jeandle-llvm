@@ -12,8 +12,16 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
+
+static cl::opt<bool> VectorizeUnordered(
+    "jeandle-vectorize-unordered", cl::Hidden, cl::init(true),
+    cl::desc("Allow vectorizers to widen unordered atomic loads and stores "
+             "into non-atomic vector accesses"));
+
+bool llvm::jeandle::vectorizeUnordered() { return VectorizeUnordered; }
 
 /// LazyValueInfo-backed null-edge oracle. This fork's getPredicateOnEdge
 /// returns a Constant*: the constant result of the comparison, or nullptr when

@@ -16,6 +16,7 @@
 
 #include "llvm/Transforms/Vectorize/LoopVectorizationLegality.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MustExecute.h"
@@ -820,6 +821,8 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
   for (BasicBlock *BB : TheLoop->blocks()) {
     // Scan the instructions in the block and look for hazards.
     for (Instruction &I : *BB) {
+      if (!HasUnorderedAccess)
+        HasUnorderedAccess = jeandle::isUnorderedAtomicAccess(I);
       Result &= canVectorizeInstr(I);
       if (!DoExtraAnalysis && !Result)
         return false;
@@ -1239,7 +1242,14 @@ bool LoopVectorizationLegality::canVectorizeIndirectUnsafeDependences() {
 }
 
 bool LoopVectorizationLegality::canVectorizeMemory() {
-  LAI = &LAIs.getInfo(*TheLoop);
+  if (HasUnorderedAccess && jeandle::vectorizeUnordered()) {
+    UnorderedLAI = std::make_unique<LoopAccessInfo>(
+        TheLoop, PSE.getSE(), TTI, TLI, AA, DT, LI, AC, /*AllowPartial=*/false,
+        /*AllowUnordered=*/true);
+    LAI = UnorderedLAI.get();
+  } else {
+    LAI = &LAIs.getInfo(*TheLoop);
+  }
   const OptimizationRemarkAnalysis *LAR = LAI->getReport();
   if (LAR) {
     ORE->emit([&]() {
@@ -1808,7 +1818,8 @@ bool LoopVectorizationLegality::isVectorizableEarlyExitLoop() {
   for (auto *BB : TheLoop->blocks())
     for (auto &I : *BB) {
       if (I.mayWriteToMemory()) {
-        if (isa<StoreInst>(&I) && cast<StoreInst>(&I)->isSimple()) {
+        if (isa<StoreInst>(&I) &&
+            jeandle::isSimpleForVectorization(cast<StoreInst>(&I))) {
           HasSideEffects = true;
           continue;
         }
