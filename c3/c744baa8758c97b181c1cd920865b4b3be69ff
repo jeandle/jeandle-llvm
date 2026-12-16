@@ -1,0 +1,16 @@
+llvm/lib/Transforms/Jeandle/SafepointStripMining.cpp
+  h_4a9baa9d49e538 960
+llvm/lib/Transforms/Jeandle/SafepointUtils.cpp
+  h_4a9baa9d49e538 886
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "c3c744baa8758c97b181c1cd920865b4b3be69ff",
+  "prompts": {},
+  "humans": {
+    "h_4a9baa9d49e538": {
+      "author": "liutaofeng.ltf <liutaofeng.ltf@antgroup.com>"
+    }
+  }
+}
