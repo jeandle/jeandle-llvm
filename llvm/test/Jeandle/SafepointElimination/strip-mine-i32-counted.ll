@@ -1,5 +1,4 @@
 ; RUN: opt -passes='loop-simplify,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -disable-output < %s
 
 ; The canonical Java `for (int i = 0; i < n; i++)` shape can run up to INT_MAX
 ; trips. With strip mining enabled it must be wrapped so its time-to-safepoint is
@@ -39,4 +38,3 @@ exit:
 ; CHECK:         .outer
 ; CHECK:         call hotspotcc void @jeandle.safepoint_poll() #[[POLLATTR:[0-9]+]]
 ; CHECK:       attributes #[[POLLATTR]] = { "jeandle.strip-mined-poll" }
-

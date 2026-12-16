@@ -32,6 +32,7 @@
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Jeandle/StringIntrinsics.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Jeandle/VMConstants.h"
@@ -921,8 +922,9 @@ bool specializeConstantClassCheck(CallInst *CI,
           CI->getArgOperand(1)->getType() ||
       !WithOffset->getFunctionType()->getParamType(2)->isIntegerTy(32))
     return false;
-  // Only specialize primary-super checks, where the constant offset also
-  // removes the secondary-super branch. Preserve the canonical secondary path.
+  // The offset helper compares the target's fixed offset with the VM's
+  // cache offset. For secondary supers it still checks identity and scans
+  // the table on a cache miss. Only the layout is constant, not the cache.
   GlobalVariable *SecondaryOffset = CI->getModule()->getGlobalVariable(
       "Klass.secondary_super_cache_offset", true);
   auto *Secondary =
@@ -931,8 +933,7 @@ bool specializeConstantClassCheck(CallInst *CI,
           ? dyn_cast<ConstantInt>(SecondaryOffset->getInitializer())
           : nullptr;
   int Offset = CB.GetSuperCheckOffset(Klass);
-  if (Offset < 0 || !Secondary || !Secondary->getType()->isIntegerTy(32) ||
-      Secondary->getValue().getLimitedValue() == static_cast<uint32_t>(Offset))
+  if (Offset < 0 || !Secondary || !Secondary->getType()->isIntegerTy(32))
     return false;
   IRBuilder<> Builder(CI);
   SmallVector<OperandBundleDef, 1> Bundles;
@@ -1740,8 +1741,8 @@ bool foldFieldLoad(Module &M, const jeandle::VMCallbacks &CB,
         if (isWideOopType(Cast->getType()))
           DecodeCasts.push_back(Cast);
 
-    Value *WideC = nullptr;
-    if (!DecodeCasts.empty()) {
+    if (!LI->use_empty()) {
+      Value *WideC;
       if (NewOopId < 0) {
         WideC = ConstantPointerNull::get(cast<PointerType>(WideTy));
       } else {
@@ -1752,25 +1753,11 @@ bool foldFieldLoad(Module &M, const jeandle::VMCallbacks &CB,
         Cast->replaceAllUsesWith(WideC);
         Cast->eraseFromParent();
       }
+      if (!LI->use_empty())
+        LI->replaceAllUsesWith(jeandle::createOopCast(
+            Builder, WideC, LI->getType(), "folded.narrow.oop"));
     }
-
-    if (!LI->use_empty()) {
-      // Remaining users want the narrow value.
-      Value *NarrowC;
-      if (NewOopId < 0) {
-        NarrowC = ConstantPointerNull::get(cast<PointerType>(LI->getType()));
-      } else {
-        if (!WideC) {
-          WideC = createConstOopLoad(M, Builder, NewOopId);
-          ++NumOopChains;
-        }
-        NarrowC = Builder.CreateAddrSpaceCast(WideC, LI->getType(),
-                                              "folded.narrow.oop");
-      }
-      LI->replaceAllUsesWith(NarrowC);
-    }
-    if (LI->use_empty())
-      LI->eraseFromParent();
+    LI->eraseFromParent();
     return true;
   }
 

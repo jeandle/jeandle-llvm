@@ -1,0 +1,1 @@
+# RUN: %python %S/Inputs/check-anchor-budget.py opt

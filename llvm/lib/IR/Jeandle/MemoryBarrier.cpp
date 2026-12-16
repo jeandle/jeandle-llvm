@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
@@ -174,6 +175,18 @@ CallInst *createMemoryBarrier(IRBuilder<> &B, MemoryBarrierKind Kind,
   return Call;
 }
 
+// A target fence alone need not stop MachineSink from delaying an unordered
+// Java load until a successor that uses it. Keep the load on the correct side
+// of the fence even when the target implements it as a compiler barrier.
+static void preventLoadSinking(IRBuilder<> &B) {
+  auto *Ty = FunctionType::get(B.getVoidTy(), false);
+  auto *Barrier = InlineAsm::get(Ty, "", "~{memory}", /*hasSideEffects=*/true);
+  auto *Call = B.CreateCall(Ty, Barrier);
+  Call->setDoesNotThrow();
+  Call->addFnAttr(llvm::Attribute::WillReturn);
+  Call->addFnAttr(llvm::Attribute::get(B.getContext(), "gc-leaf-function"));
+}
+
 void emitMemoryBarrier(IRBuilder<> &B, MemoryBarrierKind Kind) {
   switch (Kind) {
   case MemoryBarrierKind::CPUOrder:
@@ -188,17 +201,21 @@ void emitMemoryBarrier(IRBuilder<> &B, MemoryBarrierKind Kind) {
       B.CreateIntrinsic(Intrinsic::aarch64_dmb, {}, {B.getInt32(10)});
       return;
     }
-    [[fallthrough]];
+    B.CreateFence(AtomicOrdering::Release);
+    return;
   case MemoryBarrierKind::Release:
+    preventLoadSinking(B);
     B.CreateFence(AtomicOrdering::Release);
     return;
   case MemoryBarrierKind::LoadLoad:
   case MemoryBarrierKind::LoadStore:
   case MemoryBarrierKind::Acquire:
+    preventLoadSinking(B);
     B.CreateFence(AtomicOrdering::Acquire);
     return;
   case MemoryBarrierKind::StoreLoad:
   case MemoryBarrierKind::Full:
+    preventLoadSinking(B);
     B.CreateFence(AtomicOrdering::SequentiallyConsistent);
     return;
   }

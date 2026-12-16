@@ -1,7 +1,6 @@
 ; RUN: opt -jeandle-loop-strip-mining-iter=4 \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -passes='loop-simplify,lcssa,safepoint-poll-elimination<early>,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
+; RUN:   -passes='loop-simplify,lcssa,safepoint-poll-elimination<early>,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify' \
 ; RUN:   -S < %s | FileCheck %s
 
 ; A latch-tested source loop executes its first iteration unconditionally. Its

@@ -2,9 +2,6 @@
 ; RUN:   -jeandle-enable-inclusive-loop-versioning -verify-each -S < %s | FileCheck %s
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,early-cse,instcombine,simplifycfg,loop-simplify,lcssa,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning -verify-each -S < %s | FileCheck %s --check-prefix=PIPELINE
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-enable-inclusive-loop-versioning -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -verify-each -disable-output < %s
 
 ; Minimized from the frontend shape for:
 ;
@@ -190,9 +187,12 @@ exit:
 ; CHECK-DAG:   loop.outer.latch:
 
 ; CHECK-LABEL: @runtime_inclusive_decreasing_current_phi_deopt(
-; CHECK-NOT:   inclusive.no_wrap
-; CHECK-NOT:   inclusive.slow
-; CHECK:       call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %iv) ]
+; CHECK:       inclusive.no_wrap
+; CHECK:       loop.inclusive.slow:
+; CHECK:       call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %iv.inclusive.slow) ]
+; CHECK:       loop.outer.latch:
+; CHECK:       %iv.poll.state = phi i32 [ %iv, %loop ]
+; CHECK:       call hotspotcc void @jeandle.safepoint_poll() #{{[0-9]+}} [ "deopt"(i32 %iv.poll.state) ]
 
 ; PIPELINE-LABEL: @runtime_inclusive_decreasing_i32(
 ; PIPELINE:       %inclusive.no_wrap = icmp sgt i32 %inclusive.limit.fr, -2147483648

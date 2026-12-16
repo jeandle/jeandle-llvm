@@ -13,14 +13,16 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/InlineAdvisor.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Attributes.h"
+#include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Module.h"
-#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 using namespace llvm;
 
@@ -28,8 +30,103 @@ using namespace llvm;
 
 namespace {
 
+// Keep the semantic operation through PEA. At this point small constant
+// ranges can still fold into the caller, but a dynamic range needs only one
+// call to the VM's type-specialized leaf, regardless of the array length.
+static bool lowerHashCodeToStub(CallBase &CB, bool SingleSite) {
+  auto Kind = jeandle::decodeVectorizedHashCode(CB);
+  if (!Kind || !isa<CallInst>(CB) || CB.isMustTailCall() ||
+      CB.hasOperandBundles() || CB.getCallingConv() != CallingConv::Hotspot_JIT)
+    return false;
+  auto *Length = dyn_cast<ConstantInt>(CB.getArgOperand(2));
+  if (jeandle::isInlineHashCodeLength(CB.getArgOperand(2)))
+    return false;
+
+  if (!Length && computeConstantRange(CB.getArgOperand(2), /*ForSigned=*/true)
+                     .getSignedMax()
+                     .sle(7))
+    return false;
+
+  // A single whole-array int hash can fold both the seed and starting
+  // displacement throughout the vector tiers. Avoid duplicating the kernel
+  // when the caller contains more than one hash operation.
+  if (!Length && SingleSite && *Kind == 10 &&
+      CB.getModule()->getTargetTriple().getArch() == Triple::x86_64 &&
+      isa<ConstantInt>(CB.getArgOperand(1)) &&
+      cast<ConstantInt>(CB.getArgOperand(1))->isZero() &&
+      isa<ConstantInt>(CB.getArgOperand(3)) &&
+      cast<ConstantInt>(CB.getArgOperand(3))->isOne())
+    return false;
+
+  // Older template modules and standalone IR may have no installed stubs.
+  Attribute Entry = CB.getCalledFunction()->getFnAttribute(
+      "jeandle.hashcode-stub." + std::to_string(*Kind));
+  if (!Entry.isStringAttribute() || Entry.getValueAsString().empty())
+    return false;
+  StringRef Name = Entry.getValueAsString();
+  Module &M = *CB.getModule();
+  auto *Ty = FunctionType::get(
+      CB.getType(), CB.getFunctionType()->params().drop_back(), false);
+  auto Effects = MemoryEffects::argMemOnly(ModRefInfo::Ref);
+  Function *Stub = M.getFunction(Name);
+  if (!Stub) {
+    if (M.getNamedValue(Name))
+      return false;
+    Stub = Function::Create(Ty, Function::ExternalLinkage, Name, M);
+    Stub->setCallingConv(CallingConv::Hotspot_JIT);
+    Stub->addFnAttr("gc-leaf-function");
+    Stub->setDoesNotThrow();
+    Stub->setMemoryEffects(Effects);
+    Stub->addParamAttr(0, Attribute::ReadOnly);
+    Stub->addParamAttr(
+        0, Attribute::getWithCaptureInfo(M.getContext(), CaptureInfo::none()));
+  } else if (Stub->getFunctionType() != Ty || !Stub->isDeclaration() ||
+             Stub->getCallingConv() != CallingConv::Hotspot_JIT ||
+             !Stub->hasFnAttribute("gc-leaf-function") ||
+             !Stub->doesNotThrow() || Stub->getMemoryEffects() != Effects ||
+             !Stub->getArg(0)->hasNoCaptureAttr()) {
+    return false;
+  }
+
+  IRBuilder<> B(&CB);
+  auto *Call = B.CreateCall(Stub, {CB.getArgOperand(0), CB.getArgOperand(1),
+                                   CB.getArgOperand(2), CB.getArgOperand(3)});
+  Call->setCallingConv(Stub->getCallingConv());
+  Call->takeName(&CB);
+  CB.replaceAllUsesWith(Call);
+  CB.eraseFromParent();
+  return true;
+}
+
+static bool isLateOopHelper(const Function &F) {
+  return F.getName() == "jeandle.encode_heap_oop" ||
+         F.getName() == "jeandle.decode_heap_oop" ||
+         F.getName() == "jeandle.g1_pre_barrier_loaded_narrow";
+}
+
+static InlineResult checkJavaOpDefinition(Function &F) {
+  if (F.isDeclaration())
+    return InlineResult::failure("declaration without a definition");
+  if (F.isPresplitCoroutine())
+    return InlineResult::failure("presplit coroutine");
+  return isInlineViable(F);
+}
+
+static void reportOopInlineFailure(Function &Caller, Function &Callee,
+                                   InlineResult Failure,
+                                   std::string *Diagnostic) {
+  std::string Message = ("@" + Caller.getName() + ": cannot inline @" +
+                         Callee.getName() + ": " + Failure.getFailureReason())
+                            .str();
+  if (Diagnostic)
+    *Diagnostic = std::move(Message);
+  else
+    Caller.getContext().emitError(Message);
+}
+
 static bool
-runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
+runImpl(Module &M, int Phase, std::string *Diagnostic,
+        FunctionAnalysisManager &FAM,
         function_ref<AAResults &(Function &)> GetAAR, ProfileSummaryInfo &PSI,
         function_ref<AssumptionCache &(Function &)> GetAssumptionCache) {
   bool Changed = false;
@@ -58,8 +155,7 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
       jeandle::emitMemoryBarrier(
           B, Kind.value_or(jeandle::MemoryBarrierKind::AllocationInit));
       CB->eraseFromParent();
-      if (FAM)
-        FAM->invalidate(*Caller, PreservedAnalyses::none());
+      FAM.invalidate(*Caller, PreservedAnalyses::none());
       Changed = true;
     }
     Calls.clear();
@@ -70,6 +166,12 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
         F.getName() == jeandle::ReplayPublicationBarrierName ||
         !F.hasFnAttribute(jeandle::Attribute::LowerPhase))
       return false;
+    // Ordinary oop conversions and the narrow SATB helper belong after GC
+    // relocation. Let the checked expansion boundary diagnose an incompatible
+    // conversion in a replay, even when the template requests earlier lowering.
+    if (isLateOopHelper(F))
+      return Phase == 9 && F.getFnAttribute(jeandle::Attribute::LowerPhase)
+                                   .getValueAsString() == "9";
     int V = 0;
     bool Failed = F.getFnAttribute(jeandle::Attribute::LowerPhase)
                       .getValueAsString()
@@ -82,42 +184,52 @@ runImpl(Module &M, int Phase, FunctionAnalysisManager *FAM,
     if (!shouldInline(F))
       continue;
 
-    // Already lowered by a prior JavaOperationLower run: it has no remaining
-    // call sites to inline. Skip it so repeated in-driver invocations do not
-    // re-iterate already-lowered JavaOps. The JavaOp definition itself is left
-    // in the module for a later JavaOperationDeletion pass to erase.
-    if (F.user_empty())
-      continue;
-
-    assert(!F.isPresplitCoroutine() &&
-           "A presplit coroutine function should not be a JavaOp");
-    assert(!F.isDeclaration() &&
-           "A function declaration should not be a JavaOp");
-    assert(isInlineViable(F).isSuccess() &&
-           "Function should be viable for inlining");
-
     Calls.clear();
     for (User *U : F.users())
-      if (auto *CB = dyn_cast<CallBase>(U)) {
+      if (auto *CB = dyn_cast<CallBase>(U))
         if (CB->getCalledFunction() == &F)
           Calls.insert(CB);
+
+    // llvm.used can retain an optional helper declaration even when the
+    // method has no calls to lower.
+    if (Calls.empty())
+      continue;
+    bool CheckedOop = Phase == 9 && isLateOopHelper(F);
+    if (CheckedOop) {
+      InlineResult Viable = checkJavaOpDefinition(F);
+      if (!Viable.isSuccess()) {
+        reportOopInlineFailure(*Calls.front()->getCaller(), F, Viable,
+                               Diagnostic);
+        return Changed;
       }
+    } else {
+      assert(checkJavaOpDefinition(F).isSuccess() &&
+             "JavaOp definition must be viable for inlining");
+    }
 
     for (CallBase *CB : Calls) {
       Function *Caller = CB->getCaller();
+      if (Phase == 1 && F.getName() == "jeandle.vectorized_hashcode" &&
+          lowerHashCodeToStub(*CB, Calls.size() == 1)) {
+        Changed = true;
+        FAM.invalidate(*Caller, PreservedAnalyses::none());
+        continue;
+      }
       InlineFunctionInfo IFI(GetAssumptionCache, &PSI, nullptr, nullptr);
       InlineResult Res = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                         &GetAAR(F), /*InsertLifetime=*/true);
       if (!Res.isSuccess()) {
+        if (CheckedOop) {
+          reportOopInlineFailure(*Caller, F, Res, Diagnostic);
+          return Changed;
+        }
         LLVM_DEBUG(dbgs() << "failed to inline: " << Caller->getName()
                           << " in lower phase: " << Phase << "\n");
         continue;
       }
 
       Changed = true;
-
-      if (FAM)
-        FAM->invalidate(*Caller, PreservedAnalyses::none());
+      FAM.invalidate(*Caller, PreservedAnalyses::none());
     }
   }
   return Changed;
@@ -139,7 +251,7 @@ PreservedAnalyses JavaOperationLower::run(Module &M,
   };
   auto &PSI = MAM.getResult<ProfileSummaryAnalysis>(M);
 
-  if (!runImpl(M, Phase, &FAM, GetAAR, PSI, GetAssumptionCache))
+  if (!runImpl(M, Phase, Diagnostic, FAM, GetAAR, PSI, GetAssumptionCache))
     return PreservedAnalyses::all();
 
   PreservedAnalyses PA;

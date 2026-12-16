@@ -137,3 +137,11 @@ unwind:
  call void @caught()
  resume i64 %lp
 }
+
+; A search that carries frame state cannot be replaced by scalar loads.
+; CHECK-LABEL: @search_with_state(
+; CHECK: call i32 @jeandle.string_indexof_char({{.*}}) [ "deopt"(i32 42) ]
+define i32 @search_with_state(ptr addrspace(1) %a, i32 %ch) {
+  %r = call i32 @jeandle.string_indexof_char(ptr addrspace(1) %a, i32 %ch, i32 3, i32 5, i1 true) [ "deopt"(i32 42) ]
+  ret i32 %r
+}

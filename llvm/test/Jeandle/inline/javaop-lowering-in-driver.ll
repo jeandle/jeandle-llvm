@@ -4,9 +4,7 @@
 ; callee body. @callee_example is inlined into @root; the in-driver
 ; JavaOperationLower(0) round then lowers the new call to the phase-0 JavaOp
 ; @jeandle.example_op, so @root ends up with the JavaOp body inlined and no
-; call to it. The JavaOp definition itself remains in the module: the driver
-; does not erase JavaOps (deletion is deferred to the JavaOperationDeletion pass,
-; which the driver does not run).
+; call to it. Once the round has no further inline targets, prune the definition.
 
 @jeandle.personality = global ptr null
 
@@ -39,7 +37,6 @@ attributes #3 = { "lower-phase"="0" "noinline" }
 ; The inlined JavaOp call is gone from @root, replaced by its body.
 ; CHECK-NOT: call {{.*}} @jeandle.example_op
 ; CHECK: 4242
-; The phase-0 JavaOp definition survives the driver (deletion is deferred).
-; CHECK: define private hotspotcc i32 @jeandle.example_op
+; CHECK-NOT: define private hotspotcc i32 @jeandle.example_op
 ; The available_externally callee body is cleaned up by the driver.
 ; CHECK-NOT: define available_externally hotspotcc i32 @callee_example

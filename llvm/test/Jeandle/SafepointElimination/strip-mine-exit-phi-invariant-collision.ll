@@ -6,7 +6,7 @@
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
-define i64 @invariant_exit_phi_collision(i64 %n) "java-method" {
+define i64 @invariant_exit_phi_collision(i64 noundef %n) "java-method" {
 entry:
   br label %header
 

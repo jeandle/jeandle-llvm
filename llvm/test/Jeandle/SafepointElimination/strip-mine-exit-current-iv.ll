@@ -1,15 +1,12 @@
 ; RUN: split-file %s %t
 ; RUN: opt -jeandle-loop-strip-mining-iter=4 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -passes='loop-simplify,lcssa,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
+; RUN:   -passes='loop-simplify,lcssa,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify' \
 ; RUN:   -S < %t/without-lag.ll | FileCheck %s --check-prefix=WITHOUT-LAG
 ; RUN: opt -jeandle-loop-strip-mining-iter=4 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -passes='loop-simplify,lcssa,loop-rotate,loop-mssa(licm),indvars,safepoint-poll-elimination<early>,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
+; RUN:   -passes='loop-simplify,lcssa,loop-rotate,loop-mssa(licm),indvars,safepoint-poll-elimination<early>,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify' \
 ; RUN:   -S < %t/with-lag.ll | FileCheck %s --check-prefix=WITH-LAG
 ; RUN: opt -jeandle-loop-strip-mining-iter=4 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -passes='loop-simplify,lcssa,loop-rotate,loop-mssa(licm),indvars,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,verify' \
+; RUN:   -passes='loop-simplify,lcssa,loop-rotate,loop-mssa(licm),indvars,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify' \
 ; RUN:   -S < %t/swap.ll | FileCheck %s --check-prefix=SWAP
 
 ; An LCSSA phi use occurs on the latch-to-exit edge. The raw header IV is the

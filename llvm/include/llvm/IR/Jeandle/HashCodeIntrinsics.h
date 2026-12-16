@@ -58,6 +58,13 @@ inline std::optional<uint8_t> decodeVectorizedHashCode(const CallBase &CB) {
   }
 }
 
+// A group of four 16-lane accumulators fits the inline budget. A
+// constant range up to this size never depends on an installed stub.
+inline bool isInlineHashCodeLength(const Value *Length) {
+  auto *C = dyn_cast<ConstantInt>(Length);
+  return C && C->getValue().sle(64);
+}
+
 // Bound cell inspection and generated work. Above the serial-chain cost
 // threshold, independent vector products and a balanced sum bound the hash
 // dependency depth.

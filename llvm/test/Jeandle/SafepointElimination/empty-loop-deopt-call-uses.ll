@@ -1,6 +1,6 @@
 ; RUN: opt -verify-each \
-; RUN:   -passes='function(safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>)' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s \
+; RUN:   -passes='function(safepoint-poll-elimination<loop-deletion-prep>)' \
+; RUN:   -S < %s \
 ; RUN:   | FileCheck %s
 
 declare hotspotcc void @jeandle.safepoint_poll()

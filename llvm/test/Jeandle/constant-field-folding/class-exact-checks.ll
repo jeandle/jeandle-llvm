@@ -59,7 +59,7 @@ define i1 @nonfinal_leaf(ptr addrspace(1) nonnull %obj) {
 }
 
 ; CHECK-LABEL: define i1 @secondary_target(
-; CHECK: call hotspotcc i1 @jeandle.check_instanceof(ptr inttoptr (i64 500 to ptr), ptr addrspace(1) %obj)
+; CHECK: call hotspotcc i1 @jeandle.checkcast_nonnull_with_offset(ptr inttoptr (i64 500 to ptr), ptr addrspace(1) %obj, i32 32)
 define i1 @secondary_target(ptr addrspace(1) nonnull %obj) {
   %r = call hotspotcc i1 @jeandle.check_instanceof(ptr inttoptr (i64 500 to ptr), ptr addrspace(1) %obj)
   ret i1 %r

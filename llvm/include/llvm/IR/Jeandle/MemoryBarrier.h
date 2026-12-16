@@ -137,9 +137,10 @@ LLVM_ABI CallInst *createMemoryBarrier(IRBuilder<> &B, MemoryBarrierKind Kind,
 /// - CPUOrder and CloneSource: singlethread seq_cst fence.
 /// - AllocationInit, ConstructorFreeze and StoreStore: AArch64 dmb ishst;
 ///   otherwise a release fence.
-/// - Release: release fence.
-/// - LoadLoad, LoadStore and Acquire: acquire fence.
-/// - StoreLoad and Full: seq_cst fence.
+/// - Release: compiler barrier followed by a release fence.
+/// - LoadLoad, LoadStore and Acquire: compiler barrier then an acquire fence.
+/// - StoreLoad and Full: compiler barrier followed by a seq_cst fence.
+/// The compiler barrier keeps earlier loads in place during machine sinking.
 /// LLVM fences use system scope unless singlethread is specified above.
 LLVM_ABI void emitMemoryBarrier(IRBuilder<> &B, MemoryBarrierKind Kind);
 

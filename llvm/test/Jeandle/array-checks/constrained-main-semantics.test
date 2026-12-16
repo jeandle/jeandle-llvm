@@ -1,0 +1,3 @@
+# REQUIRES: native
+# RUN: %python %S/Inputs/constrained-main-semantics.py opt lli %S/constrained-main-short.ll %t | FileCheck %s
+# CHECK: matched 3888 OSR-start/limit/length cases with overflow, prefix and later-array state; main and recovery executed

@@ -39,6 +39,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Jeandle/CHADevirtualization.h"
+#include "llvm/Transforms/Jeandle/JavaOperationDeletion.h"
 #include "llvm/Transforms/Jeandle/JavaOperationLower.h"
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/Transforms/Jeandle/ProfileDevirtualization.h"
@@ -303,6 +304,11 @@ PreservedAnalyses JeandleInlineDriver::run(Module &M,
       PreservedAnalyses JavaOpLowerPA = JavaOperationLower(0).run(M, MAM);
       Changed |= !JavaOpLowerPA.areAllPreserved();
       updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(JavaOpLowerPA));
+
+      auto PrunePA = JavaOperationDeletion(JavaOperationDeletion::BeforeInline)
+                         .run(M, MAM);
+      Changed |= !PrunePA.areAllPreserved();
+      updateDriverPreservedAnalyses(M, MAM, DriverPA, std::move(PrunePA));
 
       // Per-round cleanup.
       PreservedAnalyses CleanupPA = runRootInstSimplify(M, MAM);
