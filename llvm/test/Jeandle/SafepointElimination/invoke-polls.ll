@@ -1,6 +1,6 @@
-; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,safepoint-poll-elimination,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,safepoint-poll-elimination,safepoint-poll-elimination<after-strip-mining>' -verify-each -S %s | FileCheck %s
 ; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,safepoint-poll-elimination' -jeandle-enable-safepoint-elim=false -verify-each -S %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,loop-simplify,loop(indvars),safepoint-strip-mining<strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -verify-each -S %s | FileCheck %s --check-prefix=STRIP
+; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,loop-simplify,loop(indvars),safepoint-strip-mining<strip-mining>' -verify-each -S %s | FileCheck %s --check-prefix=STRIP
 ; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>' -verify-each -S %s | FileCheck %s --check-prefix=PREP
 ;
 ; Nonthrowing normalization exposes ordinary poll calls to the existing

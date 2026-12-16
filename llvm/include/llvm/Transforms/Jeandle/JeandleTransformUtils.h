@@ -32,8 +32,14 @@
 
 namespace llvm {
 
+class AssumptionCache;
 class LoopInfo;
 class BatchAAResults;
+
+/// After operand remapping, register cloned assumptions and give loop-local
+/// alias scopes fresh identities. Scopes declared outside the clone are shared.
+void finalizeClonedLoop(ArrayRef<BasicBlock *> Blocks, StringRef Suffix,
+                        AssumptionCache &AC);
 
 /// Profitability query for bounded element expansion. Local allocations and
 /// oop-handle loads can expose scalar replacement or stable-content folding;
@@ -45,6 +51,22 @@ bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
 /// facts are conditional on the queried oop being non-null.
 bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
                       const DataLayout &DL, LazyValueInfo &LVI);
+
+/// Null page size for estimating whether a field access can absorb a check.
+unsigned getNullCheckPageSize(const Module &M);
+
+/// Whether Pointer addresses Ref with a nonnegative constant displacement
+/// into the null page.
+bool addressesOopReference(const Value *Pointer, const Value *Ref,
+                           const DataLayout &DL);
+
+/// Withdraw implicit-check permission for negative displacements visible
+/// after Java operation lowering.
+void restrictImplicitNullChecks(Module &M);
+
+/// Return true if widening a check could require encoding a conditional
+/// virtual identity in its deopt state, including inconclusive searches.
+bool hasConditionalVirtualState(const CallBase &Deopt);
 
 /// Append a PEA virtual-object (VO) descriptor for a never-escaping instance
 /// object into \p Args, the operand list of a "deopt" operand bundle. This is

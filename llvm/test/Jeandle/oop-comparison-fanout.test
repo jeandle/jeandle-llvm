@@ -1,0 +1,194 @@
+# RUN: %python %s > %t.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.ll | FileCheck %s
+# RUN: sed 's/!{i1 true}/!{i1 true, i1 false}/' %t.ll > %t.base.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.base.ll | FileCheck %s
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -disable-output %t.base.ll 2>&1 | FileCheck %s --check-prefix=STATS %}
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -S %t.ll 2>&1 | FileCheck %s --implicit-check-not="Number of merge input use lists scanned" %}
+# RUN: %python %s shrink | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefix=SHRINK
+# RUN: %python %s 512 > %t.pending.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.pending.ll | FileCheck %s --check-prefix=PENDING
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output %t.pending.ll 2>&1 | %python %s check 512 %}
+# RUN: %if asserts %{ %python %s 1024 | opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output 2>&1 | %python %s check 1024 %}
+# RUN: %python %s slots 512 > %t.slots.ll
+# RUN: opt -passes=jeandle-oop-comparisons -verify-each -S %t.slots.ll | FileCheck %s --check-prefix=SLOTS
+# RUN: %if asserts %{ opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output %t.slots.ll 2>&1 | %python %s work 512 %}
+# RUN: %if asserts %{ %python %s slots 2048 | opt -passes=jeandle-oop-comparisons -stats -stats-json -disable-output 2>&1 | %python %s work 2048 %}
+# RUN: %python %s exhaust | opt -passes=jeandle-oop-comparisons -verify-each -S | FileCheck %s --check-prefix=EXHAUST
+#
+# Exercise a shared decode with many comparisons, both when every other
+# operand must stay wide and when each comparison can retire its own decode.
+# CHECK-LABEL: @keep_wide(
+# CHECK-COUNT-512: icmp eq ptr addrspace(1) %shared, %w
+# CHECK: ret void
+# CHECK-LABEL: @fold(
+# CHECK: call void @sink(ptr addrspace(1) %shared)
+# CHECK-COUNT-512: icmp eq ptr addrspace(3) %input, %n
+# CHECK: ret void
+#
+# Each merge can drop its own decode. Both inputs have other wide merges
+# as users. With a non-zero base, scan each input's uses only once.
+# CHECK-LABEL: @shared_merges(
+# CHECK-NOT: addrspacecast
+# CHECK-COUNT-512: phi ptr addrspace(3) [ %a, %left ], [ %b, %right ]
+# CHECK-COUNT-512: select i1 %cond, ptr addrspace(3) %b, ptr addrspace(3) %a
+# CHECK-COUNT-1024: icmp eq ptr addrspace(3)
+# CHECK: ret void
+# STATS: {{^ *}}2 jeandle-oop-comparisons - Number of merge input use lists scanned
+
+# Every comparison of %shared is blocked by another pending select. Each
+# select still has a wide user. Bound work by use edges, independent of time.
+# PENDING-LABEL: @pending(
+# PENDING: %shared = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+# PENDING-COUNT-512: icmp eq ptr addrspace(1) %shared, %sel
+# PENDING: ret void
+
+import json
+import sys
+
+if sys.argv[1:2] == ["work"]:
+    stats = json.load(sys.stdin)
+    if stats.get("jeandle-oop-comparisons.NumLivenessBailouts", 0):
+        sys.exit("Unexpected fallback to wide frame slots")
+    n = int(sys.argv[2])
+    for name, count in (("NumWideUseScans", 2 * n), ("NumDeoptSlots", 4 * n),
+                        ("NumDeoptCalls", 2 * n)):
+        actual = stats.get("jeandle-oop-comparisons." + name, 0)
+        if actual != count:
+            sys.exit(f"Expected {count} {name}, got {actual}")
+    for name in ("NumLivenessBlocks", "NumLivenessEdges"):
+        actual = stats.get("jeandle-oop-comparisons." + name, 0)
+        if not 0 < actual <= 4:
+            sys.exit(f"Unexpected CFG work: {actual} {name}")
+    sys.exit(0)
+
+if sys.argv[1:2] == ["check"]:
+    stats = json.load(sys.stdin)
+    scans = stats["jeandle-oop-comparisons.NumDecodeUseScans"]
+    if not 0 < scans <= 8 * int(sys.argv[2]):
+        sys.exit(f"Unexpected number of decode use edges scanned: {scans}")
+
+    sys.exit(0)
+
+print('''target datalayout = "e-p:64:64-p1:64:64-p3:32:32"
+declare void @sink(ptr addrspace(1)) "gc-leaf-function"
+declare void @observe(i1) "gc-leaf-function"
+!java-method-compilation = !{!0}
+!0 = !{i1 true}
+''')
+
+# Each poll has two slots for the same object. The last wide use precedes
+# all the polls, in either the same block or a separate predecessor.
+# SLOTS-LABEL: @local(
+# SLOTS-COUNT-512: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) %n, i64 65552, ptr addrspace(3) %n) ]
+# SLOTS-LABEL: @split(
+# SLOTS-COUNT-512: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) %n, i64 65552, ptr addrspace(3) %n) ]
+#
+# Exhaust the function's liveness budget with many operands on a single
+# instruction. Only the dominated poll may reference the moved decode.
+# EXHAUST-LABEL: @exhaust(
+# EXHAUST: read:
+# EXHAUST-NEXT: %w = addrspacecast
+# EXHAUST: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 12, ptr addrspace(1) %w, i64 65548, ptr addrspace(1) %w) ]
+# EXHAUST: exit:
+# EXHAUST-NEXT: call void @poll() [ "deopt"(i64 0, i32 1, i32 1, i64 16, ptr addrspace(3) %n, i64 65552, ptr addrspace(3) %n) ]
+if sys.argv[1:2] in (["slots"], ["exhaust"]):
+    print('''declare void @poll()
+declare void @consume(...) "gc-leaf-function"
+!1 = !{!"branch_weights", i32 1, i32 9}''')
+    poll = ('  call void @poll() [ "deopt"(i64 0, i32 1, i32 1, '
+            'i64 12, ptr addrspace(1) %w, i64 65548, ptr addrspace(1) %w) ]')
+    exhaust = sys.argv[1] == "exhaust"
+    for name in (("exhaust",) if exhaust else ("local", "split")):
+        print(f'''define void @{name}(ptr addrspace(3) %n, i1 %c) "java-method"="0" {{
+  %w = addrspacecast ptr addrspace(3) %n to ptr addrspace(1)
+  %ok = icmp ne ptr addrspace(1) %w, null
+  br i1 %ok, label %read, label %exit, !prof !1
+read:''')
+        if exhaust:
+            args = ", ".join(["ptr addrspace(1) %w"] * 65536)
+            print(f"  call void (...) @consume({args})")
+            print(poll)
+        else:
+            n = int(sys.argv[2])
+            if name == "split":
+                print("  br i1 %c, label %use, label %exit\nuse:")
+            for i in range(n):
+                print("  call void @sink(ptr addrspace(1) %w)")
+            if name == "split":
+                print("  br label %calls\ncalls:")
+            for i in range(n):
+                print(poll)
+        print("  br label %exit\nexit:")
+        if exhaust:
+            print(poll)
+        print("  ret void\n}")
+    sys.exit(0)
+
+# Removing a decode/encode pair brings the other operand within the oop
+# base query budget. The comparison becomes a candidate during folding.
+# SHRINK-LABEL: @shrink(
+# SHRINK: %n = icmp eq ptr addrspace(3) %a, null
+# SHRINK: %sel.narrow = select i1 %cond, ptr addrspace(3) %b, ptr addrspace(3) null
+# SHRINK: %s0 = select i1 %cond, ptr addrspace(3) %a, ptr addrspace(3) null
+# SHRINK: %same = icmp eq ptr addrspace(3) %sel.narrow, %s29
+if sys.argv[1:] == ["shrink"]:
+    print('''define i1 @shrink(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) "java-method"="0" {
+  %w = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %e = addrspacecast ptr addrspace(1) %w to ptr addrspace(3)
+  %n = icmp eq ptr addrspace(1) %w, null
+  %bw = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  %sel = select i1 %cond, ptr addrspace(1) %bw, ptr addrspace(1) null''')
+    prev = "%e"
+    for i in range(30):
+        print(f"  %s{i} = select i1 %cond, ptr addrspace(3) {prev}, ptr addrspace(3) null")
+        prev = f"%s{i}"
+    print('''  %x = addrspacecast ptr addrspace(3) %s29 to ptr addrspace(1)
+  %same = icmp eq ptr addrspace(1) %sel, %x
+  %result = or i1 %n, %same
+  ret i1 %result
+}''')
+    sys.exit(0)
+
+if len(sys.argv) == 2:
+    print('''define void @pending(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) "java-method"="0" {
+  %shared = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %w = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)''')
+    for i in range(int(sys.argv[1])):
+        print(f"  %sel{i} = select i1 %cond, ptr addrspace(1) %w, ptr addrspace(1) null")
+        print(f"  call void @sink(ptr addrspace(1) %sel{i})")
+        print(f"  %cmp{i} = icmp eq ptr addrspace(1) %shared, %sel{i}")
+        print(f"  call void @observe(i1 %cmp{i})")
+    print("  ret void\n}")
+    sys.exit(0)
+
+for name in ("keep_wide", "fold"):
+    print(f'''define void @{name}(ptr addrspace(1) %slot, ptr addrspace(3) %input) "java-method"="0" {{
+  %shared = addrspacecast ptr addrspace(3) %input to ptr addrspace(1)
+  call void @sink(ptr addrspace(1) %shared)''')
+    for i in range(512):
+        print(f"  %n{i} = load atomic ptr addrspace(3), ptr addrspace(1) %slot unordered, align 4")
+        print(f"  %w{i} = addrspacecast ptr addrspace(3) %n{i} to ptr addrspace(1)")
+        if name == "keep_wide":
+            print(f"  call void @sink(ptr addrspace(1) %w{i})")
+        print(f"  %cmp{i} = icmp eq ptr addrspace(1) %shared, %w{i}")
+        print(f"  call void @observe(i1 %cmp{i})")
+    print("  ret void\n}")
+
+print('''define void @shared_merges(ptr addrspace(3) %a, ptr addrspace(3) %b, i1 %cond) "java-method"="0" {
+  %wa = addrspacecast ptr addrspace(3) %a to ptr addrspace(1)
+  %wb = addrspacecast ptr addrspace(3) %b to ptr addrspace(1)
+  br i1 %cond, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:''')
+for i in range(512):
+    print(f"  %phi{i} = phi ptr addrspace(1) [ %wa, %left ], [ %wb, %right ]")
+for i in range(512):
+    print(f"  %sel{i} = select i1 %cond, ptr addrspace(1) %wb, ptr addrspace(1) %wa")
+for kind in ("phi", "sel"):
+    for i in range(512):
+        print(f"  %cmp.{kind}{i} = icmp eq ptr addrspace(1) %{kind}{i}, null")
+        print(f"  call void @observe(i1 %cmp.{kind}{i})")
+print("  ret void\n}")

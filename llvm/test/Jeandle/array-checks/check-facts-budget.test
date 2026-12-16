@@ -1,0 +1,5 @@
+; RUN: %python %S/Inputs/check-facts-budget.py > %t.ll
+; RUN: opt -passes=jeandle-null-check-elimination -verify-each -S %t.ll | FileCheck %s
+; CHECK-LABEL: define i1 @budget(
+; CHECK: %ok = icmp ne ptr %s79, null
+; CHECK: ret i1 %ok

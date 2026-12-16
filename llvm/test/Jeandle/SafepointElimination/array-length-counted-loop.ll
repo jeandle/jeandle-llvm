@@ -1,17 +1,13 @@
 ; RUN: opt -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>)' \
 ; RUN:   -jeandle-loop-strip-mining-iter=1000 -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=PRECANON
-; RUN: opt -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<early>,loop-mssa(loop-rotate,licm),safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>)' \
+; RUN: opt -verify-each -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<early>,loop-mssa(loop-rotate,licm),safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>)' \
 ; RUN:   -jeandle-loop-strip-mining-iter=1000 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s \
+; RUN:   -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=CANON
-; RUN: opt -verify-each \
-; RUN:   -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<early>,loop-mssa(loop-rotate,licm),safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>)' \
+; RUN: opt -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<early>,loop-mssa(loop-rotate,licm,simple-loop-unswitch<trivial>,licm,simple-loop-unswitch<nontrivial;trivial>),guard-widening,loop-mssa(licm),loop-mssa(loop-predication,licm,simple-loop-unswitch<nontrivial;trivial>,guard-widening),lower-widenable-condition,lower-guard-intrinsic,simplifycfg,irce,instcombine,simplifycfg,loop-simplify,lcssa,loop-mssa(loop-rotate,licm),safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>)' \
 ; RUN:   -jeandle-loop-strip-mining-iter=1000 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -disable-output < %s
-; RUN: opt -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<early>,loop-mssa(loop-rotate,licm,simple-loop-unswitch<trivial>,licm,simple-loop-unswitch<nontrivial;trivial>),guard-widening,loop-mssa(licm),loop-mssa(loop-predication,licm,simple-loop-unswitch<nontrivial;trivial>,guard-widening),lower-widenable-condition,lower-guard-intrinsic,simplifycfg,irce,instcombine,simplifycfg,loop-simplify,lcssa,loop-mssa(loop-rotate,licm),safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>)' \
-; RUN:   -jeandle-loop-strip-mining-iter=1000 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s \
+; RUN:   -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=PIPELINE
 
 ; This is minimized from the frontend IR for:

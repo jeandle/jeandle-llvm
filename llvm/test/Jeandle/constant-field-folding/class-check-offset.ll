@@ -51,7 +51,7 @@ define i1 @zero_offset(ptr addrspace(1) %obj) #0 gc "hotspotgc" {
 }
 
 ; CHECK-LABEL: define i1 @secondary_offset(
-; CHECK: call hotspotcc i1 @jeandle.check_instanceof(ptr inttoptr (i64 234569 to ptr), ptr addrspace(1) %obj)
+; CHECK: call hotspotcc i1 @jeandle.checkcast_nonnull_with_offset(ptr inttoptr (i64 234569 to ptr), ptr addrspace(1) %obj, i32 32)
 define i1 @secondary_offset(ptr addrspace(1) %obj) #0 gc "hotspotgc" {
   %r = call hotspotcc i1 @jeandle.check_instanceof(ptr inttoptr (i64 234569 to ptr), ptr addrspace(1) %obj)
   ret i1 %r
@@ -68,7 +68,7 @@ define i1 @klass_primary(ptr %sub) {
 }
 
 ; CHECK-LABEL: define i1 @klass_secondary(
-; CHECK: call hotspotcc i1 @jeandle.check_klass_subtype(ptr %sub, ptr inttoptr (i64 234569 to ptr))
+; CHECK: call hotspotcc i1 @jeandle.check_klass_subtype_with_offset(ptr %sub, ptr inttoptr (i64 234569 to ptr), i32 32)
 define i1 @klass_secondary(ptr %sub) {
   %r = call hotspotcc i1 @jeandle.check_klass_subtype(ptr %sub, ptr inttoptr (i64 234569 to ptr))
   ret i1 %r

@@ -12,12 +12,22 @@
 ; RUN: opt -S --jeandle -O2 --print-pipeline-passes %s > %t.flag.txt 2>&1
 ; RUN: diff %t.passes.txt %t.flag.txt
 ; RUN: not opt -S --jeandle -passes='jeandle<O3>' %s 2>&1 | FileCheck %s --check-prefix=CONFLICT
+; RUN: opt -S -passes='jeandle<O3>' -jeandle-vm-callback-log=%S/Inputs/pre-pea-high-tier-e2e.cblog %s | FileCheck %s --check-prefix=JIT --implicit-check-not='"CG Profile"'
+; RUN: opt -S -passes='jeandle<O3>,default<O3>' -jeandle-vm-callback-log=%S/Inputs/pre-pea-high-tier-e2e.cblog %s | FileCheck %s --check-prefix=GENERIC
 
-define hotspotcc void @pipeline_options() {
+declare void @callee()
+
+define hotspotcc void @pipeline_options() !prof !0 {
 entry:
+  call void @callee()
   ret void
 }
 
+!0 = !{!"function_entry_count", i64 5000}
+
+; JIT: call void @callee()
+; JIT: !{!"function_entry_count", i64 5000}
+; GENERIC: !"CG Profile"
 ; METHOD: jeandle-inline-driver
 ; METHOD: partial-escape-iterative
 ; NOINLINE-NOT: jeandle-inline-driver

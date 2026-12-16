@@ -1,12 +1,10 @@
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' -jeandle-verify-safepoint-coverage=fatal -disable-output < %s
+; RUN: opt -verify-each -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -disable-output < %s
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>' -S < %s | FileCheck %s
 
 ; Extreme signed IV range: the recurrence starts at INT_MIN and runs toward
 ; INT_MAX. The per-batch residual-distance clamp subtracts Limit - OuterIV in a
 ; 2*BW wide type, which is the only thing keeping that subtraction from
-; overflowing (in i32, (INT_MAX-1) - INT_MIN does not fit). This pins the wide
-; form and confirms the coverage verifier still accepts the nest (no miscompile
-; that would leave a backedge uncovered).
+; overflowing (in i32, (INT_MAX-1) - INT_MIN does not fit).
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

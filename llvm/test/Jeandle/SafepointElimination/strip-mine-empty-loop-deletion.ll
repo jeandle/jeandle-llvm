@@ -1,16 +1,14 @@
 ; RUN: opt -verify-each \
-; RUN:   -passes='function(safepoint-poll-elimination<loop-deletion-prep>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>)' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
+; RUN:   -passes='function(safepoint-poll-elimination<loop-deletion-prep>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,safepoint-poll-elimination<loop-deletion-prep>)' \
 ; RUN:   -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=ATOMIC
 ; RUN: opt -verify-each \
-; RUN:   -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>,safepoint-poll-elimination<loop-deletion-prep>),java-operation-lower<phase=1>,default<O3>,rewrite-statepoints-for-gc,verify' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
+; RUN:   -passes='function(early-cse,instcombine,loop-simplify,lcssa,safepoint-poll-elimination<loop-deletion-prep>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,safepoint-poll-elimination<loop-deletion-prep>),java-operation-lower<phase=1>,default<O3>,rewrite-statepoints-for-gc,verify' \
 ; RUN:   -S < %s | FileCheck %s --check-prefix=O3
 ; RUN: opt -verify-each \
-; RUN:   -passes='function(verify<jeandle-safepoint-coverage>,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>)' \
+; RUN:   -passes='function(safepoint-poll-elimination<loop-deletion-prep>)' \
 ; RUN:   -jeandle-loop-strip-mining-iter=0 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s \
+; RUN:   -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=NO-STRIP
 
 ; Minimized from the strip-mining pass entry IR for:

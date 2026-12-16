@@ -16,6 +16,7 @@
 
 namespace llvm::jeandle {
 
+struct PrePEAUnrollBudget;
 inline constexpr uint64_t PrePEAFullUnrollLoopBudget = 1024;
 inline constexpr uint64_t PrePEAFullUnrollFunctionBudget = 4096;
 
@@ -25,6 +26,23 @@ unsigned getPrePEAFullUnrollMaxCount();
 // Allow bounded full unrolling of short allocation consumers before PEA.
 class PrePEAAllocationUnrollHints
     : public PassInfoMixin<PrePEAAllocationUnrollHints> {
+  PrePEAUnrollBudget *Budget;
+
+public:
+  explicit PrePEAAllocationUnrollHints(PrePEAUnrollBudget *Budget = nullptr)
+      : Budget(Budget) {}
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
+
+// Reconsider enclosing loops after a full inner expansion, using fresh
+// analyses and one shared budget for the whole high-tier cluster.
+class PrePEAFullUnroll : public PassInfoMixin<PrePEAFullUnroll> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
+
+class PrePEAAnchorUnrollHintCleanup
+    : public PassInfoMixin<PrePEAAnchorUnrollHintCleanup> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
 };

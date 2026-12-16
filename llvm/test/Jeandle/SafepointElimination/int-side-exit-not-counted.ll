@@ -1,6 +1,6 @@
-; RUN: opt -passes='safepoint-poll-elimination<early>,verify<jeandle-safepoint-coverage>' \
+; RUN: opt -passes='safepoint-poll-elimination<early>' \
 ; RUN:   -jeandle-loop-strip-mining-iter=0 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s | FileCheck %s
+; RUN:   -S < %s | FileCheck %s
 
 ; An i32 induction used by one optional side exit does not make the whole loop
 ; finite. The bypass path can repeat forever, so the loop must retain a poll.

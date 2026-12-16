@@ -1,0 +1,8 @@
+; RUN: %python %S/Inputs/definedness-budget.py | opt -S -verify-each -passes='jeandle-null-check-elimination,jeandle-check-optimization' -pass-remarks-missed=jeandle-check-facts 2>&1 | FileCheck %s
+; CHECK-DAG: retained null check: budget
+; CHECK-DAG: retained range check: budget
+; CHECK-LABEL: define i1 @merged(
+; CHECK: icmp ne ptr addrspace(1)
+; CHECK: icmp ult i32
+; CHECK-LABEL: define i1 @narrow(
+; CHECK: ret i1 true

@@ -17,7 +17,7 @@
 #include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
-#include "llvm/IR/Jeandle/Metadata.h"
+#include "llvm/IR/Jeandle/OopCast.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Statepoint.h"
 
@@ -27,7 +27,7 @@ PreservedAnalyses JeandleNarrowOopMarker::run(Function &F,
                                               FunctionAnalysisManager &) {
   Module *M = F.getParent();
 
-  if (!F.hasFnAttribute(jeandle::Attribute::UseCompressedOops))
+  if (!jeandle::functionUsesCompressedOops(F))
     return PreservedAnalyses::all();
 
   SmallVector<CallBase *, 16> Statepoints;
@@ -37,7 +37,11 @@ PreservedAnalyses JeandleNarrowOopMarker::run(Function &F,
       Statepoints.push_back(CB);
   }
 
-  bool Changed = false;
+  // Code generation also consults the per-function attribute when accepting
+  // the 32-bit narrow-oop pointer layout of a compressed compilation.
+  bool Changed = !F.hasFnAttribute(jeandle::Attribute::UseCompressedOops);
+  if (Changed)
+    F.addFnAttr(jeandle::Attribute::UseCompressedOops);
   LLVMContext &Ctx = M->getContext();
   uint64_t Marker = jeandle::DeoptValueEncoding(
                         0, jeandle::DeoptValueEncoding::NarrowOopMarkerType,

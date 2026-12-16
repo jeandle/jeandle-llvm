@@ -133,6 +133,9 @@ class DeoptValueEncoding {
 
 public:
   enum DeoptValueType {
+    // A reference in a local or expression-stack slot uses T_OBJECT for a
+    // wide oop and T_NARROWOOP for a compressed oop. Both restore one Java
+    // reference slot; the basic type describes the machine location.
     LocalType = 0,
     StackType = 1,
     ArgumentType = 2,

@@ -17,7 +17,8 @@ namespace llvm {
 
 class JavaOperationLower : public PassInfoMixin<JavaOperationLower> {
 public:
-  JavaOperationLower(int Phase) : Phase(Phase) {}
+  explicit JavaOperationLower(int Phase, std::string *Diagnostic = nullptr)
+      : Phase(Phase), Diagnostic(Diagnostic) {}
 
   void printPipeline(raw_ostream &OS,
                      function_ref<StringRef(StringRef)> MapClassName2PassName) {
@@ -30,6 +31,7 @@ public:
 
 private:
   int Phase;
+  std::string *Diagnostic;
 };
 
 } // namespace llvm

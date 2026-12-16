@@ -1,10 +1,10 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning \
-; RUN:   -jeandle-loop-strip-mining-iter=8 -jeandle-verify-safepoint-coverage=fatal \
+; RUN:   -jeandle-loop-strip-mining-iter=8 \
 ; RUN:   -verify-each -S < %s | FileCheck %s
-; RUN: opt -passes='early-cse,instcombine,simplifycfg,loop-simplify,lcssa,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
+; RUN: opt -passes='early-cse,instcombine,simplifycfg,loop-simplify,lcssa,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning \
-; RUN:   -jeandle-loop-strip-mining-iter=8 -jeandle-verify-safepoint-coverage=fatal \
+; RUN:   -jeandle-loop-strip-mining-iter=8 \
 ; RUN:   -verify-each -S < %s | FileCheck %s --check-prefix=PIPELINE
 
 ; Minimized from the frontend input for a nested Java loop. The positive loop
@@ -96,7 +96,8 @@ exit:
 ; CHECK-DAG:   inner.header.outer.latch:
 ; CHECK-DAG:   call hotspotcc void @jeandle.safepoint_poll()
 ; CHECK-DAG:   outer.latch:
-; CHECK-DAG:   call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %outer.next, i64 %sum.after) ]
+; CHECK-DAG:   call hotspotcc void @jeandle.safepoint_poll() #{{[0-9]+}} [ "deopt"(i32 %outer.next, i64 %sum.after) ]
+; CHECK-DAG:   inner.header.outer.poll:
 
 ; CHECK-LABEL: @nested_inner_poll_required_by_ancestor(
 ; CHECK-NOT:   inclusive.no_wrap

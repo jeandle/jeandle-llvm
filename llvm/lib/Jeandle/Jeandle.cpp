@@ -13,10 +13,11 @@
 
 namespace llvm::jeandle {
 
-void optimize(Module &M, TargetMachine *TM, OptimizationLevel Level,
-              PipelineMode Mode) {
+bool optimize(Module &M, TargetMachine *TM, std::string &Diagnostic,
+              OptimizationLevel Level, PipelineMode Mode) {
   Pipeline P(Level, M.getContext(), TM, Mode);
-  P.run(M);
+  Diagnostic = P.run(M);
+  return Diagnostic.empty();
 }
 
 } // end namespace llvm::jeandle

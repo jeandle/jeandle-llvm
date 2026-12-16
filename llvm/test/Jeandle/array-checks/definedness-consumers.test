@@ -1,0 +1,34 @@
+; RUN: %python %S/Inputs/definedness-budget.py consumers > %t.ll
+; RUN: opt -S -verify-each -passes=jeandle-initialized-array-loads %t.ll | FileCheck %s --check-prefix=INIT
+; RUN: opt -S -verify-each -passes=loop-simplify,lcssa,jeandle-invariant-type-checks %t.ll | FileCheck %s --check-prefix=TYPE
+; RUN: opt -S -verify-each -passes=loop-simplify,lcssa,jeandle-affine-check-versioning %t.ll | FileCheck %s --check-prefix=AFFINE
+
+; INIT-LABEL: define i1 @init_length_8(
+; INIT: %value = load
+; INIT-NOT: !nonnull
+; INIT-LABEL: define i1 @init_stored_8(
+; INIT: %value = load
+; INIT-NOT: !nonnull
+; INIT-LABEL: define i1 @init_slot_8(
+; INIT: %value = load
+; INIT-NOT: !nonnull
+; INIT-LABEL: define i1 @init_length_2(
+; INIT: %value = load {{.*}}!nonnull
+; INIT-LABEL: define i1 @init_stored_2(
+; INIT: %value = load {{.*}}!nonnull
+; INIT-LABEL: define i1 @init_slot_2(
+; INIT: %value = load {{.*}}!nonnull
+
+; TYPE-LABEL: define i1 @invariant_8(
+; TYPE: loop:
+; TYPE-NEXT: %ok = call i1 @jeandle.array_store_check
+; TYPE-LABEL: define i1 @invariant_2(
+; TYPE: %ok = call i1 @jeandle.array_store_check
+; TYPE: br i1 %ok, label %loop
+
+; AFFINE-LABEL: define i1 @affine_8(
+; AFFINE-NOT: affine.check
+; AFFINE: %ok = icmp ult i32 %index, 1024
+; AFFINE: br i1 %ok, label %body, label %fail
+; AFFINE-LABEL: define i1 @affine_2(
+; AFFINE: loop.affine.check:

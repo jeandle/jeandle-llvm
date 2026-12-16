@@ -21,8 +21,21 @@ public:
 
   static constexpr const char *HeapBase = "heap-base";
 
+  // A Java method compilation carries one
+  // !{i1 UseCompressedOops, i1 ZeroHeapBase} operand. The second flag is
+  // absent in compilations that recorded only whether references are
+  // compressed.
   static constexpr const char *JavaMethodCompilation =
       "java-method-compilation";
+
+  // Size of the null page used by the implicit-check machine pass.
+  static constexpr const char *NullCheckPageSize =
+      "jeandle.null-check-page-size";
+
+  // VM authorization to fault on the first page at a nonzero heap base.
+  // Both flags are absent when the page is not protected.
+  static constexpr const char *HeapGuardSize = "jeandle.heap-guard-size";
+  static constexpr const char *HeapGuardShift = "jeandle.heap-guard-shift";
 
   static constexpr const char *DynamicCallPatchSize = "dynamic-call-patch-size";
 
@@ -34,12 +47,21 @@ public:
 
   static constexpr const char *InlineScopeID = "inline-scope-id";
 
+  // Bytecode origin of a throwing check and its comparison.
+  static constexpr const char *NullCheck = "jeandle.null.check";
+  static constexpr const char *RangeCheck = "jeandle.range.check";
+
+  // Positive permission for a cold null failure with recompilation feedback.
+  // The deopt call retains it when the guarding branch is widened or rebuilt.
+  static constexpr const char *ImplicitNullCheck =
+      "jeandle-implicit-null-check";
+
   // Set by inclusive loop versioning on the latch of the slow-path clone so the
   // later strip-mining pass skips it instead of trying to version it again.
   static constexpr const char *InclusiveSlowPath = "jeandle.inclusive.slow";
 
-  static constexpr const char *SkipSafepointCoverageVerifier =
-      "skip-safepoint-coverage-verifier";
+  // Maximum iterations of the bounded inner loop of a Java long counted loop.
+  static constexpr const char *LongCountedInner = "jeandle.long.counted.inner";
 };
 
 enum AddrSpace : unsigned {

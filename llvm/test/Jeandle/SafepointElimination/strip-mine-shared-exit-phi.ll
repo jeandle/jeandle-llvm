@@ -10,7 +10,7 @@
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
-define i64 @dup(i64 %n) "java-method" {
+define i64 @dup(i64 noundef %n) "java-method" {
 entry:
   br label %header
 

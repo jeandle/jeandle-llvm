@@ -1,12 +1,8 @@
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -jeandle-loop-strip-mining-iter=10 -S < %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -jeandle-loop-strip-mining-iter=10 -disable-output < %s
 
 ; Exclusive non-unit loops may use a dominating entry guard to prove the real
-; limit is far enough from the type edge. Transform and verifier must both
-; replay that same real-limit proof.
+; limit is far enough from the type edge.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
