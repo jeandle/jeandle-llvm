@@ -10,10 +10,8 @@
 
 #include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
 #include "LoopInduction.h"
-#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
-#include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -36,6 +34,10 @@ using namespace llvm;
 #define DEBUG_TYPE "safepoint-budget-strip-mining"
 
 namespace {
+
+// Both the independent counter and the later limit clamp need enough
+// iterations to amortize the extra control flow.
+constexpr unsigned MinProfiledTrips = 16;
 
 constexpr StringLiteral CloneCostMetadata =
     "jeandle.safepoint.clone.instructions";
@@ -375,8 +377,9 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
   auto &LI = AM.getResult<LoopAnalysis>(F);
   if (LI.empty())
     return PreservedAnalyses::all();
-  ReversePostOrderTraversal<const Function *> RPOT(&F);
-  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+  jeandle::SafepointLoopTrees Trees(F, LI, AM, Work);
+  auto Loops = Trees.getLoopsInPreorder();
+  if (Loops.empty())
     return PreservedAnalyses::all();
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
@@ -391,9 +394,14 @@ PreservedAnalyses SafepointBudgetStripMining::run(Function &F,
     std::optional<PollingIterationPlan> Clone;
   };
   SmallVector<BatchPlan, 4> Plans;
-  for (Loop *L : LI.getLoopsInPreorder()) {
+  for (Loop *L : Loops) {
     if (!A.checkLoop(*L))
       break;
+    if (!L->isInnermost())
+      continue;
+    if (auto Trips = jeandle::getSourceTripEstimate(*L);
+        Trips && *Trips < MinProfiledTrips)
+      continue;
     if (DeferEmptyLoopDeletion) {
       bool Deferred = false;
       for (Loop *Ancestor = L; Ancestor; Ancestor = Ancestor->getParentLoop())
@@ -585,7 +593,6 @@ std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE,
   // Use the natural exit profile, not the synthetic budget backedge, to
   // avoid that setup on short scans. A post-tested loop executes once
   // plus the number of continuations per natural exit.
-  constexpr unsigned MinProfiledTrips = 16;
   uint64_t More, Finish;
   if (getNaturalWeights(*Exit, Latch, More, Finish) && Finish &&
       More / Finish < MinProfiledTrips - 1)

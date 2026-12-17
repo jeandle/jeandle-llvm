@@ -39,7 +39,28 @@ fail:
   unreachable
 }
 
-; A null test in the inlined body consumes the profiled fact.
+; A returned integer choice has no control flow to specialize. Its use by
+; the return poll's frame state does not justify adding a guard either.
+define i32 @choice(ptr addrspace(1) %arg) {
+; CHECK-LABEL: define i32 @choice(
+; CHECK: %isnull = icmp eq ptr addrspace(1) %arg, null
+; CHECK-NEXT: %value = select i1 %isnull, i32 19, i32 23
+; CHECK-NEXT: call void @state() [ "deopt"(i32 %value) ]
+; CHECK-NEXT: ret i32 %value
+entry:
+  %ok = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 true)
+  br i1 %ok, label %pass, label %fail
+pass:
+  %isnull = icmp eq ptr addrspace(1) %arg, null
+  %value = select i1 %isnull, i32 19, i32 23
+  call void @state() ["deopt"(i32 %value)]
+  ret i32 %value
+fail:
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 2) ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %r
+}
+
+; Specialization can still eliminate a conditional call.
 define i32 @inlined(ptr addrspace(1) %arg) {
 ; CHECK-LABEL: define i32 @inlined(
 ; CHECK: icmp {{eq|ne}} ptr addrspace(1) %arg, null
@@ -50,8 +71,12 @@ entry:
   br i1 %ok, label %pass, label %fail
 pass:
   %isnull = icmp eq ptr addrspace(1) %arg, null
-  %value = select i1 %isnull, i32 2, i32 3
-  ret i32 %value
+  br i1 %isnull, label %null, label %notnull
+null:
+  ret i32 2
+notnull:
+  call void @opaque(ptr addrspace(1) %arg)
+  ret i32 3
 fail:
   %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 2) ["deopt"(ptr addrspace(1) %arg)]
   ret i32 %r

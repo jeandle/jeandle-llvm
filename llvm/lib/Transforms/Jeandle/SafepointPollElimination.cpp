@@ -9,13 +9,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
-#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Analysis/CFG.h"
-#include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -505,13 +502,13 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
                     << F.getName() << "\n");
 
   auto &LI = AM.getResult<LoopAnalysis>(F);
-  ReversePostOrderTraversal<const Function *> RPOT(&F);
-  bool HasIrreducibleCFG = containsIrreducibleCFG<const BasicBlock *>(RPOT, LI);
+  jeandle::SafepointWorkBudget Work;
+  jeandle::SafepointLoopTrees Trees(F, LI, AM, Work);
+  bool HasIrreducibleCFG = Trees.hasIrreducibleCFG();
   if (HasIrreducibleCFG &&
       Mode == SafepointPollEliminationMode::LoopDeletionPrep)
     return PreservedAnalyses::all();
 
-  jeandle::SafepointWorkBudget Work;
   if (Mode == SafepointPollEliminationMode::LoopDeletionPrep) {
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
@@ -547,28 +544,17 @@ PreservedAnalyses SafepointPollElimination::run(Function &F,
     PA.abandon<ScalarEvolutionAnalysis>();
     AM.invalidate(F, PA);
     auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-    auto Loops = LI.getLoopsInPreorder();
-    if (HasIrreducibleCFG) {
-      // A natural loop may contain an irreducible cycle, or supply its
-      // only poll. Optimize only entire, independently reducible SCCs.
-      auto &CI = AM.getResult<CycleAnalysis>(F);
-      SmallPtrSet<Loop *, 8> Independent;
-      for (Cycle *Top : CI.toplevel_cycles()) {
-        Loop *Root = LI.getLoopFor(Top->getHeader());
-        if (Root && Root->getHeader() == Top->getHeader() &&
-            Root->getNumBlocks() == Top->getNumBlocks() &&
-            llvm::all_of(depth_first(Top), [&](Cycle *C) {
-              return Work.spend() && C->isReducible();
-            }))
-          Independent.insert(Root);
-      }
-      llvm::erase_if(Loops, [&](Loop *L) {
-        return !Independent.contains(L->getOutermostLoop());
-      });
+    // Only an ancestor can rely on a descendant's retained poll. Commit
+    // each reducible top-level tree as a unit, sharing the function budget.
+    for (Loop *Root : llvm::reverse(LI)) {
+      if (Work.exhausted())
+        break;
+      if (!Trees.contains(Root))
+        continue;
+      Changed |= completeLoopPollDeletion(
+          LI, DT, SE, Mode, DeferEmptyLoopDeletion && !HasIrreducibleCFG, Work,
+          Root->getLoopsInPreorder());
     }
-    Changed |= completeLoopPollDeletion(
-        LI, DT, SE, Mode, DeferEmptyLoopDeletion && !HasIrreducibleCFG, Work,
-        Loops);
   }
 
   if (!HasIrreducibleCFG)

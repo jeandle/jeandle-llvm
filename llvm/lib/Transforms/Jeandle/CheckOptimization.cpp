@@ -474,7 +474,11 @@ public:
 // side and the check executes before every backedge. Restore that form for
 // predication and range-check elimination without changing other cmp users.
 class PrepareLoopCheckExits : public PassInfoMixin<PrepareLoopCheckExits> {
+  bool Late;
+
 public:
+  explicit PrepareLoopCheckExits(bool Late) : Late(Late) {}
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
     auto &LI = FAM.getResult<LoopAnalysis>(F);
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
@@ -495,6 +499,12 @@ public:
         break;
       BasicBlock *Latch = L->getLoopLatch();
       if (!Latch || !L->getLoopPredecessor())
+        continue;
+      // After strip mining a checked sibling can bring an already unchecked
+      // batch back through this pass. With only the latch exit there is no
+      // side check to predicate. Keep LFTR's exact equality count available
+      // for runtime unrolling, especially when the batch limit is clamped.
+      if (Late && L->isInnermost() && L->getExitingBlock() == Latch)
         continue;
       EligibleLoops.insert(L);
       if (auto *BI = dyn_cast<BranchInst>(Latch->getTerminator()))
@@ -1021,19 +1031,33 @@ static bool hasLoopCheck(Function &F, LoopInfo &LI) {
 // Boolean results are often widened to int or selected into a frame-state
 // slot. Such encodings alone do not justify speculation. An inconclusive
 // search simply leaves the original Java null tests in place.
-static bool hasProgramUse(Use &U, unsigned &Budget, unsigned Depth = 0) {
+static bool hasSpecializableUse(Use &U, unsigned &Budget, unsigned Depth = 0) {
   if (!Budget || Depth == 8)
     return false;
   --Budget;
   auto *I = cast<Instruction>(U.getUser());
   if (auto *CB = dyn_cast<CallBase>(I))
     return !CB->isBundleOperand(&U);
+  // Returning a null test or a choice of integer constants already needs
+  // just one comparison. A speculative guard would keep that comparison
+  // and add a deopt edge. Other uses can still justify specialization.
+  if (isa<ReturnInst>(I)) {
+    if (Depth == 0)
+      return false;
+    if (Depth == 1) {
+      if (isa<ZExtInst, SExtInst>(U.get()))
+        return false;
+      if (auto *Select = dyn_cast<SelectInst>(U.get()))
+        return !isa<ConstantInt>(Select->getTrueValue()) ||
+               !isa<ConstantInt>(Select->getFalseValue());
+    }
+  }
   if (!isa<CastInst, SelectInst, BinaryOperator, FreezeInst, PHINode>(I))
     return true;
   for (Use &Next : I->uses()) {
     if (!Budget)
       break;
-    if (hasProgramUse(Next, Budget, Depth + 1))
+    if (hasSpecializableUse(Next, Budget, Depth + 1))
       return true;
   }
   return false;
@@ -1265,7 +1289,7 @@ static bool resolveArgumentNullProfiles(Function &F,
         for (Use &UseOfTest : Cmp->uses()) {
           if (!Budget)
             break;
-          if (hasProgramUse(UseOfTest, Budget))
+          if (hasSpecializableUse(UseOfTest, Budget))
             It->second.push_back(&UseOfTest);
         }
       }
@@ -1798,7 +1822,7 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     else if (Guards)
       PM.addPass(GuardWideningPass());
     if (HasLoops) {
-      PM.addPass(PrepareLoopCheckExits());
+      PM.addPass(PrepareLoopCheckExits(Late));
       LoopPassManager Predication;
       if (Guards)
         Predication.addPass(LoopPredicationPass());

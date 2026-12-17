@@ -10,8 +10,12 @@
 
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "LoopInduction.h"
+#include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -27,6 +31,7 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 
 using namespace llvm;
 
@@ -75,6 +80,39 @@ bool jeandle::SafepointWorkBudget::checkDepth(Loop &L) {
     }
   }
   return true;
+}
+
+jeandle::SafepointLoopTrees::SafepointLoopTrees(Function &F, LoopInfo &LI,
+                                                FunctionAnalysisManager &AM,
+                                                SafepointWorkBudget &Work)
+    : LI(LI) {
+  ReversePostOrderTraversal<const Function *> RPOT(&F);
+  Irreducible = containsIrreducibleCFG<const BasicBlock *>(RPOT, LI);
+  if (!Irreducible || LI.empty())
+    return;
+
+  auto &CI = AM.getResult<CycleAnalysis>(F);
+  for (Cycle *Top : CI.toplevel_cycles()) {
+    Loop *Root = LI.getLoopFor(Top->getHeader());
+    if (Root && Root->getHeader() == Top->getHeader() &&
+        Root->getNumBlocks() == Top->getNumBlocks() &&
+        llvm::all_of(depth_first(Top), [&](Cycle *C) {
+          return Work.spend() && C->isReducible();
+        }))
+      Independent.insert(Root);
+    if (Work.exhausted())
+      break;
+  }
+}
+
+SmallVector<Loop *, 4> jeandle::SafepointLoopTrees::getLoopsInPreorder() const {
+  if (!Irreducible)
+    return LI.getLoopsInPreorder();
+  SmallVector<Loop *, 4> Loops;
+  for (Loop *Root : llvm::reverse(LI))
+    if (contains(Root))
+      Loops.append(Root->getLoopsInPreorder());
+  return Loops;
 }
 
 std::optional<jeandle::SafepointClonePlan>
@@ -886,6 +924,7 @@ bool jeandle::SafepointLoopAnalysis::hasCoverage(Loop &L, bool CallsOnly) {
 // apply a total work bound to Java nests. Use the lightweight-loop
 // budget from Graal's LoopSafepointEliminationPhase with an instruction
 // count in place of profile-weighted cycles.
+// apply a total work bound to Java nests.
 uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
   auto It = NestWorkCache.find(&L);
   if (It != NestWorkCache.end())
@@ -1291,6 +1330,32 @@ void jeandle::SafepointLoopAnalysis::excludePlannedPolls(Loop &L) {
     for (Instruction &I : *BB)
       if (isSafepointPoll(I))
         PendingPolls.insert(cast<CallInst>(&I));
+}
+
+// A side exit or an llvm.expect hint cannot supply the required frequencies.
+std::optional<unsigned> jeandle::getSourceTripEstimate(Loop &L) {
+  BasicBlock *Latch = L.getLoopLatch();
+  auto *Br = Latch ? dyn_cast<BranchInst>(Latch->getTerminator()) : nullptr;
+  if (!Br || !Br->isConditional() || hasBranchWeightOrigin(*Br) ||
+      L.getExitingBlock() != Latch)
+    return std::nullopt;
+  // The generic loop attribute reader sign-extends narrow operands.
+  if (auto *MD = findOptionMDForLoop(&L, LLVMLoopEstimatedTripCount)) {
+    if (MD->getNumOperands() != 2)
+      return std::nullopt;
+    auto *Count = mdconst::dyn_extract<ConstantInt>(MD->getOperand(1));
+    if (!Count || Count->isZero() || Count->getValue().getActiveBits() > 32)
+      return std::nullopt;
+    return Count->getZExtValue();
+  }
+  // The branch-weight reader requires both weights to fit in uint32_t.
+  auto *Weights = getValidBranchWeightMDNode(*Br);
+  if (!Weights)
+    return std::nullopt;
+  for (const MDOperand &Op : drop_begin(Weights->operands()))
+    if (mdconst::extract<ConstantInt>(Op)->getValue().getActiveBits() > 32)
+      return std::nullopt;
+  return getLoopEstimatedTripCount(&L);
 }
 
 void jeandle::dropSourceTripCount(Loop &L) {
