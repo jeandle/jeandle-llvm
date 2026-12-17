@@ -23,7 +23,6 @@
 #include "llvm/Transforms/Jeandle/CheckFacts.h"
 #include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
-#include "llvm/Transforms/Scalar/SimpleLoopUnswitch.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
@@ -33,9 +32,9 @@ using namespace llvm;
 
 static CallInst *typePredicate(Instruction &I) {
   auto *CI = dyn_cast<CallInst>(&I);
-  if (!CI || CI->hasOperandBundles() || CI->isConvergent() ||
-      CI->cannotDuplicate() || CI->doesNotReturn() || CI->isMustTailCall() ||
-      !CI->doesNotThrow() || !CI->hasFnAttr("gc-leaf-function"))
+  if (!CI || CI->hasOperandBundles() || !jeandle::canCloneCheckCall(*CI) ||
+      CI->doesNotReturn() || CI->isMustTailCall() || !CI->doesNotThrow() ||
+      !CI->hasFnAttr("gc-leaf-function"))
     return nullptr;
   Function *Callee = CI->getCalledFunction();
   if (!Callee || Callee->isVarArg() ||
@@ -157,6 +156,7 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
     Instruction *Point = Preheader->getTerminator();
     ICFLoopSafetyInfo Safety;
     bool HaveSafety = false;
+    std::optional<bool> CanClone;
     for (BasicBlock *BB : L->blocks()) {
       // Each call is considered only for its innermost loop.
       if (LI.getLoopFor(BB) != L)
@@ -197,6 +197,14 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
         }
         if (!Safety.isGuaranteedToExecute(*CI, &DT, L))
           continue;
+        // Only the per-element case needs a fast and a slow version.
+        // An invariant predicate can move even if its loop cannot be copied.
+        if (Source) {
+          if (!CanClone)
+            CanClone = jeandle::canCloneCheckLoop(*L);
+          if (!*CanClone)
+            continue;
+        }
         Moves.push_back({CI, Point, Source});
       }
       if (Candidates > 256)
@@ -207,15 +215,6 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
   }
   if (Moves.empty())
     return PreservedAnalyses::all();
-
-  // Unswitching visits the entire function and cannot assign fresh HotSpot
-  // call-site IDs. Each top-level loop includes all its nested blocks.
-  for (Loop *Top : LI)
-    for (BasicBlock *BB : Top->blocks())
-      for (Instruction &I : *BB)
-        if (auto *CB = dyn_cast<CallBase>(&I))
-          if (!jeandle::canCloneCheckCall(*CB))
-            return PreservedAnalyses::all();
 
   // Class identity and subtype membership are fixed for these live objects.
   // The predicate may update the secondary-super cache, so retain the call's
@@ -248,7 +247,7 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
   // transform. LLVM owns versioning, exit state, and profitability decisions.
   FunctionPassManager PM;
   PM.addPass(LCSSAPass());
-  PM.addPass(createFunctionToLoopPassAdaptor(SimpleLoopUnswitchPass(true)));
+  PM.addPass(createFunctionToLoopPassAdaptor(UnswitchCheckLoop()));
   PM.addPass(InstCombinePass());
   PM.addPass(SimplifyCFGPass());
   // Restore dedicated preheaders on the success edge for length motion.

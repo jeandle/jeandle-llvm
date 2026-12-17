@@ -20,6 +20,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Jeandle/Attributes.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/IR/Jeandle/Metadata.h"
@@ -34,6 +35,12 @@ using namespace llvm;
 
 namespace {
 
+bool isKnownSubtype(const jeandle::JavaType &Type, uintptr_t SuperKlass,
+                    const jeandle::VMCallbacks &CB) {
+  return (Type.isKnown() && CB.IsSubtype(Type.Klass, SuperKlass)) ||
+         Type.Interfaces.contains(SuperKlass);
+}
+
 /// The caller must establish non-nullness before querying JavaType.
 std::optional<bool> evaluateObjectCheck(Value *Obj, uintptr_t SuperKlass,
                                         Instruction *Context,
@@ -45,8 +52,7 @@ std::optional<bool> evaluateObjectCheck(Value *Obj, uintptr_t SuperKlass,
 
   jeandle::JavaType ObjType =
       jeandle::getJavaType(Obj, &DT, Context, IsNullEdge);
-  if ((ObjType.isKnown() && CB.IsSubtype(ObjType.Klass, SuperKlass)) ||
-      ObjType.Interfaces.contains(SuperKlass))
+  if (isKnownSubtype(ObjType, SuperKlass, CB))
     return true;
 
   if (ObjType.isKnown() &&
@@ -59,6 +65,44 @@ std::optional<bool> evaluateObjectCheck(Value *Obj, uintptr_t SuperKlass,
       return false;
 
   return std::nullopt;
+}
+
+/// An array store accepts null unconditionally. For all non-null values the
+/// component of the *actual* array class must accept the value's upper bound.
+/// A declared array type alone is insufficient because arrays are covariant.
+bool isRedundantArrayStoreCheck(CallInst &Check, const jeandle::VMCallbacks &CB,
+                                DominatorTree &DT,
+                                jeandle::IsNullEdgeOracle IsNullEdge) {
+  Function *Op = Check.getCalledFunction();
+  if (!CB.ArrayElementKlass || Op->isVarArg() || Check.arg_size() != 2 ||
+      Check.getFunctionType() != Op->getFunctionType() ||
+      Check.getCallingConv() != CallingConv::Hotspot_JIT ||
+      Op->getCallingConv() != CallingConv::Hotspot_JIT ||
+      !Check.getType()->isIntegerTy(1) || Check.hasOperandBundles() ||
+      Check.isMustTailCall() || !Check.doesNotThrow() ||
+      !Check.hasFnAttr("gc-leaf-function") || Check.isConvergent() ||
+      Check.cannotDuplicate() || Check.doesNotReturn() ||
+      Check.hasFnAttr(jeandle::Attribute::StatepointID))
+    return false;
+
+  Value *Stored = Check.getArgOperand(0);
+  Value *Array = Check.getArgOperand(1);
+  if (!jeandle::isWideOopType(Stored->getType()) ||
+      !jeandle::isWideOopType(Array->getType()) ||
+      !Check.paramHasAttr(1, Attribute::NonNull))
+    return false;
+  if (isa<ConstantPointerNull>(Stored))
+    return true;
+  auto ArrayType = jeandle::getJavaType(Array, &DT, &Check, IsNullEdge);
+  if (!ArrayType.isKnown() || !ArrayType.Exact)
+    return false;
+  uintptr_t Element = CB.ArrayElementKlass(ArrayType.Klass);
+  if (!Element)
+    return false;
+  if (CB.IsObjectKlass(Element))
+    return true;
+  auto StoredType = jeandle::getJavaType(Stored, &DT, &Check, IsNullEdge);
+  return isKnownSubtype(StoredType, Element, CB);
 }
 
 /// Match only the direct JavaOp, without crossing pointer wrappers or freeze.
@@ -112,7 +156,9 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
   Function *OffsetSubtypeFn =
       M->getFunction("jeandle.check_klass_subtype_with_offset");
   Function *SubtypeFn = M->getFunction("jeandle.check_klass_subtype");
-  if (!CheckFn && !OffsetCheckFn && !SubtypeFn && !OffsetSubtypeFn)
+  Function *StoreFn =
+      FoldArrayStores ? M->getFunction("jeandle.array_store_check") : nullptr;
+  if (!CheckFn && !OffsetCheckFn && !SubtypeFn && !OffsetSubtypeFn && !StoreFn)
     return PreservedAnalyses::all();
 
   DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
@@ -124,16 +170,21 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
   LazyValueInfo &LVI = FAM.getResult<LazyValueAnalysis>(F);
   LVINullEdgeOracle IsNullEdge{LVI};
 
-  // Collect check_instanceof and check_klass_subtype calls. CallInst only:
+  // Collect type predicates and array-store checks. CallInst only:
   // the check helpers are never emitted as invokes, and an invoke must not be
   // erased like a call (it is a terminator) — an invoke-form check simply
   // stays unfolded.
   SmallVector<CallInst *, 16> Checks;
   SmallVector<CallInst *, 16> SubtypeChecks;
+  SmallVector<CallInst *, 4> StoreChecks;
   for (auto &I : instructions(F)) {
     auto *Check = dyn_cast<CallInst>(&I);
     if (!Check)
       continue;
+    if (StoreFn && Check->getCalledFunction() == StoreFn) {
+      StoreChecks.push_back(Check);
+      continue;
+    }
     auto Kind = jeandle::getJavaTypeCheckKind(Check);
     if (Kind == jeandle::JavaTypeCheckKind::NonNullObject)
       Checks.push_back(Check);
@@ -186,6 +237,10 @@ PreservedAnalyses TypeCheckElimination::run(Function &F,
       Folds.push_back(
           {CheckCB, ConstantInt::get(CheckCB->getType(), *Result ? 1 : 0)});
   }
+
+  for (CallInst *Store : StoreChecks)
+    if (isRedundantArrayStoreCheck(*Store, *CB, DT, IsNullEdge))
+      Folds.push_back({Store, ConstantInt::getTrue(F.getContext())});
 
   // --- Apply all folds ---
   bool Changed = false;

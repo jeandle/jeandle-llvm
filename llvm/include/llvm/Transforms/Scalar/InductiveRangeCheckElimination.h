@@ -14,13 +14,21 @@
 #ifndef LLVM_TRANSFORMS_SCALAR_INDUCTIVERANGECHECKELIMINATION_H
 #define LLVM_TRANSFORMS_SCALAR_INDUCTIVERANGECHECKELIMINATION_H
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/IR/PassManager.h"
 
 namespace llvm {
 
+class Loop;
+
 class IRCEPass : public PassInfoMixin<IRCEPass> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+
+  /// Consult Filter before constraining a loop with a safe iteration range.
+  /// Loop simplification and branch canonicalization still apply to all loops.
+  PreservedAnalyses runWithLoopFilter(Function &F, FunctionAnalysisManager &AM,
+                                      function_ref<bool(const Loop &)> Filter);
 };
 
 } // end namespace llvm

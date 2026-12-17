@@ -8,6 +8,7 @@ declare hotspotcc ptr @jeandle.load_klass(ptr addrspace(1)) nounwind "gc-leaf-fu
 declare hotspotcc i1 @jeandle.check_instanceof(ptr, ptr addrspace(1)) nounwind "gc-leaf-function"
 declare void @llvm.experimental.deoptimize.isVoid(...)
 declare void @probe(i32)
+declare void @sibling(i32)
 declare hotspotcc i32 @jeandle.arraylength(ptr addrspace(1)) nounwind "gc-leaf-function"
 !java-method-compilation = !{!2}
 !2 = !{i1 true}
@@ -42,6 +43,9 @@ define void @copy(ptr addrspace(1) noundef nonnull %src, ptr addrspace(1) nounde
 ; CHECK: %[[I:.*]] = phi i32 [ %i, %loop ]
 ; CHECK: %[[V:.*]] = phi ptr addrspace(1) [ %oop, %loop ]
 ; CHECK: @llvm.experimental.deoptimize.isVoid() [ "deopt"(ptr addrspace(1) %dst, ptr addrspace(1) %[[V]], i32 %[[I]]) ]
+; CHECK: call void @sibling(i32 %j)
+; CHECK-NOT: call void @sibling
+; CHECK: }
 entry:
   %enter = icmp sgt i32 %n, 0
   br i1 %enter, label %pre, label %exit
@@ -68,6 +72,15 @@ fail:
   call void (...) @llvm.experimental.deoptimize.isVoid() [ "deopt"(ptr addrspace(1) %dst, ptr addrspace(1) %oop, i32 %i) ]
   ret void
 exit:
+  ; This independent loop cannot be cloned. The array copy still can.
+  br label %other
+other:
+  %j = phi i32 [0, %exit], [%inc, %other]
+  call void @sibling(i32 %j) "statepoint-id"="7"
+  %inc = add i32 %j, 1
+  %again = icmp slt i32 %inc, %n
+  br i1 %again, label %other, label %done
+done:
   ret void
 }
 

@@ -221,7 +221,9 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // type queries rely on.
   PreCHACleanup.addPass(RecoverTypeInfo());
   PreCHACleanup.addPass(InstSimplifyPass());
-  PreCHACleanup.addPass(TypeCheckElimination());
+  // Leave array stores to PEA's virtual-object model. Post-inline TCE
+  // handles the remaining checks even when PEA is disabled.
+  PreCHACleanup.addPass(TypeCheckElimination(/*FoldArrayStores=*/false));
   PreCHACleanup.addPass(RepeatedConstantFolding());
   PreCHACleanup.addPass(EarlyCSEPass());
   PreCHACleanup.addPass(InstCombinePass());

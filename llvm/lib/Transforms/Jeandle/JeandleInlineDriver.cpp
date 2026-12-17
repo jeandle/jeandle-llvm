@@ -208,7 +208,7 @@ static PreservedAnalyses runRootInstSimplify(Module &M,
   FunctionPassManager FPM;
   FPM.addPass(InstSimplifyPass());
   FPM.addPass(RecoverTypeInfo());
-  FPM.addPass(TypeCheckElimination());
+  FPM.addPass(TypeCheckElimination(/*FoldArrayStores=*/false));
   FPM.addPass(RepeatedConstantFolding());
   FPM.addPass(EarlyCSEPass());
   FPM.addPass(InstCombinePass());
