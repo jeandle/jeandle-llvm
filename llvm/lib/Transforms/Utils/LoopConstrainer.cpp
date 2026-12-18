@@ -2,6 +2,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
@@ -517,7 +518,7 @@ void LoopConstrainer::cloneLoop(LoopConstrainer::ClonedLoop &Result,
 
 LoopConstrainer::RewrittenRangeInfo LoopConstrainer::changeIterationSpaceEnd(
     const LoopStructure &LS, BasicBlock *Preheader, Value *ExitSubloopAt,
-    BasicBlock *ContinuationBlock) const {
+    BasicBlock *ContinuationBlock, bool UseUnsignedBackedge) const {
   // We start with a loop with a single latch:
   //
   //    +--------------------+
@@ -624,7 +625,9 @@ LoopConstrainer::RewrittenRangeInfo LoopConstrainer::changeIterationSpaceEnd(
   LS.LatchBr->setSuccessor(LS.LatchBrExitIdx, RRI.ExitSelector);
   B.SetInsertPoint(LS.LatchBr);
   Value *IndVarBase = NoopOrExt(LS.IndVarBase);
-  Value *TakeBackedgeLoopCond = B.CreateICmp(Pred, IndVarBase, ExitSubloopAt);
+  auto BackedgePred = UseUnsignedBackedge ? ICmpInst::ICMP_ULT : Pred;
+  Value *TakeBackedgeLoopCond =
+      B.CreateICmp(BackedgePred, IndVarBase, ExitSubloopAt);
 
   Value *CondForBranch = LS.LatchBrExitIdx == 1
                              ? TakeBackedgeLoopCond
@@ -722,6 +725,70 @@ Loop *LoopConstrainer::createClonedLoopStructure(Loop *Original, Loop *Parent,
   return &New;
 }
 
+// A bounded latch recurrence may be computed by a wrapping offset. Only
+// transfer the no-wrap proof to the actual update of the header PHI.
+static BinaryOperator *getIVUpdate(const LoopStructure &LS) {
+  auto *Update = dyn_cast<BinaryOperator>(LS.IndVarBase);
+  PHINode *IV;
+  Value *Start, *Step;
+  if (!Update || !matchSimpleRecurrence(Update, IV, Start, Step) ||
+      IV->getParent() != LS.Header)
+    return nullptr;
+
+  if (Update->getOpcode() == Instruction::Add)
+    return Step == LS.IndVarStep ? Update : nullptr;
+
+  // Subtracting INT_MIN and adding INT_MIN wrap in opposite directions.
+  auto *C = dyn_cast<ConstantInt>(Step);
+  if (Update->getOpcode() != Instruction::Sub || Update->getOperand(0) != IV ||
+      !C || C->isMinValue(/*IsSigned=*/true) ||
+      -C->getValue() != cast<ConstantInt>(LS.IndVarStep)->getValue())
+    return nullptr;
+  return Update;
+}
+
+// An update can step past the limit and wrap back into the main loop.
+// A finite trip count inferred from a check we are removing does not rule
+// this out. Check the constrained range in the original IV width.
+static bool canReachLimitWithoutWrap(const LoopStructure &LS,
+                                     const LoopConstrainer::SubRanges &SR,
+                                     ScalarEvolution &SE) {
+  const APInt &Step = cast<ConstantInt>(LS.IndVarStep)->getValue();
+  if (Step.isOne() || Step.isAllOnes())
+    return true;
+
+  bool Signed = LS.IsSignedPredicate;
+  bool Inc = LS.IndVarIncreasing;
+  unsigned Bits = Step.getBitWidth();
+  APInt Extreme =
+      Signed ? APInt::getSignedMaxValue(Bits) : APInt::getMaxValue(Bits);
+  if (!Inc)
+    Extreme.flipAllBits();
+
+  // The last representable IV is at most |Step| - 1 away from the
+  // extreme. A constant start gives us the exact distance.
+  APInt Stride = Step.abs();
+  APInt Gap = Stride - 1;
+  if (auto *Start = dyn_cast<ConstantInt>(LS.IndVarStart)) {
+    const APInt &First = Start->getValue();
+    APInt Distance = Inc ? Extreme - First : First - Extreme;
+    Gap = Distance.urem(Stride);
+  }
+  APInt Last = Inc ? Extreme - Gap : Extreme + Gap;
+
+  const auto &End = Inc ? SR.HighLimit : SR.LowLimit;
+  const SCEV *Limit = End ? *End : SE.getSCEV(LS.LoopExitAt);
+  unsigned Width = Limit->getType()->getIntegerBitWidth();
+  Last = Signed ? Last.sext(Width) : Last.zext(Width);
+  // A constrained lower bound is inclusive. All other limits are exclusive.
+  auto Pred = Inc ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_SGE;
+  if (!Inc && End)
+    Pred = ICmpInst::ICMP_SGT;
+  return SE.isKnownPredicate(Signed ? Pred
+                                    : ICmpInst::getUnsignedPredicate(Pred),
+                             Limit, SE.getConstant(Last));
+}
+
 bool LoopConstrainer::run() {
   BasicBlock *Preheader = OriginalLoop.getLoopPreheader();
   assert(Preheader != nullptr && "precondition!");
@@ -743,6 +810,31 @@ bool LoopConstrainer::run() {
       Increasing ? SR.LowLimit.has_value() : SR.HighLimit.has_value();
   bool NeedsPostLoop =
       Increasing ? SR.HighLimit.has_value() : SR.LowLimit.has_value();
+
+  // For an inverted increasing latch the parser permits a start above
+  // the inclusive bound by less than a stride. Without a post-loop entry
+  // test, the first iteration must satisfy the bound as well.
+  const LoopStructure &LS = MainLoopStructure;
+  if (Increasing && !NeedsPostLoop && LS.LatchBrExitIdx == 0 &&
+      !cast<ConstantInt>(LS.IndVarStep)->isOne() &&
+      !SE.isLoopEntryGuardedByCond(
+          &OriginalLoop,
+          IsSignedPredicate ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_ULT,
+          SE.getSCEV(LS.IndVarStart), SE.getSCEV(LS.LoopExitAt)))
+    return false;
+
+  BinaryOperator *Update = IsSignedPredicate ? getIVUpdate(LS) : nullptr;
+  bool HasNSW = Update && Update->hasNoSignedWrap();
+  bool UseUnsignedBackedge = !HasNSW && !canReachLimitWithoutWrap(LS, SR, SE);
+  if (UseUnsignedBackedge) {
+    // For a nonnegative increasing IV, a signed wrap makes the next IV
+    // negative. An unsigned backedge sends it to the checked suffix. Keep
+    // the original signed comparison when deciding whether to continue.
+    if (!IsSignedPredicate || !Increasing || NeedsPreLoop || !NeedsPostLoop ||
+        !isKnownNonNegativeInLoop(SE.getSCEV(LS.IndVarStart), &OriginalLoop,
+                                  SE))
+      return false;
+  }
 
   Value *ExitPreLoopAt = nullptr;
   Value *ExitMainLoopAt = nullptr;
@@ -831,7 +923,8 @@ bool LoopConstrainer::run() {
     PostLoopPreheader =
         createPreheader(PostLoop.Structure, Preheader, "postloop");
     PostLoopRRI = changeIterationSpaceEnd(MainLoopStructure, MainLoopPreheader,
-                                          ExitMainLoopAt, PostLoopPreheader);
+                                          ExitMainLoopAt, PostLoopPreheader,
+                                          UseUnsignedBackedge);
     rewriteIncomingValuesForPHIs(PostLoop.Structure, PostLoopPreheader,
                                  PostLoopRRI);
   }
@@ -883,27 +976,8 @@ bool LoopConstrainer::run() {
     CanonicalizeLoop(PostL, false);
   CanonicalizeLoop(&OriginalLoop, true);
 
-  /// At this point:
-  /// - We've broken a "main loop" out of the loop in a way that the "main loop"
-  /// runs with the induction variable in a subset of [Begin, End).
-  /// - There is no overflow when computing "main loop" exit limit.
-  /// - Max latch taken count of the loop is limited.
-  /// It guarantees that induction variable will not overflow iterating in the
-  /// "main loop".
-  if (isa<OverflowingBinaryOperator>(MainLoopStructure.IndVarBase))
-    if (IsSignedPredicate)
-      cast<BinaryOperator>(MainLoopStructure.IndVarBase)
-          ->setHasNoSignedWrap(true);
-  /// TODO: support unsigned predicate.
-  /// To add NUW flag we need to prove that both operands of BO are
-  /// non-negative. E.g:
-  /// ...
-  /// %iv.next = add nsw i32 %iv, -1
-  /// %cmp = icmp ult i32 %iv.next, %n
-  /// br i1 %cmp, label %loopexit, label %loop
-  ///
-  /// -1 is MAX_UINT in terms of unsigned int. Adding anything but zero will
-  /// overflow, therefore NUW flag is not legal here.
+  if (Update && !UseUnsignedBackedge)
+    Update->setHasNoSignedWrap(true);
 
   return true;
 }

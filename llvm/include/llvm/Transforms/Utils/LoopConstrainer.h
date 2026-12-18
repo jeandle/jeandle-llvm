@@ -164,8 +164,8 @@ private:
   // conditionally.
   RewrittenRangeInfo
   changeIterationSpaceEnd(const LoopStructure &LS, BasicBlock *Preheader,
-                          Value *ExitLoopAt,
-                          BasicBlock *ContinuationBlock) const;
+                          Value *ExitLoopAt, BasicBlock *ContinuationBlock,
+                          bool UseUnsignedBackedge = false) const;
 
   // The loop denoted by `LS' has `OldPreheader' as its preheader.  This
   // function creates a new preheader for `LS' and returns it.
