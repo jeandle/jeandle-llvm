@@ -173,8 +173,8 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
       return Phase == 9 && F.getFnAttribute(jeandle::Attribute::LowerPhase)
                                    .getValueAsString() == "9";
     int V = 0;
-    StringRef LowerPhase = F.getFnAttribute(jeandle::Attribute::LowerPhase)
-                               .getValueAsString();
+    StringRef LowerPhase =
+        F.getFnAttribute(jeandle::Attribute::LowerPhase).getValueAsString();
     if (LowerPhase.getAsInteger(10, V))
       report_fatal_error(Twine("invalid \"lower-phase\" attribute value '") +
                          LowerPhase + "' on function '@" + F.getName() + "'");
