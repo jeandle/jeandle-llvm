@@ -82,3 +82,35 @@ loop:
 exit:
   ret void
 }
+
+; The inner loop must start from the scalar base relocated by the outer poll.
+; CHECK-LABEL: define hotspotcc void @batches(
+; CHECK: @llvm.experimental.gc.statepoint
+; CHECK: [[BASE:%.*]] = call coldcc ptr addrspace(1) @llvm.experimental.gc.relocate
+; CHECK: vector.body:
+; CHECK: [[ADDR:%.*]] = getelementptr i8, ptr addrspace(1) [[BASE]],
+; CHECK: load <{{[0-9]+}} x i32>, ptr addrspace(1) [[ADDR]],
+define hotspotcc void @batches(ptr addrspace(1) %a, i64 %n, i64 %batches) gc "hotspotgc" {
+entry:
+  br label %outer
+outer:
+  %b = phi i64 [ 0, %entry ], [ %b.next, %done ]
+  call void @poll() [ "deopt"(ptr addrspace(1) %a) ]
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %outer ], [ %inc, %loop ]
+  %p = phi ptr addrspace(1) [ %a, %outer ], [ %q, %loop ]
+  %v = load atomic i32, ptr addrspace(1) %p unordered, align 4
+  %s = add i32 %v, 3
+  store atomic i32 %s, ptr addrspace(1) %p unordered, align 4
+  %q = getelementptr inbounds i32, ptr addrspace(1) %p, i64 1
+  %inc = add nuw i64 %i, 1
+  %more = icmp ult i64 %inc, %n
+  br i1 %more, label %loop, label %done
+done:
+  %b.next = add nuw i64 %b, 1
+  %again = icmp ult i64 %b.next, %batches
+  br i1 %again, label %outer, label %exit
+exit:
+  ret void
+}

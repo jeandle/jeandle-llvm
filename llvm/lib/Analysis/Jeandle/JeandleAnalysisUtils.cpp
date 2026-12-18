@@ -11,6 +11,7 @@
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
@@ -52,6 +53,57 @@ bool llvm::jeandle::canWidenUnordered(const Instruction &I) {
          !usesOopData(I);
 }
 
+// A heap pointer induction can stay scalar when both the current and next
+// pointers are only used as bases of contiguous primitive accesses. Check
+// both sides of the recurrence, including uses outside the loop.
+static bool isPrimitiveAddressInduction(const PHINode &Phi, const Loop &L) {
+  if (!jeandle::isWideOopType(Phi.getType()) || !L.isInnermost() ||
+      Phi.getParent() != L.getHeader() || Phi.getNumIncomingValues() != 2)
+    return false;
+
+  const BasicBlock *Preheader = L.getLoopPreheader();
+  const BasicBlock *Latch = L.getLoopLatch();
+  if (!Preheader || !Latch ||
+      !L.isLoopInvariant(Phi.getIncomingValueForBlock(Preheader)))
+    return false;
+
+  const auto *Next =
+      dyn_cast<GetElementPtrInst>(Phi.getIncomingValueForBlock(Latch));
+  if (!Next || Next->getPointerOperand() != &Phi || !L.contains(Next))
+    return false;
+
+  const DataLayout &DL = Phi.getDataLayout();
+  APInt Step(DL.getIndexTypeSizeInBits(Phi.getType()), 0);
+  if (!Next->accumulateConstantOffset(DL, Step))
+    return false;
+
+  // Each value has one use in the recurrence. Require an actual access.
+  if (Phi.hasOneUse() && Next->hasOneUse())
+    return false;
+
+  const Use &Base =
+      Next->getOperandUse(GetElementPtrInst::getPointerOperandIndex());
+  const Use &Backedge = Phi.getOperandUse(Phi.getBasicBlockIndex(Latch));
+  auto IsAddressUse = [&](const Use &U) {
+    if (&U == &Base || &U == &Backedge)
+      return true;
+
+    // A predicated access may materialize a vector of per-lane addresses
+    // during scalarization. Only allow unconditional accesses in the header.
+    const auto *I = dyn_cast<Instruction>(U.getUser());
+    if (!I || I->getParent() != L.getHeader() ||
+        getLoadStorePointerOperand(I) != U.get())
+      return false;
+
+    Type *Ty = getLoadStoreType(I);
+    if (!Ty->isIntegerTy(8) && !Ty->isIntegerTy(16) && !Ty->isIntegerTy(32) &&
+        !Ty->isIntegerTy(64) && !Ty->isFloatTy() && !Ty->isDoubleTy())
+      return false;
+    return Step.abs() == DL.getTypeStoreSize(Ty).getFixedValue();
+  };
+  return all_of(Phi.uses(), IsAddressUse) && all_of(Next->uses(), IsAddressUse);
+}
+
 bool llvm::jeandle::canVectorizeLoop(const Loop &L, bool &HasUnorderedAccess) {
   HasUnorderedAccess = false;
   if (!isJeandleFunction(*L.getHeader()->getParent()))
@@ -61,16 +113,26 @@ bool llvm::jeandle::canVectorizeLoop(const Loop &L, bool &HasUnorderedAccess) {
     for (const Instruction &I : *BB) {
       // Contiguous primitive accesses use a scalar heap address. Check
       // gather/scatter separately when choosing a widening strategy.
-      if (!isa<GetElementPtrInst>(I) && usesOopData(I))
-        return false;
-      if (auto *Load = dyn_cast<LoadInst>(&I))
-        HasUnorderedAccess |= Load->isAtomic() && Load->isUnordered();
-      else if (auto *Store = dyn_cast<StoreInst>(&I))
-        HasUnorderedAccess |= Store->isAtomic() && Store->isUnordered();
+      if (!isa<GetElementPtrInst>(I) && usesOopData(I)) {
+        const auto *Phi = dyn_cast<PHINode>(&I);
+        if (!Phi || !isPrimitiveAddressInduction(*Phi, L))
+          return false;
+      }
+
+      // LAA can skip ordering checks for parallel loops. Enforce the
+      // Jeandle access policy independently of parallel access metadata.
+      if (const auto *Load = dyn_cast<LoadInst>(&I)) {
+        if (!Load->isUnordered())
+          return false;
+        HasUnorderedAccess |= Load->isAtomic();
+      } else if (const auto *Store = dyn_cast<StoreInst>(&I)) {
+        if (!Store->isUnordered())
+          return false;
+        HasUnorderedAccess |= Store->isAtomic();
+      }
     }
   }
-  HasUnorderedAccess &= VectorizeUnordered;
-  return true;
+  return !HasUnorderedAccess || VectorizeUnordered;
 }
 
 /// LazyValueInfo-backed null-edge oracle. This fork's getPredicateOnEdge
