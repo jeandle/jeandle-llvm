@@ -32,6 +32,8 @@ declare hotspotcc ptr addrspace(1) @get_caller_class()
 attributes #0 = { "java-method"="1" }
 attributes #1 = { "jeandle-caller-class" }
 !java-method-compilation = !{}
+!static-call-patch-size = !{!1}
+!1 = !{i32 5}
 !0 = !{i32 404}
 
 ; CHECK-LABEL: define hotspotcc ptr addrspace(1) @root(

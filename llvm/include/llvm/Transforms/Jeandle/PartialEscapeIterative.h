@@ -25,8 +25,13 @@ namespace llvm {
 // Drives the PEA outer fixpoint (see PartialEscapeIterative.cpp's file
 // header for the convergence condition).
 class PartialEscapeIterative : public PassInfoMixin<PartialEscapeIterative> {
+  bool *ReachedIterationLimit;
+
 public:
-  PartialEscapeIterative() = default;
+  // Optionally report whether the cap stopped the pass before a fixpoint.
+  // The output must remain valid until the pass finishes running.
+  explicit PartialEscapeIterative(bool *ReachedIterationLimit = nullptr)
+      : ReachedIterationLimit(ReachedIterationLimit) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
 };
 

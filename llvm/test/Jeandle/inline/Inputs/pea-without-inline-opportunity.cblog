@@ -1,0 +1,5 @@
+RequiresStrictLockOrder = 1
+HasFinalizer 5 = false
+CanVirtualize 5 = true
+IsBoxed 5 = 9
+RecordInliningComplete = true

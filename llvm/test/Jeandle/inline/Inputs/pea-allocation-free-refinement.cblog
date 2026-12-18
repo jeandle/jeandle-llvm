@@ -1,0 +1,13 @@
+IsOkToInline -1 0 101 = true
+GetInlineCalleeIR 101 = true
+RecordInlineResult -1 0 101 0 = true
+GetCHAOptInfo 100 200 300 500 true 0 -1 = (500, 201, 100, "resolved_target")
+UpdateCallSite 42 2 false 201 = true
+IsOkToInline -1 7 201 = true
+GetInlineCalleeIR 201 = true
+RecordInlineResult -1 7 201 0 = true
+IsInterface 500 = false
+IsObjectKlass 500 = false
+GetSecondarySupers 500 = []
+IsSubtype 500 500 = true
+RecordInliningComplete = true

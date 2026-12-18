@@ -70,6 +70,10 @@ struct CheckedDeoptValueEncoding {
 std::optional<CheckedDeoptValueEncoding>
 decodeDeoptValueEncoding(const Value *V);
 
+// Check a wide oop used in deopt state. The supported constant forms are null
+// and a decoded narrow null, which ExpandNarrowOopCast lowers to wide null.
+bool isValidDeoptOopValue(const Value *V);
+
 // Grammar role of one operand position ("cell") within a "deopt" operand
 // bundle. A cell identifies exactly one bundle input, so edits and audits
 // can refer back to exact operands without re-parsing. The roles mirror the

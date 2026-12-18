@@ -1,0 +1,15 @@
+IsOkToInline -1 17 200 = false
+RequiresStrictLockOrder = 1
+HasFinalizer 5 = false
+CanVirtualize 5 = true
+IsBoxed 5 = 9
+GetOopKlass 5 = 350
+IsInterface 350 = false
+GetSecondarySupers 350 = []
+GetCHAOptInfo 100 200 300 0 false 5 5 = (401, 500, 21, "Target_invoke(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)Ljava/lang/Object;")
+GetSignatureArgType 500 0 = 12
+GetSignatureArgType 500 1 = 12
+GetSignatureArgType 500 -1 = 12
+UpdateCallSite 18 0 true 500 = true
+IsOkToInline -1 17 500 = false
+RecordInliningComplete = true

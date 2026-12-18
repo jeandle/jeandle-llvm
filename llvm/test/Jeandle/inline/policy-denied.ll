@@ -19,6 +19,8 @@ attributes #1 = { "java-method"="104" }
 attributes #2 = { "monomorphic-target" }
 
 !java-method-compilation = !{}
+!static-call-patch-size = !{!0}
+!0 = !{i32 5}
 
 ; CHECK-LABEL: define hotspotcc i32 @root(
 ; CHECK: call hotspotcc i32 @callee_policy_denied
