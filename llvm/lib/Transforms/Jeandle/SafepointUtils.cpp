@@ -924,7 +924,6 @@ bool jeandle::SafepointLoopAnalysis::hasCoverage(Loop &L, bool CallsOnly) {
 // apply a total work bound to Java nests. Use the lightweight-loop
 // budget from Graal's LoopSafepointEliminationPhase with an instruction
 // count in place of profile-weighted cycles.
-// apply a total work bound to Java nests.
 uint64_t jeandle::SafepointLoopAnalysis::getBoundedNestWork(Loop &L) {
   auto It = NestWorkCache.find(&L);
   if (It != NestWorkCache.end())

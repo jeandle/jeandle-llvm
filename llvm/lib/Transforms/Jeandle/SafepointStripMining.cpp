@@ -957,7 +957,6 @@ buildStripMinePlan(Loop *L, FunctionAnalysisManager &AM,
   // With periodic polling disabled, only long loops without an independent
   // bound reach this path. Use Graal's long-loop strip size, subject to the
   // tighter int-span limit for large strides.
-  // bound reach this path.
   constexpr uint64_t LongBatch = 4096;
   uint64_t N = jeandle::getLoopStripMiningIter();
   if (LongCounted)
