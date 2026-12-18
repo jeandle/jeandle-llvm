@@ -9,19 +9,69 @@
 
 #include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 
 static cl::opt<bool> VectorizeUnordered(
     "jeandle-vectorize-unordered", cl::Hidden, cl::init(true),
-    cl::desc("Allow vectorizers to widen unordered atomic loads and stores "
-             "into non-atomic vector accesses"));
+    cl::desc("Allow Jeandle to widen unordered atomic loads and stores "
+             "of non-oop values into non-atomic vector accesses"));
 
-bool llvm::jeandle::vectorizeUnordered() { return VectorizeUnordered; }
+static bool isJeandleFunction(const Function &F) {
+  return F.getCallingConv() == CallingConv::Hotspot_JIT ||
+         (F.hasGC() && jeandle::isJeandleGC(F.getGC())) ||
+         jeandle::isJeandleJavaMethod(F);
+}
+
+static bool usesOopData(const Instruction &I) {
+  if (jeandle::isJavaOopType(I.getType()->getScalarType()))
+    return true;
+  return isa<StoreInst, CastInst, CmpInst>(I) &&
+         jeandle::isJavaOopType(I.getOperand(0)->getType()->getScalarType());
+}
+
+bool llvm::jeandle::isOopInstruction(const Instruction &I) {
+  return usesOopData(I) && isJeandleFunction(*I.getFunction());
+}
+
+bool llvm::jeandle::canVectorizeAddress(const Instruction &LoadOrStore) {
+  Type *AddressTy = getLoadStorePointerOperand(&LoadOrStore)->getType();
+  return !isJavaOopType(AddressTy) ||
+         !isJeandleFunction(*LoadOrStore.getFunction());
+}
+
+bool llvm::jeandle::canWidenUnordered(const Instruction &I) {
+  return VectorizeUnordered && isJeandleFunction(*I.getFunction()) &&
+         !usesOopData(I);
+}
+
+bool llvm::jeandle::canVectorizeLoop(const Loop &L, bool &HasUnorderedAccess) {
+  HasUnorderedAccess = false;
+  if (!isJeandleFunction(*L.getHeader()->getParent()))
+    return true;
+
+  for (const BasicBlock *BB : L.blocks()) {
+    for (const Instruction &I : *BB) {
+      // Contiguous primitive accesses use a scalar heap address. Check
+      // gather/scatter separately when choosing a widening strategy.
+      if (!isa<GetElementPtrInst>(I) && usesOopData(I))
+        return false;
+      if (auto *Load = dyn_cast<LoadInst>(&I))
+        HasUnorderedAccess |= Load->isAtomic() && Load->isUnordered();
+      else if (auto *Store = dyn_cast<StoreInst>(&I))
+        HasUnorderedAccess |= Store->isAtomic() && Store->isUnordered();
+    }
+  }
+  HasUnorderedAccess &= VectorizeUnordered;
+  return true;
+}
 
 /// LazyValueInfo-backed null-edge oracle. This fork's getPredicateOnEdge
 /// returns a Constant*: the constant result of the comparison, or nullptr when

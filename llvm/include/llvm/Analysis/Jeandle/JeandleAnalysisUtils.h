@@ -14,6 +14,7 @@
 #include "llvm/Support/Compiler.h"
 
 namespace llvm {
+class Loop;
 class Value;
 class BasicBlock;
 class LazyValueInfo;
@@ -30,21 +31,23 @@ struct LVINullEdgeOracle {
 
 namespace jeandle {
 
-LLVM_ABI bool vectorizeUnordered();
+/// Jeandle's oop conversions and GC lowering require scalar references.
+LLVM_ABI bool isOopInstruction(const Instruction &I);
 
-inline bool isUnorderedAtomicAccess(const Instruction &I) {
-  if (auto *L = dyn_cast<LoadInst>(&I))
-    return L->isAtomic() && L->isUnordered();
-  if (auto *S = dyn_cast<StoreInst>(&I))
-    return S->isAtomic() && S->isUnordered();
-  return false;
-}
+/// Reject loops carrying oop data and identify loops that need a private
+/// memory dependence analysis for unordered accesses.
+LLVM_ABI bool canVectorizeLoop(const Loop &L, bool &HasUnorderedAccess);
 
-/// Only widen unordered accesses at vectorization sites. Scalar fallback
-/// paths retain the original ordering.
+/// Gather/scatter would create a vector of addresses across GC safepoints.
+LLVM_ABI bool canVectorizeAddress(const Instruction &LoadOrStore);
+
+LLVM_ABI bool canWidenUnordered(const Instruction &I);
+
 template <typename LoadOrStore>
 bool isSimpleForVectorization(const LoadOrStore *I) {
-  return I->isSimple() || (I->isUnordered() && vectorizeUnordered());
+  if (!I->isSimple())
+    return I->isUnordered() && canWidenUnordered(*I);
+  return !getLoadStoreType(I)->isPtrOrPtrVectorTy() || !isOopInstruction(*I);
 }
 
 } // namespace jeandle

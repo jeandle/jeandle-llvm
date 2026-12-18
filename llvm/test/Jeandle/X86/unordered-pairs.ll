@@ -12,7 +12,7 @@
 ; OFF: load atomic i32
 target triple = "x86_64-unknown-linux-gnu"
 
-define i32 @pair_sum(ptr addrspace(1) %a, i64 %n) {
+define i32 @pair_sum(ptr addrspace(1) %a, i64 %n) gc "hotspotgc" {
 entry:
   br label %loop
 loop:

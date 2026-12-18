@@ -821,8 +821,6 @@ bool LoopVectorizationLegality::canVectorizeInstrs() {
   for (BasicBlock *BB : TheLoop->blocks()) {
     // Scan the instructions in the block and look for hazards.
     for (Instruction &I : *BB) {
-      if (!HasUnorderedAccess)
-        HasUnorderedAccess = jeandle::isUnorderedAtomicAccess(I);
       Result &= canVectorizeInstr(I);
       if (!DoExtraAnalysis && !Result)
         return false;
@@ -1242,7 +1240,7 @@ bool LoopVectorizationLegality::canVectorizeIndirectUnsafeDependences() {
 }
 
 bool LoopVectorizationLegality::canVectorizeMemory() {
-  if (HasUnorderedAccess && jeandle::vectorizeUnordered()) {
+  if (HasUnorderedAccess) {
     UnorderedLAI = std::make_unique<LoopAccessInfo>(
         TheLoop, PSE.getSE(), TTI, TLI, AA, DT, LI, AC, /*AllowPartial=*/false,
         /*AllowUnordered=*/true);
@@ -1818,8 +1816,7 @@ bool LoopVectorizationLegality::isVectorizableEarlyExitLoop() {
   for (auto *BB : TheLoop->blocks())
     for (auto &I : *BB) {
       if (I.mayWriteToMemory()) {
-        if (isa<StoreInst>(&I) &&
-            jeandle::isSimpleForVectorization(cast<StoreInst>(&I))) {
+        if (isa<StoreInst>(&I) && cast<StoreInst>(&I)->isSimple()) {
           HasSideEffects = true;
           continue;
         }
@@ -2005,6 +2002,9 @@ bool LoopVectorizationLegality::canVectorize(bool UseVPlanNativePath) {
   // We need to have a loop header.
   LLVM_DEBUG(dbgs() << "LV: Found a loop: " << TheLoop->getHeader()->getName()
                     << '\n');
+
+  if (!jeandle::canVectorizeLoop(*TheLoop, HasUnorderedAccess))
+    return false;
 
   // Specific checks for outer loops. We skip the remaining legal checks at this
   // point because they don't support outer loops.

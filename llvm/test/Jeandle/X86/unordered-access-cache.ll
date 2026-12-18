@@ -15,7 +15,7 @@
 ; ATOMIC: Report: read with atomic ordering or volatile read
 
 target triple = "x86_64-unknown-linux-gnu"
-define void @update(ptr %a, i64 %n) {
+define void @update(ptr %a, i64 %n) gc "hotspotgc" {
 entry:
   br label %loop
 loop:

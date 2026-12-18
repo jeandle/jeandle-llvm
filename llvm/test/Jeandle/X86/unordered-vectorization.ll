@@ -2,6 +2,7 @@
 ; RUN: opt -S -verify-each -mcpu=haswell -passes=slp-vectorizer %s | FileCheck %s --check-prefixes=SLP,ORDERED
 ; RUN: opt -S -verify-each -mcpu=haswell -passes=vector-combine %s | FileCheck %s --check-prefix=WIDEN
 ; RUN: opt -S -verify-each -mcpu=haswell -jeandle-vectorize-unordered=false -passes='loop-vectorize,slp-vectorizer,vector-combine' %s | FileCheck %s --check-prefixes=OFF,ORDERED
+; RUN: sed 's/ gc "hotspotgc"//' %s | opt -S -verify-each -mcpu=haswell -passes='loop-vectorize,slp-vectorizer,vector-combine' | FileCheck %s --check-prefixes=OFF,ORDERED
 ; RUN: opt -disable-output -passes='jeandle<O3>' -print-pipeline-passes %s | FileCheck %s --check-prefix=PIPE --implicit-check-not=sandbox-vectorizer --implicit-check-not=load-store-vectorizer
 
 ; RUN: sed -n '/^define void @update(/,/^}/p' %s > %t.ll
@@ -38,7 +39,7 @@ target triple = "x86_64-unknown-linux-gnu"
 ; OFF-NOT: vector.body
 ; OFF: load atomic i32, ptr addrspace(1) {{.*}} unordered
 ; OFF: store atomic i32 {{.*}} unordered
-define void @update(ptr addrspace(1) %a, i64 %n) {
+define void @update(ptr addrspace(1) %a, i64 %n) gc "hotspotgc" {
 entry:
   br label %loop
 loop:
@@ -61,7 +62,7 @@ exit:
 ; OFF-LABEL: define void @pack(
 ; OFF-COUNT-4: load atomic i32, ptr {{.*}} unordered
 ; OFF-COUNT-4: store atomic i32 {{.*}} unordered
-define void @pack(ptr %a) {
+define void @pack(ptr %a) gc "hotspotgc" {
   %p1 = getelementptr inbounds i32, ptr %a, i64 1
   %p2 = getelementptr inbounds i32, ptr %a, i64 2
   %p3 = getelementptr inbounds i32, ptr %a, i64 3
@@ -85,7 +86,7 @@ define void @pack(ptr %a) {
 ; ORDERED: load atomic volatile i32, ptr %q unordered
 ; ORDERED: store atomic i32 {{.*}} release
 ; ORDERED: store atomic volatile i32 {{.*}} unordered
-define void @ordered(ptr %a, i64 %n) {
+define void @ordered(ptr %a, i64 %n) gc "hotspotgc" {
 entry:
   br label %loop
 loop:
@@ -107,7 +108,7 @@ exit:
 ; WIDEN: load <4 x i32>, ptr %a
 ; OFF-LABEL: define <4 x i32> @insert(
 ; OFF: load atomic i32, ptr %a unordered
-define <4 x i32> @insert(ptr dereferenceable(16) %a) {
+define <4 x i32> @insert(ptr dereferenceable(16) %a) gc "hotspotgc" {
   %v = load atomic i32, ptr %a unordered, align 4
   %r = insertelement <4 x i32> poison, i32 %v, i32 0
   ret <4 x i32> %r

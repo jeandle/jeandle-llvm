@@ -1,6 +1,8 @@
-; RUN: opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize %s | FileCheck %s --check-prefixes=MASKED,CHECK
-; RUN: opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize -loop-idiom-vectorize-style=predicated %s | FileCheck %s --check-prefixes=VP,CHECK
+; RUN: opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize %s | FileCheck %s --check-prefixes=MASKED,CHECK,ATOMIC
+; RUN: opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize -loop-idiom-vectorize-style=predicated %s | FileCheck %s --check-prefixes=VP,CHECK,ATOMIC
 ; RUN: opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize -jeandle-vectorize-unordered=false %s | FileCheck %s --check-prefix=OFF --implicit-check-not=vscale
+; RUN: sed 's/ gc "hotspotgc"//' %s | opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize | FileCheck %s --check-prefix=OFF --implicit-check-not=vscale
+; RUN: sed 's/ gc "hotspotgc"//;s/ atomic / /g;s/ syncscope("singlethread")//g;s/ unordered,/,/g' %s | opt -S -verify-each -mtriple=aarch64 -mattr=+sve2 -passes=loop-idiom-vectorize -loop-idiom-vectorize-style=predicated | FileCheck %s --check-prefixes=VP,CHECK,PLAIN
 
 ; CHECK-LABEL: define i32 @compare(
 ; MASKED: @llvm.masked.load.nxv16i8.p1
@@ -8,12 +10,13 @@
 ; VP: @llvm.vp.load.nxv16i8.p1
 ; VP: @llvm.vp.load.nxv16i8.p0
 ; CHECK: mismatch_loop:
-; CHECK: load atomic i8, ptr addrspace(1) {{.*}} syncscope("singlethread") unordered
+; PLAIN: load i8, ptr addrspace(1)
+; ATOMIC: load atomic i8, ptr addrspace(1) {{.*}} syncscope("singlethread") unordered
 ; CHECK: load i8, ptr
 ; CHECK: icmp eq i8
 ; OFF-LABEL: define i32 @compare(
 ; OFF: load atomic i8, ptr addrspace(1) {{.*}} syncscope("singlethread") unordered
-define i32 @compare(ptr addrspace(1) %a, ptr %b, i32 %n) {
+define i32 @compare(ptr addrspace(1) %a, ptr %b, i32 %n) gc "hotspotgc" {
 entry:
   br label %loop
 loop:
@@ -42,7 +45,7 @@ exit:
 ; OFF-LABEL: define ptr addrspace(1) @find(
 ; OFF: load atomic i8, ptr addrspace(1) %p unordered
 define ptr addrspace(1) @find(ptr addrspace(1) %a, ptr addrspace(1) %end,
-                              ptr addrspace(2) %b, ptr addrspace(2) %limit) {
+                              ptr addrspace(2) %b, ptr addrspace(2) %limit) gc "hotspotgc" {
 entry:
   br label %outer
 outer:
