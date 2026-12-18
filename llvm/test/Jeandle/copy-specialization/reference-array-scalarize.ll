@@ -13,7 +13,7 @@ target datalayout = "e-p:64:64-p3:32:32"
 @WordSize = constant i64 8
 @personality = global ptr null
 
-declare "java-klass"="202" ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32)
+declare "java-klass"="202" ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare void @jeandle.copy(ptr addrspace(1), i64, ptr addrspace(1), i64, i64, ptr, ptr, i64, i64)
 declare void @StubRoutines_arrayof_oop_disjoint_arraycopy(ptr addrspace(1), ptr addrspace(1), i64)
 declare void @StubRoutines_arrayof_oop_disjoint_arraycopy_uninit(ptr addrspace(1), ptr addrspace(1), i64)
@@ -25,7 +25,7 @@ declare hotspotcc void @jeandle.post_barrier(ptr addrspace(1), ptr addrspace(1))
 
 define ptr addrspace(1) @small_copyof(ptr addrspace(1) "java-klass"="201" %src) #0 personality ptr @personality {
 entry:
-  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 8, i32 80, i32 16, i32 1000)
+  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 8, i32 80, i32 16, i32 1000, i1 false, i1 false)
   invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dest, i64 0, i64 8, ptr null, ptr null, i64 8, i64 8) #1 [ "deopt"(i32 0) ] to label %normal unwind label %exception
 normal:
   ret ptr addrspace(1) %dest
@@ -38,7 +38,7 @@ exception:
 ; NO-VM-LABEL: define ptr addrspace(1) @small_copyof(
 ; NO-VM-COUNT-8: load atomic volatile ptr addrspace(3)
 ; NO-VM: arraycopy.ideal.result:
-; NO-VM-NEXT: fence release
+; NO-VM-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; NO-VM-NEXT: br label %normal
 ; NARROW: load atomic volatile ptr addrspace(3), ptr addrspace(1) {{%.*}} unordered
 ; NARROW: store atomic ptr addrspace(3) {{%.*}}, ptr addrspace(1) {{%.*}} unordered
@@ -46,15 +46,18 @@ exception:
 ; WIDE: store atomic ptr addrspace(1) {{%.*}}, ptr addrspace(1) {{%.*}} unordered
 ; SCALAR-NOT: @StubRoutines_
 ; SCALAR: arraycopy.ideal.result:
-; SCALAR-NEXT: fence release
+; SCALAR-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; SCALAR-NEXT: br label %normal
 ; BULK-NOT: load atomic
 ; BULK: call void @StubRoutines_arrayof_oop_disjoint_arraycopy_uninit(
 ; BULK: arraycopy.result:
-; BULK-NEXT: fence release
+; BULK-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; COMMON-NOT: @jeandle.copy
 
 ; GC-LABEL: define ptr addrspace(1) @small_copyof(
+; GC-NEXT: entry:
+; GC-NEXT: %dest = call ptr addrspace(1) @jeandle.new_array({{.*}}i1 false, i1 false)
+; GC-NOT: @llvm.memset
 ; GC: [[VALUE:%.*]] = load atomic volatile ptr addrspace(3), ptr addrspace(1) {{%.*}} unordered
 ; GC-NEXT: call hotspotcc void @jeandle.pre_barrier(ptr addrspace(1) [[DEST:%.*]])
 ; GC-NEXT: store atomic ptr addrspace(3) [[VALUE]], ptr addrspace(1) [[DEST]] unordered
@@ -63,7 +66,7 @@ exception:
 
 define ptr addrspace(1) @small_range(ptr addrspace(1) "java-klass"="201" %src) #0 personality ptr @personality {
 entry:
-  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 9, i32 88, i32 16, i32 1000)
+  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 9, i32 88, i32 16, i32 1000, i1 false, i1 false)
   invoke void @jeandle.copy(ptr addrspace(1) %src, i64 1, ptr addrspace(1) %dest, i64 0, i64 1, ptr null, ptr null, i64 2, i64 9) #2 [ "deopt"(i32 0) ] to label %normal unwind label %exception
 normal:
   ret ptr addrspace(1) %dest
@@ -78,15 +81,15 @@ exception:
 ; SCALAR: load atomic volatile ptr addrspace({{[13]}})
 ; SCALAR: store atomic ptr addrspace({{[13]}})
 ; SCALAR: arraycopy.ideal.result:
-; SCALAR-NEXT: fence release
+; SCALAR-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; BULK: call void @StubRoutines_oop_disjoint_arraycopy_uninit(
 ; BULK: arraycopy.result:
-; BULK-NEXT: fence release
+; BULK-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; COMMON-NOT: @jeandle.copy
 
 define ptr addrspace(1) @empty_copyof(ptr addrspace(1) "java-klass"="201" %src) #0 personality ptr @personality {
 entry:
-  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 0, i32 16, i32 16, i32 1000)
+  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 0, i32 16, i32 16, i32 1000, i1 false, i1 false)
   invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dest, i64 0, i64 0, ptr null, ptr null, i64 8, i64 0) #1 [ "deopt"(i32 0) ] to label %normal unwind label %exception
 normal:
   ret ptr addrspace(1) %dest
@@ -98,14 +101,14 @@ exception:
 ; COMMON-LABEL: define ptr addrspace(1) @empty_copyof(
 ; SCALAR-NOT: load atomic
 ; SCALAR: arraycopy.ideal.result:
-; SCALAR-NEXT: fence release
+; SCALAR-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; BULK: arraycopy.result:
-; BULK-NEXT: fence release
+; BULK-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; COMMON-NOT: @jeandle.copy
 
 define ptr addrspace(1) @large_copyof(ptr addrspace(1) "java-klass"="201" %src) #0 personality ptr @personality {
 entry:
-  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 9, i32 88, i32 16, i32 1000)
+  %dest = call ptr addrspace(1) @jeandle.new_array(ptr null, i32 9, i32 88, i32 16, i32 1000, i1 false, i1 false)
   invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dest, i64 0, i64 9, ptr null, ptr null, i64 9, i64 9) #1 [ "deopt"(i32 0) ] to label %normal unwind label %exception
 normal:
   ret ptr addrspace(1) %dest
@@ -118,7 +121,7 @@ exception:
 ; COMMON-NOT: load atomic
 ; COMMON: call void @StubRoutines_arrayof_oop_disjoint_arraycopy_uninit(
 ; COMMON: arraycopy.result:
-; COMMON-NEXT: fence release
+; COMMON-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; COMMON-NOT: @jeandle.copy
 
 define void @existing_destination(ptr addrspace(1) "java-klass"="201" %src, ptr addrspace(1) "java-klass"="202" %dest) #0 personality ptr @personality {
@@ -140,7 +143,7 @@ exception:
 ; Validated System.arraycopy into a fresh array shares the same safe policy.
 define ptr addrspace(1) @fresh_arraycopy(ptr addrspace(1) "java-klass"="201" %src) #0 personality ptr @personality {
 entry:
-  %dest = call "java-klass"="202" ptr addrspace(1) @jeandle.new_array(ptr null, i32 8, i32 80, i32 16, i32 1000)
+  %dest = call "java-klass"="202" ptr addrspace(1) @jeandle.new_array(ptr null, i32 8, i32 80, i32 16, i32 1000, i1 false, i1 false)
   invoke void @jeandle.copy(ptr addrspace(1) %src, i64 0, ptr addrspace(1) %dest, i64 0, i64 8, ptr null, ptr null, i64 8, i64 8) #4 [ "deopt"(i32 0) ] to label %normal unwind label %exception
 normal:
   ret ptr addrspace(1) %dest
@@ -153,11 +156,11 @@ exception:
 ; SCALAR: load atomic volatile ptr addrspace({{[13]}})
 ; SCALAR: store atomic ptr addrspace({{[13]}})
 ; SCALAR: arraycopy.ideal.result:
-; SCALAR-NEXT: fence release
+; SCALAR-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; BULK-NOT: load atomic
 ; BULK: call void @StubRoutines_arrayof_oop_disjoint_arraycopy_uninit(
 ; BULK: arraycopy.result:
-; BULK-NEXT: fence release
+; BULK-NEXT: call hotspotcc void @jeandle.membar_allocation_init(
 ; COMMON-NOT: @jeandle.copy
 
 attributes #0 = { "java-method"="0" }

@@ -1,0 +1,6 @@
+GetFieldType 100 24 = 101
+GetFieldType 100 16 = 102
+IsUnverifiedInterface 101 = false
+IsUnverifiedInterface 102 = false
+ElementBasicTypeOfArrayKlass 101 = 4
+ElementBasicTypeOfArrayKlass 102 = 9

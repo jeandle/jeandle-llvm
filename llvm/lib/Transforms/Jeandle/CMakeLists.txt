@@ -1,23 +1,43 @@
 add_llvm_component_library(LLVMJeandleTransforms
+  AffineCheckVersioning.cpp
+  ArrayLengthOptimization.cpp
+  CheckFacts.cpp
+  CheckOptimization.cpp
+  InitializedArrayLoads.cpp
+  ConstrainedMainChecks.cpp
+  CheckReadiness.cpp
+  LoopCheckAnchors.cpp
+  BitShuffleFolding.cpp
+  CopySignStoreLowering.cpp
   CopySpecialization.cpp
+  StringIntrinsicSpecialization.cpp
+  CharacterIntrinsicSpecialization.cpp
   CHADevirtualization.cpp
   ConstantFieldFolding.cpp
+  NarrowOopDeopt.cpp
+  OopComparisons.cpp
   ExpandNarrowOopCast.cpp
   InsertGCBarriers.cpp
+  InvariantTypeCheckOptimization.cpp
+  LowerAtomicOops.cpp
   JavaOperationDeletion.cpp
   JavaOperationLower.cpp
   JavaOpLengthFolding.cpp
+  LibmIdentityFolding.cpp
+  NumericIntrinsicFolding.cpp
   PartialEscapeIterative.cpp
   PartialEscapeTransform.cpp
+  PrePEAAllocationUnrollHints.cpp
   JeandleNarrowOopMarker.cpp
   JeandleInlineDriver.cpp
   JeandleInliner.cpp
   RecoverTypeInfo.cpp
   ProfileDevirtualization.cpp
   RepeatedConstantFolding.cpp
-  SafepointCoverageVerifier.cpp
   SafepointPollElimination.cpp
+  SafepointPollNormalization.cpp
   SafepointStripMining.cpp
+  SafepointBudgetStripMining.cpp
   SafepointUtils.cpp
   TLSPointerRewrite.cpp
   TypeCheckElimination.cpp

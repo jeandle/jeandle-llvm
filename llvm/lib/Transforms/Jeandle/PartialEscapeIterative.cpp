@@ -7,14 +7,13 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // Outer fixpoint. Re-runs PartialEscapeAnalysis + PartialEscapeTransform,
-// running the standard canonicalization passes (ADCE + SimplifyCFG +
-// LoopSimplify + InstCombine) in every round, until the transform and
-// canonicalized IR both reach a bounded fixpoint.
-// Each MaterializeEffect reuses the allocation call at its original site and
-// emits field/lock replay along the paths that require a materialized value; it
-// never creates or relocates an allocation. PEA can delete fully non-escaping
-// allocations. A deopt-bundle rewrite may replace an allocation call in place,
-// without adding an allocation or changing its site.
+// running scalar and CFG canonicalization in every round, until the transform
+// and canonicalized IR both reach a bounded fixpoint. Each MaterializeEffect
+// reuses the allocation call at its original site and emits field/lock replay
+// along the paths that require a materialized value; it never creates or
+// relocates an allocation. PEA can delete fully non-escaping allocations. A
+// deopt-bundle rewrite may replace an allocation call in place, without adding
+// an allocation or changing its site.
 //
 // Convergence (see `run()`): a round is a fixpoint only when the PEA transform
 // is idle and the complete current canonicalization sequence leaves the exact
@@ -27,8 +26,14 @@
 
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeAnalysis.h"
+#include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -37,6 +42,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeTransform.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
@@ -83,32 +89,12 @@ static cl::list<std::string> JeandleDumpPEAIRFunctions(
 
 // True when no exact-name dump allowlist is set or FunctionName is on it.
 static bool matchesExactDumpFunction(StringRef FunctionName) {
-  if (JeandleDumpPEAIRFunctions.empty())
-    return true;
-  for (const std::string &Allowed : JeandleDumpPEAIRFunctions) {
-    StringRef AllowedName(Allowed);
-    if (FunctionName == AllowedName)
-      return true;
-    // Keep dump filtering consistent with the PEA analysis filter for
-    // JDK-generated symbols carrying a numeric ciMethod identity.
-    constexpr StringLiteral RootSuffix = ".root";
-    bool FunctionIsRoot = FunctionName.ends_with(RootSuffix);
-    bool AllowedIsRoot = AllowedName.ends_with(RootSuffix);
-    if (FunctionIsRoot != AllowedIsRoot)
-      continue;
-    StringRef Candidate = FunctionName;
-    StringRef StableName = AllowedName;
-    if (FunctionIsRoot) {
-      Candidate = Candidate.drop_back(RootSuffix.size());
-      StableName = StableName.drop_back(RootSuffix.size());
-    }
-    if (!Candidate.consume_front(StableName) || !Candidate.consume_front(".") ||
-        Candidate.empty() ||
-        !llvm::all_of(Candidate, [](char C) { return C >= '0' && C <= '9'; }))
-      continue;
-    return true;
-  }
-  return false;
+  return JeandleDumpPEAIRFunctions.empty() ||
+         llvm::any_of(JeandleDumpPEAIRFunctions,
+                      [&](const std::string &Allowed) {
+                        return jeandle::pea::matchesFunctionNameFilter(
+                            FunctionName, Allowed);
+                      });
 }
 
 // Hard upper bound guarding against non-converging inputs.
@@ -125,6 +111,32 @@ static std::string printFunctionIR(const Function &F) {
   raw_string_ostream OS(IR);
   F.print(OS);
   return IR;
+}
+
+// Snapshot-local widening is placed before it can be shared. Common only
+// scalar casts here: eliminating memory replays would make the next analysis
+// recreate them and prevent the outer fixpoint from becoming idle.
+// Cache keys have sub-int types, so deleting an i32 result cannot erase a key.
+static bool commonSubIntWidenings(DominatorTree &DT) {
+  DenseMap<Value *, ZExtInst *> Available;
+  bool Changed = false;
+  for (DomTreeNode *Node : depth_first(DT.getRootNode())) {
+    for (Instruction &I : make_early_inc_range(*Node->getBlock())) {
+      auto *Cast = dyn_cast<ZExtInst>(&I);
+      if (!Cast || !Cast->getType()->isIntegerTy(32))
+        continue;
+      auto &Existing = Available[Cast->getOperand(0)];
+      if (Existing && DT.dominates(Existing, Cast)) {
+        Existing->andIRFlags(Cast);
+        Cast->replaceAllUsesWith(Existing);
+        Cast->eraseFromParent();
+        Changed = true;
+      } else {
+        Existing = Cast;
+      }
+    }
+  }
+  return Changed;
 }
 
 PreservedAnalyses PartialEscapeIterative::run(Function &F,
@@ -190,9 +202,10 @@ PreservedAnalyses PartialEscapeIterative::run(Function &F,
 
     // Canonicalization is part of every executed round, including the last
     // round allowed by the cap. Order: ADCE → SimplifyCFG → LoopSimplify →
-    // InstCombine. Compare the complete sequence's deterministic printed IR;
-    // individual passes may conservatively invalidate analyses, and adjacent
-    // passes may make offsetting structural changes.
+    // scalar widening CSE → InstCombine, followed by guard/CFG cleanup when
+    // scalar folding changes the IR. Compare the complete sequence's
+    // deterministic printed IR; individual passes may conservatively invalidate
+    // analyses, and adjacent passes may make offsetting structural changes.
     const std::string BeforeCanonicalization = printFunctionIR(F);
     ADCEPass Dc;
     SimplifyCFGPass Sc;
@@ -207,7 +220,24 @@ PreservedAnalyses PartialEscapeIterative::run(Function &F,
     AnyCanonMutated |= !runAndInvalidate(Dc).areAllPreserved();
     AnyCanonMutated |= !runAndInvalidate(Sc).areAllPreserved();
     AnyCanonMutated |= !runAndInvalidate(Ls).areAllPreserved();
-    AnyCanonMutated |= !runAndInvalidate(Ic).areAllPreserved();
+    if (commonSubIntWidenings(FAM.getResult<DominatorTreeAnalysis>(F))) {
+      PreservedAnalyses CastPA;
+      CastPA.preserveSet<CFGAnalyses>();
+      FAM.invalidate(F, CastPA);
+      AnyCanonMutated = true;
+    }
+    bool NeedsCFGCleanup = !runAndInvalidate(Ic).areAllPreserved();
+    // Scalar replacement can fold a null check and expose a WC-only guard.
+    // Remove its dead failure state before the next PEA analysis.
+    CheckPreparation Checks;
+    NeedsCFGCleanup |= !runAndInvalidate(Checks).areAllPreserved();
+    // InstCombine also folds ordinary branch conditions. The next PEA round
+    // must not see statically unreachable edges or their dead frame states.
+    if (NeedsCFGCleanup) {
+      AnyCanonMutated = true;
+      runAndInvalidate(Sc);
+      runAndInvalidate(Ls);
+    }
     const bool CanonChanged =
         AnyCanonMutated && BeforeCanonicalization != printFunctionIR(F);
     AnyChanged |= CanonChanged;

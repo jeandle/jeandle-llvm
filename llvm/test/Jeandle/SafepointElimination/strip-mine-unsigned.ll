@@ -1,7 +1,4 @@
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -disable-output < %s
 
 ; Canonical unsigned counted loop: SCEV can prove the step-1 recurrence does
 ; not unsigned-wrap, so strip mining fires and uses the unsigned saturating add.

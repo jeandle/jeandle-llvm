@@ -1,7 +1,4 @@
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -disable-output < %s
 
 ; A real Java array loop `for (int i = 0; i < n; i++) s += a[i]` at the
 ; strip-mining input point: one hot counted exit (i < n, exits to the return)

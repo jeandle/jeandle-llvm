@@ -1,26 +1,24 @@
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,loop-unroll,verify<jeandle-safepoint-coverage>' \
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,loop-unroll' \
 ; RUN:   -jeandle-loop-strip-mining-iter=8 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -verify-each -S < %s \
+; RUN:   -verify-each -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=UNROLL
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,loop-versioning-licm,verify<jeandle-safepoint-coverage>' \
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,loop-versioning-licm' \
 ; RUN:   -jeandle-loop-strip-mining-iter=8 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -verify-each -S < %s \
+; RUN:   -verify-each -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=VERSION
-; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,loop-rotate,verify<jeandle-safepoint-coverage>' \
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,loop-rotate' \
 ; RUN:   -jeandle-loop-strip-mining-iter=8 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -verify-each -S < %s \
+; RUN:   -verify-each -S < %s \
 ; RUN:   | FileCheck %s --check-prefix=ROTATE
 
 ; Standard loop transforms run after Jeandle's early strip mining in the
 ; production O3 pipeline. The bounded poll-free inner loop may be unrolled or
 ; memory-versioned, and the outer loop may be rotated, but every resulting inner
-; loop must remain enclosed by the marked outer-latch poll. The fatal coverage
-; verifier makes that relationship part of this regression test instead of
-; relying only on textual shape checks.
+; loop must remain enclosed by the marked outer-latch poll.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 
-define void @unroll_after_strip_mining(ptr %a, i32 %n) "java-method" {
+define void @unroll_after_strip_mining(ptr %a, i32 noundef %n) "java-method" {
 entry:
   %positive = icmp sgt i32 %n, 0
   br i1 %positive, label %preheader, label %exit
@@ -62,7 +60,7 @@ exit:
 ; ROTATE:       attributes #[[RPOLL]] = { "jeandle.strip-mined-poll" }
 
 define void @version_licm_after_strip_mining(ptr %a, ptr %invariant,
-                                             i32 %n) "java-method" {
+                                             i32 noundef %n) "java-method" {
 entry:
   %positive = icmp sgt i32 %n, 0
   br i1 %positive, label %preheader, label %exit

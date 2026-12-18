@@ -9,10 +9,18 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Jeandle/Pipeline.h"
+#include "llvm/Analysis/Jeandle/JeandleRuntimeMemoryAA.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Jeandle/ArrayLengthOptimization.h"
+#include "llvm/Transforms/Jeandle/BitShuffleFolding.h"
 #include "llvm/Transforms/Jeandle/CHADevirtualization.h"
+#include "llvm/Transforms/Jeandle/CharacterIntrinsicSpecialization.h"
+#include "llvm/Transforms/Jeandle/CheckOptimization.h"
+#include "llvm/Transforms/Jeandle/CheckReadiness.h"
+#include "llvm/Transforms/Jeandle/CopySignStoreLowering.h"
 #include "llvm/Transforms/Jeandle/CopySpecialization.h"
 #include "llvm/Transforms/Jeandle/ExpandNarrowOopCast.h"
 #include "llvm/Transforms/Jeandle/InsertGCBarriers.h"
@@ -21,18 +29,28 @@
 #include "llvm/Transforms/Jeandle/JavaOperationLower.h"
 #include "llvm/Transforms/Jeandle/JeandleInliner.h"
 #include "llvm/Transforms/Jeandle/JeandleNarrowOopMarker.h"
+#include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/Transforms/Jeandle/LibmIdentityFolding.h"
+#include "llvm/Transforms/Jeandle/LoopCheckAnchors.h"
+#include "llvm/Transforms/Jeandle/LowerAtomicOops.h"
+#include "llvm/Transforms/Jeandle/NumericIntrinsicFolding.h"
+#include "llvm/Transforms/Jeandle/OopComparisons.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeIterative.h"
 #include "llvm/Transforms/Jeandle/PartialEscapeTransform.h"
+#include "llvm/Transforms/Jeandle/PrePEAAllocationUnrollHints.h"
 #include "llvm/Transforms/Jeandle/ProfileDevirtualization.h"
 #include "llvm/Transforms/Jeandle/RecoverTypeInfo.h"
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
-#include "llvm/Transforms/Jeandle/SafepointCoverageVerifier.h"
+#include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
+#include "llvm/Transforms/Jeandle/SafepointPollNormalization.h"
 #include "llvm/Transforms/Jeandle/SafepointStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
+#include "llvm/Transforms/Jeandle/StringIntrinsicSpecialization.h"
 #include "llvm/Transforms/Jeandle/TLSPointerRewrite.h"
 #include "llvm/Transforms/Jeandle/TypeCheckElimination.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/GVN.h"
 #include "llvm/Transforms/Scalar/IndVarSimplify.h"
@@ -45,20 +63,11 @@
 #include "llvm/Transforms/Scalar/RewriteStatepointsForGC.h"
 #include "llvm/Transforms/Scalar/SimpleLoopUnswitch.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/BreakCriticalEdges.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 
 namespace llvm::jeandle {
-
-// Trip-count cap for the pre-PEA full-unroll pass. Aligned with
-// -jeandle-pea-max-array-length (default 128): loops bounded by a
-// virtualizable array's length should fully unroll so PEA sees
-// straight-line, constant-offset element accesses.
-static cl::opt<unsigned> JeandlePrePEAFullUnrollMaxCount(
-    "jeandle-pre-pea-full-unroll-max-count", cl::init(128), cl::Hidden,
-    cl::desc("Pre-PEA: max trip count eligible for full unrolling in the "
-             "high-tier cluster. Default 128, matching "
-             "-jeandle-pea-max-array-length."));
 
 namespace {
 
@@ -77,29 +86,34 @@ static cl::opt<InlinePolicy> JeandleInlinePolicy(
                           "Inline accessor methods only"),
                clEnumValN(InlinePolicy::Off, "off", "Disable inlining")));
 
-Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, PipelineMode Mode)
+Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
+                   PipelineMode Mode)
     : SI(Ctx, /*DebugLogging=*/false) {
   SI.registerCallbacks(PIC, &MAM);
 
-  PassBuilder PB(nullptr, PipelineTuningOptions(), std::nullopt, &PIC);
+  PipelineTuningOptions Tuning;
+  // HotSpot installs one function per object and handles its code cache layout.
+  Tuning.CallGraphProfile = false;
+  PassBuilder PB(TM, Tuning, std::nullopt, &PIC);
 
   // Register all the basic analyses with the managers.
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
+  // Extend AA only for production Jeandle compilation. The generic LLVM
+  // default pipeline retains its existing analyses.
+  FAM.registerPass([&] {
+    AAManager AA = PB.buildDefaultAAPipeline();
+    AA.registerFunctionAnalysis<JeandleRuntimeMemoryAA>();
+    return AA;
+  });
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  PM = buildJeandlePipeline(PB, Level, Mode);
+  PM = buildJeandlePipeline(PB, Level, Mode, &Diagnostic);
 }
 
 // TODO: The pass selection/ordering is not optimal. We need to improve it.
-
-// Append the safepoint coverage verifier when it is not disabled.
-static void addCoverageVerifier(ModulePassManager &PM) {
-  if (getSafepointCoverageCheck() != SafepointCoverageCheck::Off)
-    PM.addPass(createModuleToFunctionPassAdaptor(SafepointCoverageVerifier()));
-}
 
 // Prepare strip-mining candidates by exposing array-length exits and scalar
 // comparisons, then hoisting guaranteed invariant header work before rotation
@@ -119,15 +133,14 @@ static void addPreparationForStripMining(ModulePassManager &PM) {
   // IndVarSimplify canonicalizes the IV and strengthens SCEV no-wrap flags (via
   // SimplifyIndVar's getStrengthenedNoWrapFlagsFromBinOp), so the strip-mining
   // no-wrap proofs can rely on SCEV flags instead of hand-derived bounds.
-  LPM.addPass(IndVarSimplifyPass());
+  LPM.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
   PM.addPass(createModuleToFunctionPassAdaptor(
       createFunctionToLoopPassAdaptor(std::move(LPM), true)));
 }
 
-// Inclusive loop versioning (optional) then strip mining, followed by the
-// coverage verifier. The InclusiveLoopVersioning mode clones runtime-risk
-// inclusive loops behind a no-wrap guard; StripMining then relocates each
-// candidate's back-edge poll to an outer back-edge.
+// Inclusive loop versioning clones runtime-risk inclusive loops behind a
+// no-wrap guard. Strip mining then relocates each candidate's backedge poll
+// to an outer backedge.
 static void addStripMiningPasses(ModulePassManager &PM,
                                  bool DeferEmptyLoopDeletion) {
   if (isInclusiveLoopVersioningEnabled())
@@ -136,16 +149,69 @@ static void addStripMiningPasses(ModulePassManager &PM,
                              DeferEmptyLoopDeletion)));
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointStripMining(
       SafepointStripMiningMode::StripMining, DeferEmptyLoopDeletion)));
+  PM.addPass(createModuleToFunctionPassAdaptor(
+      SafepointBudgetStripMining(DeferEmptyLoopDeletion)));
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
       SafepointPollEliminationMode::AfterStripMining, DeferEmptyLoopDeletion)));
-  addCoverageVerifier(PM);
 }
+
+namespace {
+// LLVM module passes cannot return an Error. Keep the two fallible boundaries
+// with their continuations so both hosts stop before GC rewriting on failure.
+class CheckedOopPipeline : public PassInfoMixin<CheckedOopPipeline> {
+  ModulePassManager BeforeStatepoints;
+  ModulePassManager StatepointsAndLowering;
+  std::string *Diagnostic;
+
+public:
+  CheckedOopPipeline(ModulePassManager Before, ModulePassManager After,
+                     std::string *Diagnostic)
+      : BeforeStatepoints(std::move(Before)),
+        StatepointsAndLowering(std::move(After)), Diagnostic(Diagnostic) {}
+
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
+    for (bool VerifyOnly : {false, true}) {
+      std::string Message;
+      ModulePassManager Boundary;
+      if (VerifyOnly)
+        Boundary.addPass(VerifyJeandleOopCasts(&Message));
+      else
+        Boundary.addPass(ExpandNarrowOopCast(&Message));
+      Boundary.run(M, AM);
+      if (!Message.empty()) {
+        if (Diagnostic)
+          *Diagnostic = std::move(Message);
+        else
+          M.getContext().emitError(Message);
+        return PreservedAnalyses::none();
+      }
+      (VerifyOnly ? StatepointsAndLowering : BeforeStatepoints).run(M, AM);
+    }
+    restrictImplicitNullChecks(M);
+    return PreservedAnalyses::none();
+  }
+
+  void printPipeline(raw_ostream &OS, function_ref<StringRef(StringRef)> Map) {
+    OS << "expand-narrow-oop-cast,";
+    BeforeStatepoints.printPipeline(OS, Map);
+    OS << ",verify-jeandle-oop-casts,";
+    StatepointsAndLowering.printPipeline(OS, Map);
+  }
+  static bool isRequired() { return true; }
+};
+} // namespace
 
 ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
                                                  OptimizationLevel Level,
-                                                 PipelineMode Mode) {
+                                                 PipelineMode Mode,
+                                                 std::string *Diagnostic) {
   ModulePassManager PM;
+  const bool CanInline = Mode == PipelineMode::MethodCompilation &&
+                         JeandleInlinePolicy != InlinePolicy::Off;
   PM.addPass(JavaOperationLower(0));
+  PM.addPass(JavaOperationDeletion(CanInline
+                                       ? JavaOperationDeletion::BeforeInline
+                                       : JavaOperationDeletion::AfterInline));
   FunctionPassManager PreCHACleanup;
   // RecoverTypeInfo runs first so that oop loads (including array element
   // loads, which the frontend deliberately leaves untyped) carry !java-klass
@@ -181,7 +247,44 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
       break;
     }
   }
+  if (CanInline)
+    PM.addPass(JavaOperationDeletion(JavaOperationDeletion::AfterInline));
+  FunctionPassManager PostInlineCleanup;
+  PostInlineCleanup.addPass(SafepointPollNormalization());
+  // Release dead check frame states before length folding decides whether
+  // newly inlined nonnull allocations have any remaining object uses.
+  PostInlineCleanup.addPass(InstCombinePass());
+  PostInlineCleanup.addPass(CheckPreparation());
+  PostInlineCleanup.addPass(SimplifyCFGPass());
+  PM.addPass(createModuleToFunctionPassAdaptor(std::move(PostInlineCleanup)));
+  // Specialize constant-exponent runtime dpow calls here and again after O3.
+  // Exact identities and guarded fast paths for one/half feed the high-tier
+  // pipeline: literal exponents and exponents revealed by the inline driver
+  // are visible at this point, so the specialized values feed the
+  // high-tier loop cluster and everything below; the second run catches
+  // exponents the O3 SCCP/instcombine rounds reveal. The pass itself does
+  // not look through selects/PHIs -- that division of labor is what keeps
+  // the frontend free of constant-exponent checks. See LibmIdentityFolding.h.
+  PM.addPass(createModuleToFunctionPassAdaptor(NumericIntrinsicFoldingPass()));
+  PM.addPass(createModuleToFunctionPassAdaptor(LibmIdentityFolding()));
+  // Inline exposes bitshuffle compositions before loop optimization. Revisit
+  // after O3 for masks and compositions revealed by scalar simplification.
+  PM.addPass(createModuleToFunctionPassAdaptor(BitShuffleFoldingPass()));
+  // Primitive stores are already native here. Lower before loop transforms
+  // insert LCSSA PHIs between copySign results and their deopt-state uses.
+  PM.addPass(createModuleToFunctionPassAdaptor(CopySignStoreLoweringPass()));
+  PM.addPass(
+      createModuleToFunctionPassAdaptor(StringIntrinsicSpecialization()));
+  PM.addPass(createModuleToFunctionPassAdaptor(
+      CharacterIntrinsicSpecialization(/*ExpandLargeArrays=*/false)));
+  PM.addPass(createModuleToFunctionPassAdaptor(RepeatedConstantFolding()));
   // ==== PEA segment ====
+  PM.addPass(createModuleToFunctionPassAdaptor(JavaOpLengthFolding()));
+  PM.addPass(createModuleToFunctionPassAdaptor(LoopCheckAnchorMaintenance()));
+  PM.addPass(createModuleToFunctionPassAdaptor(ArrayLengthOptimization()));
+  // Record full coverage before rotation and peeling split a fill into
+  // several loops and straight-line stores.
+  PM.addPass(createModuleToFunctionPassAdaptor(InitializedArrayLoads()));
   // Everything below up to InsertGCBarriers exists to serve PEA: the
   // high-tier loop-optimization cluster that exposes virtualization
   // opportunities, the pre-PEA cleanup that PEA's correctness depends on,
@@ -202,36 +305,61 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     // new precision).
     FunctionPassManager PrePEAHighTier;
     PrePEAHighTier.addPass(JavaOpLengthFolding());
+    // Newly folded array lengths expose bounded String operations involving
+    // a local array and a material operand. Expand them before PEA decides
+    // whether the local array escapes.
+    PrePEAHighTier.addPass(StringIntrinsicSpecialization());
+    PrePEAHighTier.addPass(
+        CharacterIntrinsicSpecialization(/*ExpandLargeArrays=*/false));
+    // Fold the comparisons exposed by known lengths before the unroller
+    // estimates body cost; dead bounds-check blocks can otherwise hide a
+    // profitable full unroll from the high-tier cluster.
+    PrePEAHighTier.addPass(InstCombinePass());
+    PrePEAHighTier.addPass(LoopCheckAnchorMaintenance());
+    PrePEAHighTier.addPass(CheckPreparation());
+    PrePEAHighTier.addPass(SimplifyCFGPass());
     // Re-establish the canonical loop form; the inline driver may have
     // introduced loops that are not in simplified form.
     PrePEAHighTier.addPass(LoopSimplifyPass());
+    // Separate invoke backedges from multi-predecessor headers so rotation
+    // exposes ordinary branch latches to the full unroller.
+    PrePEAHighTier.addPass(BreakCriticalEdgesPass());
     {
       // Loop-canonicalization pipeline: rotation makes loops do-while
       // shaped, indvars rewrites induction variables into a form SCEV can
       // compute trip counts for, deletion removes side-effect-free loops.
       LoopPassManager CanonicalizeLPM;
       CanonicalizeLPM.addPass(LoopRotatePass());
-      CanonicalizeLPM.addPass(IndVarSimplifyPass());
-      CanonicalizeLPM.addPass(LoopDeletionPass());
+      // Keep modular index math narrow until the general O3 pipeline.
+      // Early widening can hide the outer SSA values used by versioning.
+      CanonicalizeLPM.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
+
       PrePEAHighTier.addPass(
           createFunctionToLoopPassAdaptor(std::move(CanonicalizeLPM)));
     }
+    PrePEAHighTier.addPass(LoopCheckAnchorMaintenance());
+    PrePEAHighTier.addPass(SimplifyCFGPass());
+    PrePEAHighTier.addPass(LoopSimplifyPass());
+    PrePEAHighTier.addPass(LCSSAPass());
+    PrePEAHighTier.addPass(ArrayLengthOptimization());
+    PrePEAHighTier.addPass(createFunctionToLoopPassAdaptor(LoopDeletionPass()));
     // Aggressive full-unroll-only: OptLevel=3 raises the cost threshold to
     // unroll-threshold-aggressive (300, boostable to 400%). Partial,
     // runtime, and upper-bound unrolling are disabled; peeling stays at the
     // default policy (it peels a few iterations off loops that resist full
     // unrolling, exposing straight-line allocations to PEA).
-    PrePEAHighTier.addPass(LoopUnrollPass(
-        LoopUnrollOptions(/*OptLevel=*/3)
-            .setPartial(false)
-            .setRuntime(false)
-            .setUpperBound(false)
-            .setFullUnrollMaxCount(JeandlePrePEAFullUnrollMaxCount)));
+    PrePEAHighTier.addPass(PrePEAFullUnroll());
     PrePEAHighTier.addPass(createFunctionToLoopPassAdaptor(
         SimpleLoopUnswitchPass(/*NonTrivial=*/true)));
     PrePEAHighTier.addPass(InstCombinePass());
     PrePEAHighTier.addPass(GVNPass());
+    PrePEAHighTier.addPass(LoopCheckAnchorMaintenance());
+    PrePEAHighTier.addPass(CheckPreparation());
     PrePEAHighTier.addPass(SimplifyCFGPass());
+    // Decide long character expansion after full unrolling exposes constant
+    // element accesses. A surviving symbolic access requires materialization
+    // and cannot justify replacing the vector operation with scalar accesses.
+    PrePEAHighTier.addPass(CharacterIntrinsicSpecialization());
     PM.addPass(createModuleToFunctionPassAdaptor(std::move(PrePEAHighTier)));
     // Pre-PEA cleanup. PEA's correctness depends on the CFG containing no
     // statically-unreachable edges: a constant-condition branch's dead arm
@@ -252,6 +380,10 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     PM.addPass(createModuleToFunctionPassAdaptor(ADCEPass()));
     PM.addPass(createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
     PM.addPass(createModuleToFunctionPassAdaptor(LoopSimplifyPass()));
+    // Propagate branch facts into nullable selects and their deopt uses before
+    // PEA treats the conditional virtual identity as an observation.
+    PM.addPass(
+        createModuleToFunctionPassAdaptor(CorrelatedValuePropagationPass()));
     PM.addPass(createModuleToFunctionPassAdaptor(InstCombinePass()));
     // Outer fixpoint. PartialEscapeIterative wraps the
     // analyze+transform pair in a bounded loop with InstCombine/SimplifyCFG/
@@ -298,25 +430,30 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(RecoverTypeInfo()));
   PM.addPass(createModuleToFunctionPassAdaptor(TypeCheckElimination()));
   PM.addPass(createModuleToFunctionPassAdaptor(RepeatedConstantFolding()));
+  // PEA can expose stable array references whose lengths become constant only
+  // in the cleanup above. Specialize their String operations before lowering,
+  // then let the VM-authorized folder consume any newly exposed cells.
+  PM.addPass(
+      createModuleToFunctionPassAdaptor(StringIntrinsicSpecialization()));
+  PM.addPass(createModuleToFunctionPassAdaptor(
+      CharacterIntrinsicSpecialization(/*ExpandLargeArrays=*/false)));
+  PM.addPass(createModuleToFunctionPassAdaptor(RepeatedConstantFolding()));
   PM.addPass(createModuleToFunctionPassAdaptor(CopySpecialization()));
   PM.addPass(createModuleToFunctionPassAdaptor(TypeCheckElimination()));
 
   const bool StripMiningEnabled = isStripMiningEnabled();
+  PM.addPass(createModuleToFunctionPassAdaptor(JavaOpLengthFolding()));
+  PM.addPass(createModuleToFunctionPassAdaptor(ArrayLengthOptimization()));
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization()));
   const bool DeferEmptyLoopDeletion = (Level == OptimizationLevel::O3);
 
-  // The loop adaptor establishes LoopSimplify + LCSSA form before
-  // IndVarSimplify or the strip-mining canonicalization pipeline. On the
-  // strip-mining-OFF path, IndVarSimplify also strengthens SCEV no-wrap flags
-  // on the frontend's bare (flagless) IV increments, so Early can prove that a
-  // loop's maximum backedge count is strictly below INT_MAX
-  // (IsIntCountedEquivalent) and drop all of its polls.
-  if (StripMiningEnabled) {
-    addPreparationForStripMining(PM);
-  } else {
-    LoopPassManager LPM;
-    LPM.addPass(IndVarSimplifyPass());
-    PM.addPass(createModuleToFunctionPassAdaptor(
-        createFunctionToLoopPassAdaptor(std::move(LPM))));
+  // Canonical latch tests expose the counter, limit and update for both
+  // counted-loop elimination and strip mining.
+  addPreparationForStripMining(PM);
+  if (!StripMiningEnabled) {
+    PM.addPass(
+        createModuleToFunctionPassAdaptor(SafepointLoopLimitVersioning()));
+    PM.addPass(createModuleToFunctionPassAdaptor(LongCountedLoop()));
   }
 
   // With strip mining enabled, Early handles only non-loop blocks. Loop polls
@@ -325,7 +462,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // deletion directly.
   PM.addPass(createModuleToFunctionPassAdaptor(SafepointPollElimination(
       SafepointPollEliminationMode::Early, DeferEmptyLoopDeletion)));
-  addCoverageVerifier(PM);
 
   if (StripMiningEnabled)
     addStripMiningPasses(PM, DeferEmptyLoopDeletion);
@@ -344,11 +480,65 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
         SafepointPollEliminationMode::LoopDeletionPrep)));
   }
 
+  // Poll removal can make a reloaded array receiver invariant. Revisit its
+  // length after the final poll transformation, before rotating the loops.
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckOptimization(true)));
+
+  // High-tier passes resolve runtime declarations and layout constants by
+  // name. Once those passes finish, prune unused private kernels before
+  // expanding their bodies; late GC operations remain rooted by llvm.used.
+  PM.addPass(GlobalDCEPass());
+  // Keep round semantic until inlining and high-tier propagation have exposed
+  // exact integer inputs; unfold the remaining calls before general O3.
+  PM.addPass(createModuleToFunctionPassAdaptor(NumericIntrinsicFoldingPass()));
+  PM.addPass(createModuleToFunctionPassAdaptor(CheckLoopUnrollPolicy()));
+  // Keep short runtime loops out of PEA and the high-tier fixpoint. Their
+  // unsigned length guard bounds execution to at most seven iterations.
+  PM.addPass(createModuleToFunctionPassAdaptor(CharacterIntrinsicSpecialization(
+      /*ExpandLargeArrays=*/false, /*ExpandDynamic=*/true)));
   PM.addPass(JavaOperationLower(1));
-  PM.addPass(std::move(PB.buildPerModuleDefaultPipeline(Level)));
-  PM.addPass(ExpandNarrowOopCast());
-  PM.addPass(RewriteStatepointsForGC());
-  PM.addPass(createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
+  PM.addPass(JavaOperationDeletion(JavaOperationDeletion::BeforeO3));
+  // TODO: Investigate aliasing, barrier memory effects and unroll costs that
+  // inhibit field-load hoisting and profitable unrolling in cache setter loops.
+  // Preserve safepoint coverage and lower raw oop-derived barrier addresses
+  // only after O3/RS4GC.
+  // Keep the extension local when opt builds multiple pipelines with one PB.
+  PassBuilder JavaPB = PB;
+  JavaPB.registerLateLoopOptimizationsEPCallback(
+      [](LoopPassManager &LPM, OptimizationLevel) {
+        LPM.addPass(UnswitchDeoptExit());
+      });
+  PM.addPass(JavaPB.buildPerModuleDefaultPipeline(Level));
+  // Second LibmIdentityFolding run: catch dpow exponents the O3 pipeline
+  // revealed as constants (see the first run above).
+  PM.addPass(createModuleToFunctionPassAdaptor(NumericIntrinsicFoldingPass()));
+  PM.addPass(createModuleToFunctionPassAdaptor(LibmIdentityFolding()));
+  PM.addPass(createModuleToFunctionPassAdaptor(BitShuffleFoldingPass()));
+  // Second CopySignStoreLowering run: O3 can expose store-fed copySign
+  // results that were hidden behind selects or merges at the first run. The
+  // GPR-resident gate keeps this from fighting the O3 canonicalization of
+  // FP-computed operands back to llvm.copysign (see CopySignStoreLowering).
+  PM.addPass(createModuleToFunctionPassAdaptor(CopySignStoreLoweringPass()));
+  PM.addPass(OopComparisons());
+  ModulePassManager BeforeStatepoints;
+  // GVN PRE can split identical IV truncations between a poll's slow path
+  // and its bypass edge. Hoist them before statepoint rewriting makes the
+  // deopt uses opaque, then fold the resulting single-value PHIs below.
+  BeforeStatepoints.addPass(createModuleToFunctionPassAdaptor(GVNHoistPass()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(NullCheckElimination()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(SimplifyCFGPass()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(CheckReadiness()));
+  BeforeStatepoints.addPass(
+      createModuleToFunctionPassAdaptor(LowerAtomicOops()));
+  ModulePassManager StatepointsAndLowering;
+  StatepointsAndLowering.addPass(RewriteStatepointsForGC());
+  StatepointsAndLowering.addPass(
+      createModuleToFunctionPassAdaptor(JeandleNarrowOopMarker()));
   // Phase 9 is reserved for JavaOps that must be lowered after O3/RS4GC.
   //
   // JavaOperationLower(9) lowers GC barriers only after O3/RS4GC. Lowered G1
@@ -363,17 +553,22 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   // safepoints and break that invariant. Delaying only the lowering preserves
   // optimization opportunities while keeping raw derived addresses local to the
   // final barrier code.
-  PM.addPass(JavaOperationLower(9));
-  // Erase JavaOp definitions that have been fully lowered (user-empty) and are
-  // no longer referenced. This must run after the inline driver and all
-  // JavaOperationLower phases: every JavaOp must stay alive while replayed
-  // callee bodies may still resolve them by name during inlining.
-  PM.addPass(JavaOperationDeletion());
-  PM.addPass(createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
-  PM.addPass(createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  StatepointsAndLowering.addPass(JavaOperationLower(9, Diagnostic));
+  StatepointsAndLowering.addPass(JavaOperationDeletion());
+  StatepointsAndLowering.addPass(
+      createModuleToFunctionPassAdaptor(TLSPointerRewrite()));
+  StatepointsAndLowering.addPass(
+      createModuleToFunctionPassAdaptor(InstSimplifyPass()));
+  StatepointsAndLowering.addPass(DropLoweredRangeAssumes());
+  PM.addPass(CheckedOopPipeline(std::move(BeforeStatepoints),
+                                std::move(StatepointsAndLowering), Diagnostic));
   return PM;
 }
 
-void Pipeline::run(Module &M) { PM.run(M, MAM); }
+std::string Pipeline::run(Module &M) {
+  Diagnostic.clear();
+  PM.run(M, MAM);
+  return std::move(Diagnostic);
+}
 
 } // end namespace llvm::jeandle

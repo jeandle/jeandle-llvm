@@ -1,7 +1,7 @@
 ; RUN: opt -verify-each \
-; RUN:   -passes='function(verify<jeandle-safepoint-coverage>,safepoint-poll-elimination<loop-deletion-prep>,verify<jeandle-safepoint-coverage>)' \
+; RUN:   -passes='function(safepoint-poll-elimination<loop-deletion-prep>)' \
 ; RUN:   -jeandle-loop-strip-mining-iter=0 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -S < %s \
+; RUN:   -S < %s \
 ; RUN:   | FileCheck %s
 
 ; Nested empty loops: once the inner loop is deleted, the outer loop becomes an

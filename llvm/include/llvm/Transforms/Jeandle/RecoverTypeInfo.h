@@ -16,10 +16,13 @@
 namespace llvm {
 
 // RecoverTypeInfo attaches !java-klass / !java-klass-exact metadata to
-// oop-typed loads whose result klass can be proven: field loads that lost
-// their metadata (typically stripped by load CSE in EarlyCSE / InstCombine,
-// which only preserve LLVM's built-in metadata kinds) and array element loads
-// (which the frontend deliberately leaves untyped).
+// oop-typed loads and atomic witnesses whose result klass can be proven:
+// field loads that lost their metadata (typically stripped by load CSE in
+// EarlyCSE / InstCombine, which only preserve LLVM's built-in metadata kinds)
+// and array element loads (which the frontend deliberately leaves untyped).
+// Atomic witnesses are xchg results and extractvalue index 0 of cmpxchg; their
+// types come from the accessed field/array element, never the expected or
+// replacement operand.
 //
 // For each such load the pass derives the result klass from the klass of the
 // object being loaded from: ArrayElementKlass for an object-array base, or
@@ -46,10 +49,10 @@ namespace llvm {
 //     position, which additionally sharpens the type through dominating
 //     jeandle.check_instanceof checks. The query is constant during the
 //     fixpoint (the pass mutates no IR until the emit phase) and is cached
-//     per load.
+//     per read.
 //
 // The pass attaches metadata only; it preserves CFGAnalyses and never touches
-// loads that already carry !java-klass (idempotent).
+// reads that already carry !java-klass (idempotent).
 class RecoverTypeInfo : public PassInfoMixin<RecoverTypeInfo> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);

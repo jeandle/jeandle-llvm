@@ -33,12 +33,17 @@ class DataLayout;
 class Function;
 class GetElementPtrInst;
 class Instruction;
+class LoopInfo;
 class IntrinsicInst;
 class LLVMContext;
 class Type;
 } // namespace llvm
 
 namespace llvm::jeandle::pea {
+
+// Match a diagnostic function name exactly or with a numeric ciMethod suffix.
+// A .root suffix must be present on both names or absent from both.
+bool matchesFunctionNameFilter(StringRef FunctionName, StringRef Filter);
 
 // A checked, assertion-free view of a DeoptValueEncoding. Index remains
 // signed because descriptor IDs and field offsets have different semantic
@@ -342,18 +347,61 @@ bool isJeandleCallNamed(const CallBase *CB, StringRef Name);
 bool isJeandleNewInstance(const CallBase *CB);
 bool isJeandleNewArray(const CallBase *CB);
 bool isJeandleAllocation(const CallBase *CB); // either of the above
+// jeandle.new_array carries (klass, length, size, clear-start, limit) plus two
+// trailing i1 uninitialized/deferred-publication flags. Clear-start normally
+// equals the header size. Post-PEA partial initialization may advance it with
+// uninitialized=false and deferred=true; full initialization may set both
+// flags. Plain allocations pass false for both. The length is operand index 1.
+bool isJeandleNewArrayCall(const CallBase *CB);
+Value *getJeandleNewArrayLength(const CallBase *CB);
 bool isJeandleArrayLength(const CallBase *CB);
 bool isJeandleLoadKlass(const CallBase *CB);
 bool isJeandleGetClass(const CallBase *CB);
-bool isJeandleCheckCast(const CallBase *CB);
-bool isJeandleInstanceOf(const CallBase *CB);
 bool isJeandleCheckInstanceOf(const CallBase *CB);
 bool isJeandleCheckIfValueBased(const CallBase *CB);
 bool isJeandleArrayStoreCheck(const CallBase *CB);
-bool isJeandlePostBarrier(const CallBase *CB);
 bool isJeandleMonitorEnter(const CallBase *CB);
 bool isJeandleMonitorExit(const CallBase *CB);
 bool isJeandleRegisterFinalizerIfNeeded(const CallBase *CB);
+
+// The jeandle.copy pseudo operation (System.arraycopy / Arrays.copyOf[Range] /
+// clone). Not a JavaOp: it carries no lower-phase attribute and survives to
+// CopySpecialization when PEA does not fold it. Canonical 9-operand shape:
+// (src, srcPos, dest, destPos, length, srcKlass, destKlass, srcLength,
+// destLength); positions/lengths are i64.
+bool isJeandleCopyPseudoCall(const CallBase *CB);
+
+// Classification of a jeandle.copy site via its jeandle.copy.kind attribute.
+enum class JeandleCopyPseudoKind : uint8_t {
+  ArrayCopy,
+  CopyOf,
+  CopyOfRange,
+  CloneReferenceArray,
+  CloneInstance,
+  CloneArray,
+  Unknown,
+};
+
+JeandleCopyPseudoKind classifyJeandleCopyPseudo(const CallBase *CB);
+
+// The kinds whose positions/length are ELEMENT indices/counts. The
+// byte-offset payload clones (clone-instance / clone-array) address raw
+// payload words and are not element-indexed.
+bool isElementIndexedCopyKind(JeandleCopyPseudoKind Kind);
+
+// Whether the site carries the frontend's ValidatedCopy marker: the guards
+// dominating the call proved non-null, array-ness, bounds, and — for oop
+// arrays — source/destination element compatibility on the executed path.
+bool isCopyPseudoValidated(const CallBase *CB);
+
+/// Bounded profitability query for expanding array operations to expose
+/// scalar replacement. Candidates must satisfy PEA's static eligibility and
+/// configured physical array length cap. Deopt state and character operations
+/// do not publish the allocation; unknown uses conservatively count as escapes.
+/// Before loop unrolling, callers may allow symbolic element accesses.
+bool hasNonEscapingLocalArray(Value *Array, const LoopInfo &LI,
+                              unsigned MaxLength, unsigned MaxUsesToExplore,
+                              bool RequireScalarAccesses = true);
 
 // Whether processIntrinsic treats II's ordinary operands and non-deopt operand
 // bundles as non-escaping. Deopt bundles remain executable frame state and
@@ -526,9 +574,13 @@ uintptr_t extractAllocationKlass(const CallBase *AllocCB);
 // std::nullopt if non-constant.
 std::optional<uint32_t> extractInstanceSize(const CallBase *NewInstance);
 
-// Returns the constant length operand of jeandle.new_array.
-// std::nullopt if non-constant.
-std::optional<uint32_t> extractArrayLength(const CallBase *NewArray);
+// Configured maximum physical element count for array virtualization.
+unsigned getMaximumEscapeAnalysisArrayLength();
+
+// Returns the physical element count of a statically eligible new_array:
+// known klass, constant initialization flags, and a nonnegative i32 length
+// within the configured cap. Analysis state and uses may still prevent PEA.
+std::optional<uint32_t> getVirtualizableArrayLength(const CallBase *NewArray);
 
 } // namespace llvm::jeandle::pea
 

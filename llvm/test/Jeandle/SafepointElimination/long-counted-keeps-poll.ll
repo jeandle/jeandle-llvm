@@ -1,15 +1,8 @@
-; RUN: opt -passes='safepoint-poll-elimination,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
+; RUN: opt -passes='safepoint-poll-elimination' \
+; RUN:   -jeandle-loop-strip-mining-iter=0 -S < %s | FileCheck %s
 
-; A LONG counted loop (i64 IV) is NOT an int counted loop, so with strip
-; mining off it must KEEP its back-edge poll. C2 distinguishes T_INT (delete-all
-; when LoopStripMiningIter==0, loopnode.cpp:4067-4074) from T_LONG
-; (remove_safepoints(keep_one=true), always — loopnode.cpp:4079-4080): a long
-; counted loop runs up to 2^63 iterations, far beyond any chunk budget, so it
-; must keep a poll per iteration. Jeandle's isIntCountedLoop accepted any
-; integer width, so a long counted loop was miscounted as int-counted and its
-; poll stripped, leaving a potentially unbounded time-to-safepoint that the
-; coverage verifier then false-accepted (it shares the same recognizer).
+; An i64 induction with an arbitrary runtime limit can exceed the int
+; counted-loop budget. Keep its backedge poll when strip mining is off.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 

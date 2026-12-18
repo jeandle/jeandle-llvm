@@ -1,0 +1,2 @@
+# RUN: %python %S/Inputs/constrained-main-budget.py opt %t | FileCheck %s
+# CHECK: small state admitted; clone-state, method-state and method-IR and exit-PHI limits reject before mutation

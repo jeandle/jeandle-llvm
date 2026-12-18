@@ -24,7 +24,15 @@ public:
 
   static constexpr const char *JavaMethod = "java-method";
 
+  /// The entry resumes a live interpreter frame.
+  static constexpr const char *OSREntry = "jeandle.osr-entry";
+
   static constexpr const char *JavaAccessorMethod = "java-accessor-method";
+
+  /// Function contract: "none" promises no Java heap writes, including all
+  /// runtime callees. Heap reads and native/TLS/card/queue writes may occur.
+  /// This does not imply readonly, nosync, or absence of other side effects.
+  static constexpr const char *JavaHeapWrite = "jeandle-java-heap-write";
 
   /// Java type attributes attached to function parameters, function returns,
   /// and call/invoke returns.
@@ -46,9 +54,8 @@ public:
   /// fast path that may deopt but never actually polls / reaches a VM
   /// safepoint every invocation. Mirrors C2's
   /// AllocateNode::AbstractLockNode::UnlockNode::CallLeafNode overriding
-  /// `guaranteed_safepoint()` to false. The coverage logic (loop analyze,
-  /// adjacency collapse, the coverage verifier) must treat such a call as NOT
-  /// covering a loop, so its surrounding polls are not deleted as redundant.
+  /// `guaranteed_safepoint()` to false. Poll elimination must keep the
+  /// surrounding polls when this is the only call on a backedge path.
   static constexpr const char *NotGuaranteedSafepoint =
       "jeandle.not-guaranteed-safepoint";
 
@@ -59,6 +66,12 @@ public:
   /// the relocated poll itself means the marker cannot outlive the coverage it
   /// certifies.
   static constexpr const char *StripMinedPoll = "jeandle.strip-mined-poll";
+
+  /// A parent poll serving the final batch of a nested strip-mined loop.
+  /// Keep this poll even if the parent has independent backedge coverage.
+  /// Unlike StripMinedPoll, it does not identify a batch-bounded loop.
+  static constexpr const char *StripMinedExitPoll =
+      "jeandle.strip-mined-exit-poll";
 
   /// Call-site attributes attached to java call(InvokeInsts).
   static constexpr const char *Bytecode = "bytecode";

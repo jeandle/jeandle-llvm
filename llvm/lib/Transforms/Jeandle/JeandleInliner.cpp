@@ -58,6 +58,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/InlineCost.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
@@ -491,6 +492,8 @@ InlineRoundResult JeandleInliner::runInlineRound(
                            &FAM.getResult<BlockFrequencyAnalysis>(*Caller),
                            &FAM.getResult<BlockFrequencyAnalysis>(*Callee));
 
+    bool DisableAnchors =
+        Callee->hasFnAttribute("jeandle-anchor-absorption-disabled");
     InlineResult IR = InlineFunction(*CB, IFI, /*MergeAttributes=*/true,
                                      &GetAAR(*Caller), /*InsertLifetime=*/true);
     if (!IR.isSuccess()) {
@@ -504,6 +507,8 @@ InlineRoundResult JeandleInliner::runInlineRound(
                          jeandle::JeandleInlineReason::LLVMInlineFailed);
       continue;
     } else {
+      if (DisableAnchors)
+        Caller->addFnAttr("jeandle-anchor-absorption-disabled");
 #ifndef NDEBUG
       // The JVM frontend guarantees that callee allocas are static allocas, so
       // InlineFunction should hoist them into the caller entry block. Recheck
@@ -519,7 +524,11 @@ InlineRoundResult JeandleInliner::runInlineRound(
     logInlineEvent("inlined", ScopeCaller, BCI, Callee, InlineScopeID, ThreadID,
                    InlineScopes);
 
-    FAM.invalidate(*Caller, PreservedAnalyses::none());
+    // InlineFunction updates frequencies for cloned and split blocks. Reuse
+    // those frequencies across inlines; other CFG analyses are stale.
+    PreservedAnalyses InlinePA;
+    InlinePA.preserve<BlockFrequencyAnalysis>();
+    FAM.invalidate(*Caller, InlinePA);
 
     // Record this inlining in the inline scope chain. Each entry stores
     // (the callee that was inlined, the parent scope ID). The chain identifies

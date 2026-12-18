@@ -9,23 +9,219 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/Analysis/LazyValueInfo.h"
+#include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/MemoryLocation.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Jeandle/Deoptimization.h"
 #include "llvm/IR/Jeandle/GCStrategy.h"
 #include "llvm/IR/Jeandle/JavaType.h"
 #include "llvm/IR/Jeandle/Metadata.h"
 #include "llvm/IR/Jeandle/VMCallback.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include <limits>
 #include <string>
 
 namespace llvm {
+
+void finalizeClonedLoop(ArrayRef<BasicBlock *> Blocks, StringRef Suffix,
+                        AssumptionCache &AC) {
+  SmallVector<MDNode *, 4> Scopes;
+  for (BasicBlock *BB : Blocks)
+    for (Instruction &I : *BB) {
+      if (auto *AI = dyn_cast<AssumeInst>(&I))
+        AC.registerAssumption(AI);
+      else if (auto *Decl = dyn_cast<NoAliasScopeDeclInst>(&I))
+        Scopes.push_back(Decl->getScopeList());
+    }
+  if (!Scopes.empty())
+    cloneAndAdaptNoAliasScopes(Scopes, Blocks, Blocks.front()->getContext(),
+                               Suffix);
+}
+
+// This is a profitability query, not an identity or stable-content proof.
+// The existing PEA and VM callback consumers still authorize those folds.
+bool hasScalarArrayOpportunity(Value *Array, const LoopInfo &LI,
+                               BatchAAResults &AA) {
+  SmallVector<const Value *, 8> Pending{Array};
+  SmallPtrSet<const Value *, 8> Visited;
+  while (!Pending.empty()) {
+    const Value *V = Pending.pop_back_val();
+    if (!Visited.insert(V).second)
+      continue;
+    SmallVector<const Value *, 4> Objects;
+    getUnderlyingObjects(V, Objects, &LI);
+    for (const Value *Object : Objects) {
+      if (auto *CB = dyn_cast<CallBase>(Object)) {
+        if (jeandle::pea::isJeandleAllocation(CB))
+          return true;
+      }
+      if (auto *Load = dyn_cast<LoadInst>(Object)) {
+        auto *MutableLoad = const_cast<LoadInst *>(Load);
+        if (getOopHandleLoadId(MutableLoad))
+          return true;
+        if (jeandle::isJavaOopType(Load->getType())) {
+          if (Value *Available =
+                  FindAvailableLoadedValue(MutableLoad, AA, nullptr)) {
+            Pending.push_back(Available);
+          } else {
+            // PEA may resolve an array-valued field of a local holder to a
+            // symbolic array. Preserve that related opportunity, without
+            // using the holder as proof of the loaded array's identity.
+            Pending.push_back(Load->getPointerOperand());
+          }
+        }
+      }
+      if (auto *Freeze = dyn_cast<FreezeInst>(Object))
+        Pending.push_back(Freeze->getOperand(0));
+    }
+  }
+  return false;
+}
+
+unsigned getNullCheckPageSize(const Module &M) {
+  auto *Flag = M.getModuleFlag(jeandle::Metadata::NullCheckPageSize);
+  if (!Flag)
+    return 4096; // ImplicitNullChecks default for older IR.
+  auto *Size = mdconst::dyn_extract<ConstantInt>(Flag);
+  if (!Size || !Size->getType()->isIntegerTy(32) ||
+      !Size->getValue().isPowerOf2() || Size->isNegative())
+    return 0;
+  return Size->getZExtValue();
+}
+
+bool addressesOopReference(const Value *Pointer, const Value *Ref,
+                           const DataLayout &DL) {
+  if (Pointer == Ref)
+    return true;
+  auto *GEP = dyn_cast<GetElementPtrInst>(Pointer);
+  if (!GEP || GEP->getPointerOperand() != Ref)
+    return false;
+  APInt Offset(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+  return GEP->accumulateConstantOffset(DL, Offset) && !Offset.isNegative() &&
+         Offset.ult(getNullCheckPageSize(*GEP->getModule()));
+}
+
+void restrictImplicitNullChecks(Module &M) {
+  if (!M.getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
+    return;
+
+  // LLVM also accepts displacements into the page below zero. A branch
+  // grants permission for the entire non-null successor, so any such
+  // access through the tested oop requires an explicit branch.
+  for (Function &F : M) {
+    for (BasicBlock &BB : F) {
+      auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+      if (!Br || !Br->isConditional() ||
+          !Br->getMetadata(LLVMContext::MD_make_implicit))
+        continue;
+      auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+      if (!Cmp || !Cmp->isEquality())
+        continue;
+      unsigned Null = isa<ConstantPointerNull>(Cmp->getOperand(0)) ? 0 : 1;
+      Value *Base = Cmp->getOperand(1 - Null);
+      if (!isa<ConstantPointerNull>(Cmp->getOperand(Null)) ||
+          !jeandle::isJavaOopType(Base->getType()))
+        continue;
+      BasicBlock *NonNull =
+          Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ);
+      // The machine pass only considers single-predecessor successors.
+      if (!NonNull->getSinglePredecessor())
+        continue;
+      auto IsNegative = [&](const Value *Ptr) {
+        auto Offset = Ptr->getPointerOffsetFrom(Base, M.getDataLayout());
+        return Offset && *Offset < 0;
+      };
+      if (any_of(*NonNull, [&](Instruction &I) {
+            if (auto Access = MemoryLocation::getOrNone(&I))
+              return IsNegative(Access->Ptr);
+            // Instruction selection can inline a short copy or fill.
+            if (auto *MI = dyn_cast<AnyMemIntrinsic>(&I)) {
+              if (IsNegative(MI->getRawDest()))
+                return true;
+              if (auto *MT = dyn_cast<AnyMemTransferInst>(MI))
+                return IsNegative(MT->getRawSource());
+            }
+            return false;
+          }))
+        Br->setMetadata(LLVMContext::MD_make_implicit, nullptr);
+    }
+  }
+}
+
+// The object pool represents direct virtual identities, but cannot select a
+// virtual identity conditionally. Do not introduce synthetic failures whose
+// frame state would force such an identity to materialize before PEA.
+static bool hasConditionalAllocation(const Value *V) {
+  V = getUnderlyingObject(V);
+  if (!isa<PHINode, SelectInst>(V))
+    return false;
+  SmallVector<const Value *, 8> Worklist{V};
+  SmallPtrSet<const Value *, 32> Visited;
+  constexpr unsigned Budget = 32;
+  while (!Worklist.empty()) {
+    const Value *Object = getUnderlyingObject(Worklist.pop_back_val());
+    if (!Visited.insert(Object).second)
+      continue;
+    if (Visited.size() > Budget)
+      return true;
+    if (auto *CB = dyn_cast<CallBase>(Object)) {
+      if (jeandle::pea::isJeandleAllocation(CB))
+        return true;
+    } else if (auto *SI = dyn_cast<SelectInst>(Object)) {
+      Worklist.push_back(SI->getTrueValue());
+      Worklist.push_back(SI->getFalseValue());
+    } else if (auto *PN = dyn_cast<PHINode>(Object)) {
+      if (PN->getNumIncomingValues() > Budget)
+        return true;
+      append_range(Worklist, PN->incoming_values());
+    }
+  }
+  return false;
+}
+
+bool hasConditionalVirtualState(const CallBase &Deopt) {
+  auto Bundle = Deopt.getOperandBundle(LLVMContext::OB_deopt);
+  if (!Bundle)
+    return false;
+  return any_of(Bundle->Inputs, [](const Use &U) {
+    return jeandle::isWideOopType(U->getType()) &&
+           hasConditionalAllocation(U.get());
+  });
+}
+
+bool isKnownNonNullAt(Value *Receiver, Instruction *Query, DominatorTree &DT,
+                      const DataLayout &DL, LazyValueInfo &LVI) {
+  SimplifyQuery SQ(DL, &DT, nullptr, Query);
+  if (isKnownNonZero(Receiver, SQ))
+    return true;
+
+  // ValueTracking bounds its search through uses for a dominating null check.
+  // Query the existing block facts as well, so later frame-state uses cannot
+  // hide the non-null edge that reaches this operation.
+  auto *PtrTy = dyn_cast<PointerType>(Receiver->getType());
+  if (!PtrTy)
+    return false;
+  auto *NonNull = dyn_cast_or_null<ConstantInt>(LVI.getPredicateAt(
+      CmpInst::ICMP_NE, Receiver, ConstantPointerNull::get(PtrTy), Query,
+      /*UseBlockValue=*/true));
+  return NonNull && NonNull->isOne();
+}
 
 std::optional<JavaVirtualCallSite> getJavaVirtualCallSite(InvokeInst &CB) {
   if (CB.arg_empty() || !CB.hasDeoptState())
@@ -414,7 +610,9 @@ LoadInst *createConstOopLoad(Module &M, IRBuilder<> &Builder, int OopId) {
   GlobalVariable *GV = cast<GlobalVariable>(M.getOrInsertGlobal(Name, OopTy));
   GV->setDSOLocal(true);
   LoadInst *LI = Builder.CreateLoad(OopTy, GV, "folded.oop");
-  LI->setMetadata(LLVMContext::MD_nonnull, MDNode::get(Ctx, {}));
+  auto *Empty = MDNode::get(Ctx, {});
+  LI->setMetadata(LLVMContext::MD_nonnull, Empty);
+  LI->setMetadata(LLVMContext::MD_noundef, Empty);
   return LI;
 }
 
@@ -500,62 +698,6 @@ unsigned getDeoptScopeVOInsertPos(const CallBase &CB) {
     reportInvalidDeoptBundle(
         CB, "missing or mismatched adjacent i32 deopt bci pair");
   return *Start + 2;
-}
-
-/// LazyValueInfo-backed null-edge oracle. This fork's getPredicateOnEdge
-/// returns a Constant*: the constant result of the comparison, or nullptr when
-/// unknown. Unknown answers false (the edge is kept) — only positive proof may
-/// skip an edge. Pointer casts and aliases are stripped; a freeze is stripped
-/// only when its operand is proven defined, so null proofs describe the
-/// queried value even when it is produced by freezing poison.
-bool LVINullEdgeOracle::operator()(Value *V, BasicBlock *FromBB,
-                                   BasicBlock *ToBB) const {
-  while (true) {
-    V = V->stripPointerCastsAndAliases();
-    if (auto *FI = dyn_cast<FreezeInst>(V)) {
-      if (!jeandle::isProvenDefined(FI->getOperand(0)))
-        break;
-      V = FI->getOperand(0);
-      continue;
-    }
-    break;
-  }
-  auto *PT = dyn_cast<PointerType>(V->getType());
-  if (!PT)
-    return false;
-
-  // Structural fast path for the edge's own terminator: a conditional branch
-  // on `icmp eq/ne TESTED, null` answers the query directly, for either
-  // operand order and through pointer casts on the tested value — forms the
-  // LVI query below does not reliably recover. A conclusive answer on the
-  // tested edge is also final: the non-null side of a direct null test can
-  // never be a null edge.
-  if (auto *BI = dyn_cast<BranchInst>(FromBB->getTerminator()))
-    if (BI->isConditional() && BI->getSuccessor(0) != BI->getSuccessor(1))
-      if (auto *Cmp = dyn_cast<ICmpInst>(BI->getCondition()))
-        if (Cmp->getPredicate() == ICmpInst::ICMP_EQ ||
-            Cmp->getPredicate() == ICmpInst::ICMP_NE) {
-          Value *Op0 = Cmp->getOperand(0);
-          Value *Op1 = Cmp->getOperand(1);
-          Value *Tested =
-              isa<ConstantPointerNull>(Op0->stripPointerCastsAndAliases())
-                  ? Op1
-                  : (isa<ConstantPointerNull>(
-                         Op1->stripPointerCastsAndAliases())
-                         ? Op0
-                         : nullptr);
-          if (Tested && Tested->stripPointerCastsAndAliases() == V) {
-            // eq: the true successor is the null side; ne: the false one.
-            BasicBlock *NullBB = Cmp->getPredicate() == ICmpInst::ICMP_EQ
-                                     ? BI->getSuccessor(0)
-                                     : BI->getSuccessor(1);
-            return NullBB == ToBB;
-          }
-        }
-
-  Constant *C = LVI.getPredicateOnEdge(
-      ICmpInst::ICMP_EQ, V, ConstantPointerNull::get(PT), FromBB, ToBB);
-  return C && C->isOneValue();
 }
 
 } // namespace llvm

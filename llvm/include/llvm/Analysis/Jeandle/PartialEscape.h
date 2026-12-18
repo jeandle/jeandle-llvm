@@ -202,9 +202,10 @@ public:
   uint32_t ArrayIndexScale = 0;
   uint32_t ArrayBaseOffset = 0;
 
-  // Tracked fields, kept sorted by Offset (see getOrCreateFieldIndex).
-  // Lazily populated as accesses are resolved, so its size is
-  // path-dependent and not a structural invariant of the object.
+  // Physical instance/reference field slots, kept sorted by Offset (see
+  // getOrCreateFieldIndex). Primitive array group spans travel with their
+  // point-sensitive field values, since a copy can replace the grouping.
+  // Lazily populated slots are not a structural invariant of the object.
   SmallVector<FieldDesc, 8> Fields;
 
   // A "synthetic" VirtualObject is created at a multi-pred merge by the
@@ -266,13 +267,11 @@ public:
 
   // Result of matching a GEP against the array's element-address pattern.
   // Index is the (possibly symbolic) Value* that names the Java-level
-  // element index; ElementType is the per-element LLVM type. Callers must
-  // inspect Index: a ConstantInt yields a constant element index (combine
+  // element index. A ConstantInt yields a constant element index (combine
   // it with ArrayBaseOffset + scale for the canonical byte offset); a
   // symbolic index forces the caller to bail (materialize the array).
   struct ArrayElementGEPMatch {
     llvm::Value *Index;
-    llvm::Type *ElementType;
   };
   std::optional<ArrayElementGEPMatch>
   matchArrayElementGEP(GetElementPtrInst *GEP,
@@ -360,6 +359,8 @@ private:
   // Virtual while the allocation is still elided; Materialized once the
   // object has a real SSA identity on this path.
   StateKind Kind = Virtual;
+  // Ordering removed with this virtual object, owed at its next replay.
+  uint8_t PendingBarriers = 0;
   // Per-VO live monitor stack: each element is a MonitorIdRef identifying
   // the (enter-call, bytecode-depth) pair pushed by a folded monitorenter
   // on this VO whose matching monitorexit hasn't yet been seen on this
@@ -375,11 +376,11 @@ private:
   Value *MaterializedValue = nullptr;
 
 public:
-  // ObjectState carries ONLY the per-VO virtual/materialized flag, the live
-  // lock stack, and (once materialized) the materialized pointer. Per-FIELD
-  // state does NOT live here: LLVM's Analysis/Transform split plus the SSA
-  // single-pass walk prevent propagating a per-field state array across the
-  // CFG inside the block state (see the STATE MODEL comment in
+  // ObjectState carries the per-VO virtual/materialized flag, pending ordering,
+  // the live lock stack, and (once materialized) the materialized pointer.
+  // Per-FIELD state does NOT live here: LLVM's Analysis/Transform split plus
+  // the SSA single-pass walk prevent propagating a per-field state array across
+  // the CFG inside the block state (see the STATE MODEL comment in
   // PartialEscapeAnalysis.cpp), so field values are tracked in the
   // analyzer-wide FieldStates DenseMap keyed by (ObjectID, byte-offset), and
   // ObjectState intentionally carries no field-storage member.
@@ -396,6 +397,11 @@ public:
     return MaterializedValue;
   }
   bool hasLocks() const { return !Locks.empty(); }
+  uint8_t getPendingBarriers() const { return PendingBarriers; }
+  void addPendingBarriers(uint8_t Obligations) {
+    assert(isVirtual());
+    PendingBarriers |= Obligations;
+  }
 
   // The pure virtual->materialized STATE FLIP only — it does NOT emit a
   // Materialize effect or build an allocation invoke (that is the caller's
@@ -405,6 +411,7 @@ public:
   void escape(Value *Ptr) {
     assert(isVirtual());
     assert(Ptr);
+    PendingBarriers = 0;
     Kind = Materialized;
     MaterializedValue = Ptr;
     // The lock state is retained across the virtual->materialized flip: the
@@ -467,9 +474,6 @@ public:
   ObjectState &getObjectStateForModification(ObjectID ID);
   const ObjectState *getObjectStateOptional(ObjectID ID) const;
 
-  unsigned getStateCount() const {
-    return ObjectStates ? static_cast<unsigned>(ObjectStates->size()) : 0u;
-  }
   // CFG liveness is target-specific rather than part of the shared virtual
   // object state. The analyzer's BlockExitInfo and EdgeContribution classify
   // structural predecessor inputs as Unseen, Dead, or Live.
@@ -562,6 +566,7 @@ public:
   enum class Kind : uint8_t {
     ReplaceLoad,
     ReplaceCall,
+    RewriteMemoryBarrier,
     EliminateStore,
     EliminateAllocation,
     PlaceInstruction,
@@ -597,7 +602,8 @@ private:
   // ineligible. InvalidObjectID denotes an effect that is deliberately
   // independent of any one VO: RewriteDeoptPool rewrites one complete
   // safepoint pool and may cover several (or no) VOs, while
-  // PlaceInstruction only parents an analysis-created instruction at its
+  // RewriteMemoryBarrier retains per-entry owners in one call transaction,
+  // and PlaceInstruction only parents an analysis-created instruction at its
   // program point. Ownerless effects must therefore not participate in the
   // per-VO ineligibility cascade.
   ObjectID MutationOwner = InvalidObjectID;
@@ -622,7 +628,8 @@ public:
 
   bool hasValidMutationOwner() const {
     return (getKind() == Kind::RewriteDeoptPool ||
-            getKind() == Kind::PlaceInstruction)
+            getKind() == Kind::PlaceInstruction ||
+            getKind() == Kind::RewriteMemoryBarrier)
                ? !hasMutationOwner()
                : hasMutationOwner();
   }
@@ -683,6 +690,9 @@ public:
   // a module-level GlobalVariable during analysis, so it defers to the
   // transform. -1 means "use Replacement as-is" (the normal path).
   int OopHandleId = -1;
+  // Defer the Klass-only subtype call until transform; analysis must not add
+  // IR uses to the module. The target check supplies the dynamic super Klass.
+  uintptr_t KlassSubtype = 0;
 
   Kind getKind() const override { return Kind::ReplaceCall; }
   static bool classof(const Effect *E) {
@@ -694,6 +704,35 @@ public:
   void apply(TransformContext &Ctx) override;
   std::unique_ptr<Effect> clone() const override {
     return std::make_unique<ReplaceCallEffect>(*this);
+  }
+};
+
+// Atomically remove only the publication entries whose obligations moved to
+// eligible virtual owners. Other entries, including late-ineligible owners,
+// retain their original receiver and mask. No single VO owns this rewrite.
+class RewriteMemoryBarrierEffect : public Effect {
+public:
+  struct OwnerEntry {
+    WeakTrackingVH Receiver;
+    uint8_t Obligations;
+    ObjectID VirtualOwner = InvalidObjectID;
+  };
+  WeakTrackingVH Target;
+  SmallVector<OwnerEntry, 4> Owners;
+
+  Kind getKind() const override { return Kind::RewriteMemoryBarrier; }
+  static bool classof(const Effect *E) {
+    return E->getKind() == Kind::RewriteMemoryBarrier;
+  }
+  Instruction *getTarget() const override {
+    return dyn_cast_or_null<Instruction>((Value *)Target);
+  }
+  // Identify one exact owner argument; masks/count and retained owners are
+  // never treated as removed semantic uses by an allocation-deletion audit.
+  bool removesOwnerUse(const Use &U, ObjectID ID) const;
+  void apply(TransformContext &Ctx) override;
+  std::unique_ptr<Effect> clone() const override {
+    return std::make_unique<RewriteMemoryBarrierEffect>(*this);
   }
 };
 
@@ -799,6 +838,8 @@ public:
   // per tracked field with a known value (Unknown slots replay nothing and
   // are omitted), in ascending offset order at emission.
   SmallVector<FieldEntry, 8> FieldEntries;
+  // Point-local snapshot, including obligations with no non-default stores.
+  uint8_t PendingBarriers = 0;
   // Surviving (unbalanced) monitorenters to re-emit at the materialize point,
   // sorted ascending by BytecodeDepth.
   SmallVector<MaterializedLock, 2> Locks;
@@ -865,8 +906,6 @@ public:
   // FieldValue; a SyntheticReplayIdentity instead supplies its owner's AS1
   // materialization receiver.
   Role PhiRole = Role::FieldValue;
-  // The PHI's value type (the tracked field's type at FieldOffset).
-  Type *PHIType = nullptr;
   // Byte offset of the merged field within the virtual object; the mutation
   // owner's field slot this PHI supplies. Ignored for SyntheticReplayIdentity.
   int64_t FieldOffset = 0;
@@ -914,7 +953,6 @@ public:
     return *Plan;
   }
   bool coversExactOccurrence(unsigned SemanticCell, ObjectID ID) const;
-  bool acceptsCurrentMember(ObjectID ID) const;
 
   void apply(TransformContext &Ctx) override;
   std::unique_ptr<Effect> clone() const override {
@@ -1104,11 +1142,8 @@ public:
     return &LockReplayBatches[It->second];
   }
 
-  // Net statistics, mutated in lockstep: each virtualization does
-  // ++VirtualizationDelta/--AllocationDelta, each de-virtualization the
-  // opposite, so AllocationDelta == -VirtualizationDelta always.
+  // Number of virtualizations, reduced when allocation owners lose eligibility.
   int VirtualizationDelta = 0;
-  int AllocationDelta = 0;
   // Source of Effect::SeqNo values; monotonically increasing over the
   // analysis run.
   uint32_t NextSeqNo = 0;
@@ -1159,6 +1194,33 @@ public:
   // BlockExits[BB] would reference a deleted PHI. Lifecycle is identical to
   // OwnedPhis.
   SmallVector<WeakTrackingVH, 4> OwnedLoopFieldPhis;
+
+  // Element loads (and their narrow-oop AS3 -> AS1 casts) created unparented
+  // by the analyzer for concrete-source jeandle.copy folds, keyed by the
+  // per-site CopyElementLoadCache. Stored separately from OwnedInsts for the
+  // same reason as OwnedLoopFieldPhis: the loop fixpoint re-processes a copy
+  // inside a loop and the convergence comparison is by Value* identity, so
+  // the cached instructions must survive every analyzer rollback (they never
+  // enter truncateOwnedTo). Only the per-visit PlaceInstructionEffect is
+  // rebuilt. Lifecycle otherwise identical to OwnedInsts.
+  SmallVector<WeakTrackingVH, 4> OwnedCopyLoads;
+
+  // Per-site scalar expressions for private atomic folds in loops. Their
+  // identities survive loop rollback so field-state comparison converges;
+  // each traversal refreshes their operands and placement effects.
+  SmallVector<WeakTrackingVH, 4> OwnedAtomicExpressions;
+
+  // Deferred instructions must not appear in an in-IR value's use list at an
+  // analysis/pass boundary. Keep their real operands separately while the
+  // cached plan is idle; the transform resumes them before applying effects.
+  struct SuspendedOperand {
+    WeakTrackingVH User;
+    unsigned Index;
+    WeakTrackingVH Operand;
+  };
+  SmallVector<SuspendedOperand, 8> SuspendedOperands;
+  void suspendOwnedUses();
+  void resumeOwnedUses();
 
   // AS1 replay-identity PHIs for compressed Case-C synthetics. Their shells
   // are referenced by VirtualObject::SyntheticReplayPhi and by monotonic

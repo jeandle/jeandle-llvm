@@ -1,0 +1,130 @@
+# REQUIRES: native
+# RUN: %python %s opt lli %S %t | FileCheck %s
+# CHECK: verified natural and batch guards, effects, exit values and polls
+
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+opt, lli, fixtures, directory = sys.argv[1:]
+fixtures, directory = Path(fixtures), Path(directory)
+directory.mkdir(parents=True, exist_ok=True)
+
+
+def execute(name, ir, cases):
+    # Add observers only after optimization so they cannot affect versioning.
+    ir = ir.replace('declare void @effect(i32)', r'''
+@effects = global i32 0
+@fast = global i32 0
+@slow = global i32 0
+@polls = global i32 0
+@fmt = private constant [16 x i8] c"%d:%d:%d:%d:%d\0A\00"
+declare i32 @printf(ptr, ...)
+define void @effect(i32 %x) {
+  %old = load i32, ptr @effects
+  %mul = mul i32 %old, 31
+  %new = add i32 %mul, %x
+  store i32 %new, ptr @effects
+  ret void
+}''')
+    ir = ir.replace('declare void @jeandle.safepoint_poll()', '''
+define void @jeandle.safepoint_poll() {
+  %old = load i32, ptr @polls
+  %new = add i32 %old, 1
+  store i32 %new, ptr @polls
+  ret void
+}''')
+    main = ['define i32 @main() {', 'entry:']
+    for n, (function, args, _) in enumerate(cases):
+        operands = ', '.join(f'i32 {arg}' for arg in args)
+        main += [f'  store i32 0, ptr @{v}' for v in ('effects', 'fast', 'slow', 'polls')]
+        main += [f'  %r{n} = call i32 @{function}({operands})',
+                 f'  %h{n} = load i32, ptr @effects', f'  %p{n} = load i32, ptr @polls',
+                 f'  %f{n} = load i32, ptr @fast', f'  %s{n} = load i32, ptr @slow',
+                 f'  %x{n} = call i32 (ptr, ...) @printf(ptr @fmt, i32 %r{n}, i32 %h{n}, '
+                 f'i32 %p{n}, i32 %f{n}, i32 %s{n})']
+    path = directory / (name + '.ll')
+    path.write_text(ir + '\n' + '\n'.join(main + ['  ret i32 0', '}']) + '\n')
+    result = subprocess.check_output([lli, str(path)], timeout=60, text=True)
+    return [tuple(map(int, line.split(':'))) for line in result.splitlines()]
+
+
+def check(name, source, passes, cases):
+    ir = subprocess.check_output([opt, '-passes=' + passes, '-verify-each', '-S'],
+                                 text=True, input=source)
+    (directory / (name + '-optimized.ll')).write_text(ir)
+    if name.startswith('equality'):
+        assert 'batch.exit:' in ir, 'independent batch check survived'
+    else:
+        assert 'div i' not in ir
+        for label, flag in [('fast', 'fast'), ('fast.affine.slow', 'slow')]:
+            ir, count = re.subn('^(loop.affine.' + label + ':.*)$',
+                                r'\1\n  store i32 1, ptr @' + flag, ir, flags=re.M)
+            assert count == 3, (name, label, count)
+    expected = execute(name + '-reference', source, cases)
+    actual = execute(name + '-observed', ir, cases)
+    assert len(expected) == len(actual) == len(cases)
+    for case, old, new in zip(cases, expected, actual):
+        assert old[:3] == new[:3], (case, old, new)
+        if case[2] is not None:
+            assert new[3:] == case[2], (case, new)
+
+
+fast, slow, skip = (1, 0), (0, 1), (0, 0)
+cases = []
+for n in range(150, 191):
+    cases += [('down', (n, 13, 257), fast), ('stride', (0, n, 257, 2), fast)]
+for n in (1, 999, 1000, 1001, 2000, 2027):
+    cases += [('down', (n + 12, 13, n + 13), fast),
+              ('stride', (0, n * 2, n * 2, 2), fast),
+              ('descending_stride', (2 * n, 2, 4 * n + 4, -2), fast)]
+cases += [('down', (12, 13, 1), skip), ('stride', (9, 9, 1, 2), skip),
+          ('down', (14, -1, 257), slow), ('stride', (0, 258, 256, 2), slow),
+          ('stride', (2, 150, 257, -2), slow), ('stride', (5, 7, 4, 0), slow),
+          ('stride', (1, 2, 2, 2147483647), slow),
+          ('stride', (1, 2, 2, -2147483648), slow),
+          ('descending_stride', (13, 1, 28, -2), slow),
+          ('descending_stride', (8, 0, 32, 2), slow),
+          ('descending_stride', (3, 12, 32, -2), fast)]
+source = (fixtures / 'affine-natural-bounds.ll').read_text()
+passes = 'loop-simplify,lcssa,jeandle-affine-check-versioning'
+check('natural', source, passes, cases)
+
+# Separate the natural test from the latch, as in a strip-mined loop.
+source = source.replace('declare void @effect(i32)', '''declare void @effect(i32)
+declare void @jeandle.safepoint_poll()''')
+source = source.replace('  br label %loop\nloop:', '''  br label %batch
+batch:
+  %base = phi i32 [ %start, %ph ], [ %next, %poll ]
+  br label %loop
+loop:
+  %t = phi i64 [ 0, %batch ], [ %inc, %tick ]''')
+source = source.replace('[ %start, %ph ], [ %next, %body ]',
+                        '[ %base, %batch ], [ %next, %tick ]')
+source = source.replace('[ %start, %entry ], [ %next, %body ]',
+                        '[ %base, %batch ], [ %next, %tick ]')
+source = source.replace('entry:\n  br label %batch', 'ph:\n  br label %batch')
+source = source.replace('label %loop, label %exit', 'label %tick, label %exit')
+source = source.replace('label %exit, label %loop', 'label %exit, label %tick')
+source = source.replace('\nfail:', '''
+tick:
+  %inc = add nuw nsw i64 %t, 1
+  %again = icmp ult i64 %inc, 1000
+  br i1 %again, label %loop, label %poll, !prof !1
+poll:
+  call void @jeandle.safepoint_poll() "jeandle.strip-mined-poll" [ "deopt"(i32 %next) ]
+  br label %batch
+fail:''')
+check('batch', source, passes, cases)
+
+source = (fixtures / 'post-poll-batch-equality.ll').read_text()
+cases = [('main_range', (start, start + trips), None)
+         for start in (0, 17, 2147483646, 4294960000)
+         for trips in (0, 1, 999, 1000, 1001, 2000, 2027)]
+check('equality', source, 'jeandle-late-check-optimization', cases)
+source = source.replace('icmp ult i32 %start, %limit', 'icmp ugt i32 %start, %limit')
+source = source.replace('add i32 %i, 1', 'sub i32 %i, 1')
+cases = [(name, (limit, start), path) for name, (start, limit), path in cases]
+check('equality-down', source, 'jeandle-late-check-optimization', cases)
+print('verified natural and batch guards, effects, exit values and polls')

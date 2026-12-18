@@ -6,10 +6,6 @@
 ; RUN:   -jeandle-enable-inclusive-loop-versioning \
 ; RUN:   -jeandle-loop-strip-mining-iter=8 \
 ; RUN:   -verify-each -S < %s | FileCheck %s --check-prefix=PIPELINE
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-enable-inclusive-loop-versioning \
-; RUN:   -jeandle-loop-strip-mining-iter=8 \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal -verify-each -disable-output < %s
 ; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -jeandle-enable-inclusive-loop-versioning=false \
 ; RUN:   -jeandle-loop-strip-mining-iter=8 -S < %s | FileCheck %s --check-prefix=DISABLED

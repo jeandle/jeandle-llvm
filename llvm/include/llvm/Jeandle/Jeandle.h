@@ -11,13 +11,22 @@
 #ifndef JEANDLE_JEANDLE_H
 #define JEANDLE_JEANDLE_H
 
+#include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Jeandle/Pipeline.h"
 #include "llvm/Passes/OptimizationLevel.h"
 
 namespace llvm::jeandle {
 
-void optimize(Module &M, OptimizationLevel Level = OptimizationLevel::O3,
+/// Extend the target's object emission pipeline only for the Jeandle JIT.
+class LLVM_ABI CodeGenPassManager final : public legacy::PassManager {
+public:
+  void add(Pass *P) override;
+};
+
+// Use the code generation target machine, which must outlive optimization.
+bool optimize(Module &M, TargetMachine *TM, std::string &Diagnostic,
+              OptimizationLevel Level = OptimizationLevel::O3,
               PipelineMode Mode = PipelineMode::MethodCompilation);
 
 } // end namespace llvm::jeandle

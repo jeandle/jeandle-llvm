@@ -1,0 +1,160 @@
+# RUN: %python %s | opt -passes='jeandle-array-length-optimization,jeandle-null-check-elimination,verify<loops>,verify<domtree>' -verify-each -S | FileCheck %s
+
+print("""!java-method-compilation = !{}
+declare i32 @jeandle.arraylength(ptr addrspace(1))
+declare void @pad()
+declare void @use(i32)
+""")
+
+
+def emit(name, size, body):
+    # Each indented line in the body is one instruction.
+    print(f"define i32 @{name}(ptr addrspace(1) noundef %a, "
+          "ptr addrspace(1) nonnull noundef %b, i1 %c, i1 %d) {")
+    print("entry:")
+    print("  call void @pad()\n" * (size - body.count("\n  ")), end="")
+    print(body)
+    print("}")
+
+
+# Two merges replace one length call. A rejected merge must leave no PHIs.
+# CHECK-LABEL: @merge_fit(
+# CHECK: ab:
+# CHECK-NEXT: {{.*}} = phi i32
+# CHECK: join:
+# CHECK-NEXT: %[[LEN:.*]] = phi i32
+# CHECK-NEXT: ret i32 %[[LEN]]
+# CHECK-LABEL: @merge_full(
+# CHECK-NOT: phi i32
+# CHECK: %again = call i32 @jeandle.arraylength
+# CHECK-NEXT: ret i32 %again
+merge = """
+  br i1 %c, label %choose, label %third
+choose:
+  br i1 %d, label %first, label %second
+first:
+  %x = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %ab
+second:
+  %y = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %ab
+ab:
+  br label %join
+third:
+  %z = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %join
+join:
+  %again = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  ret i32 %again"""
+emit("merge_fit", 9999, merge)
+emit("merge_full", 10000, merge)
+
+# The first elimination is size-neutral. Its deferred LCSSA PHI consumes
+# the slot freed by the read, leaving no space for a second merge.
+# CHECK-LABEL: @deferred_full(
+# CHECK: leave:
+# CHECK-NEXT: %[[EXIT:.*]] = phi i32 [ %before, %loop ]
+# CHECK-NEXT: call void @use(i32 %[[EXIT]])
+# CHECK-NOT: phi i32
+# CHECK: %again = call i32 @jeandle.arraylength
+# CHECK-NEXT: ret i32 %again
+deferred = """
+  br label %loop
+loop:
+  %before = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br i1 %c, label %loop, label %leave
+leave:
+  %after = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  call void @use(i32 %after)"""
+emit("deferred_full", 10000, deferred + merge.replace("%a)", "%b)"))
+
+# A dominating length crosses two loop exits, also costing two PHIs.
+# CHECK-LABEL: @nested_fit(
+# CHECK: %[[INNER:.*]] = phi i32 [ %first, %inner ]
+# CHECK: %[[OUTER:.*]] = phi i32 [ %[[INNER]], %latch ]
+# CHECK-NEXT: ret i32 %[[OUTER]]
+# CHECK-LABEL: @nested_full(
+# CHECK-NOT: phi i32
+# CHECK: %again = call i32 @jeandle.arraylength
+# CHECK-NEXT: ret i32 %again
+nested = """
+  br label %outer
+outer:
+  br label %inner
+inner:
+  %first = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br i1 %c, label %inner, label %latch
+latch:
+  br i1 %d, label %outer, label %exit
+exit:
+  %again = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  ret i32 %again"""
+emit("nested_fit", 9999, nested)
+emit("nested_full", 10000, nested)
+
+# A merge PHI reads its operand on the incoming edge. The loop length
+# needs a separate exit PHI before it can feed the merge from %leave.
+# CHECK-LABEL: @exit_merge_fit(
+# CHECK: leave:
+# CHECK-NEXT: %[[LIVE:.*]] = phi i32 [ %x, %loop ]
+# CHECK: join:
+# CHECK-NEXT: %[[MERGED:.*]] = phi i32 {{.*}}[ %[[LIVE]], %leave ]
+# CHECK-NEXT: ret i32 %[[MERGED]]
+# CHECK-LABEL: @exit_merge_full(
+# CHECK-NOT: phi i32
+# CHECK: %again = call i32 @jeandle.arraylength
+# CHECK-NEXT: ret i32 %again
+exit_merge = """
+  br i1 %c, label %loop, label %other
+loop:
+  %x = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br i1 %d, label %loop, label %leave
+leave:
+  br label %join
+other:
+  %y = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  br label %join
+join:
+  %again = call i32 @jeandle.arraylength(ptr addrspace(1) %a)
+  ret i32 %again"""
+emit("exit_merge_fit", 9999, exit_merge)
+emit("exit_merge_full", 10000, exit_merge)
+
+# Each split adds a copy of the increment and one branch. Only the first
+# backedge fits when two instructions remain.
+# CHECK-LABEL: @split_fit(
+# CHECK: left.split:
+# CHECK-NEXT: {{.*}} = add i32 %n, 1
+# CHECK-NEXT: br label %header
+# CHECK: right:
+# CHECK-NEXT: br label %join
+# CHECK: %empty = icmp eq ptr addrspace(1) %joined, null
+# CHECK-LABEL: @split_tight(
+# CHECK: left:
+# CHECK-NEXT: br label %join
+# CHECK: right:
+# CHECK-NEXT: br label %join
+# CHECK: %empty = icmp eq ptr addrspace(1) %joined, null
+split = """
+  br label %header
+header:
+  %n = phi i32 [ 0, %entry ], [ %inc, %join ]
+  br i1 %c, label %choose, label %slow
+choose:
+  br i1 %d, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+slow:
+  br label %join
+join:
+  %joined = phi ptr addrspace(1) [ %b, %left ], [ %b, %right ], [ %a, %slow ]
+  %inc = add i32 %n, 1
+  %empty = icmp eq ptr addrspace(1) %joined, null
+  br i1 %empty, label %exit, label %header
+exit:
+  %result = phi i32 [ %inc, %join ]
+  ret i32 %result"""
+emit("split_fit", 9998, split)
+emit("split_tight", 9999, split)

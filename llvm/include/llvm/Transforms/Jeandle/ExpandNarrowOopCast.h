@@ -12,13 +12,28 @@
 #define LLVM_EXPAND_NARROW_OOP_CAST_H
 
 #include "llvm/IR/PassManager.h"
+#include <string>
 
 namespace llvm {
 
 class ExpandNarrowOopCast : public PassInfoMixin<ExpandNarrowOopCast> {
+  std::string *Diagnostic;
+
 public:
-  ExpandNarrowOopCast() {}
+  explicit ExpandNarrowOopCast(std::string *Diagnostic = nullptr)
+      : Diagnostic(Diagnostic) {}
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
+  static bool isRequired() { return true; }
+};
+
+class VerifyJeandleOopCasts : public PassInfoMixin<VerifyJeandleOopCasts> {
+  std::string *Diagnostic;
+
+public:
+  explicit VerifyJeandleOopCasts(std::string *Diagnostic = nullptr)
+      : Diagnostic(Diagnostic) {}
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
+  static bool isRequired() { return true; }
 };
 
 } // namespace llvm

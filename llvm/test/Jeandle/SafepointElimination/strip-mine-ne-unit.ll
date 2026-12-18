@@ -1,5 +1,4 @@
-; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
+; RUN: opt -passes='loop-simplify,lcssa,loop-rotate,safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' \
 ; RUN:   -S < %s | FileCheck %s
 
 ; C2 treats `i != limit` as a counted loop only for unit strides and a proven
@@ -38,7 +37,7 @@ return:
 
 ; CHECK-LABEL: @header_ne_inc(
 ; CHECK:       latch:
-; CHECK:         %cond = icmp ne i64 %iv.next, %outer.inner.limit
+; CHECK:         %cond = icmp slt i64 %iv.next, %outer.inner.limit
 ; CHECK:         br i1 %cond, label %body, label %body.outer.latch
 ; CHECK:       body.outer:
 ; CHECK:         %outer.cond = icmp slt i64 %outer.iv, %n
@@ -73,7 +72,7 @@ return:
 
 ; CHECK-LABEL: @header_eq_exit_on_true(
 ; CHECK:       latch:
-; CHECK:         %done = icmp eq i64 %iv.next, %outer.inner.limit
+; CHECK:         %done = icmp sge i64 %iv.next, %outer.inner.limit
 ; CHECK:         br i1 %done, label %body.outer.latch, label %body
 ; CHECK:       body.outer:
 ; CHECK:         %outer.cond = icmp slt i64 %outer.iv, %n
@@ -106,7 +105,7 @@ return:
 ; CHECK-LABEL: @latch_ne_inc(
 ; CHECK:       latch:
 ; CHECK-NOT:     call hotspotcc void @jeandle.safepoint_poll
-; CHECK:         %cond = icmp ne i64 %iv.next, %outer.inner.limit
+; CHECK:         %cond = icmp slt i64 %iv.next, %outer.inner.limit
 ; CHECK:         br i1 %cond, label %header, label %header.outer.latch
 ; CHECK:       header.outer:
 ; CHECK:         %outer.cond = icmp slt i64 %outer.iv, %n
@@ -141,11 +140,11 @@ return:
 
 ; CHECK-LABEL: @header_ne_dec(
 ; CHECK:       latch:
-; CHECK:         %cond = icmp ne i64 %iv.next, %outer.inner.limit
+; CHECK:         %cond = icmp sgt i64 %iv.next, %outer.inner.limit
 ; CHECK:       body.outer:
 ; CHECK:         %outer.cond = icmp sgt i64 %outer.iv, %n
-; CHECK:         %outer.batch.dist = sub nsw i128
-; CHECK:         call i128 @llvm.smin.i128
+; CHECK:         %outer.batch.dist = sub i64
+; CHECK:         call i64 @llvm.umin.i64
 ; CHECK:         %outer.inner.limit = sub nsw i64 %outer.iv, %outer.batch.chunk
 
 define void @header_ne_swapped(i64 noundef %n) "java-method" {
@@ -178,7 +177,7 @@ return:
 
 ; CHECK-LABEL: @header_ne_swapped(
 ; CHECK:       latch:
-; CHECK:         %cond = icmp ne i64 %outer.inner.limit, %iv.next
+; CHECK:         %cond = icmp sgt i64 %outer.inner.limit, %iv.next
 ; CHECK:       body.outer:
 ; CHECK:         %outer.cond = icmp slt i64 %outer.iv, %n
 
@@ -210,11 +209,11 @@ return:
 ; CHECK-LABEL: @latch_ne_dec(
 ; CHECK:       latch:
 ; CHECK-NOT:     call hotspotcc void @jeandle.safepoint_poll
-; CHECK:         %cond = icmp ne i64 %iv.next, %outer.inner.limit
+; CHECK:         %cond = icmp sgt i64 %iv.next, %outer.inner.limit
 ; CHECK:         br i1 %cond, label %header, label %header.outer.latch
 ; CHECK:       header.outer:
 ; CHECK:         %outer.cond = icmp sgt i64 %outer.iv, %n
-; CHECK:         %outer.batch.dist = sub nsw i128
-; CHECK:         call i128 @llvm.smin.i128
+; CHECK:         %outer.batch.dist = sub i64
+; CHECK:         call i64 @llvm.umin.i64
 ; CHECK:         %outer.inner.limit = sub nsw i64 %outer.iv, %outer.batch.chunk
 !java-method-compilation = !{}

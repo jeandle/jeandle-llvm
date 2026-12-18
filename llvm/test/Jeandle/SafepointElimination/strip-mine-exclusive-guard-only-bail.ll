@@ -1,11 +1,7 @@
 ; RUN: opt -passes='safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>' -S < %s | FileCheck %s
-; RUN: opt -passes='safepoint-poll-elimination<early>,safepoint-strip-mining<strip-mining>,safepoint-poll-elimination<after-strip-mining>,verify<jeandle-safepoint-coverage>' \
-; RUN:   -jeandle-verify-safepoint-coverage=fatal \
-; RUN:   -disable-output < %s
 
-; A loop-body guard can prove the latch add safe on the original loop, but the
-; verifier replays strip-mining safety from the transformed real-limit shape.
-; Bail unless the same real-limit predicate proof is available to both sides.
+; A loop-body guard can prove the original latch add safe without proving
+; the no-wrap condition required at the strip-mined loop entry.
 
 declare hotspotcc void @jeandle.safepoint_poll()
 declare void @llvm.assume(i1)

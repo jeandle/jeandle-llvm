@@ -9,7 +9,7 @@
 //===----------------------------------------------------------------------===//
 //
 // This pass attaches !java-klass / !java-klass-exact metadata to oop-typed
-// loads whose result klass can be proven:
+// loads and atomic reference witnesses whose result klass can be proven:
 //   * field loads that lost their metadata in earlier optimizations (EarlyCSE /
 //     InstCombine load CSE only preserve LLVM's built-in metadata kinds;
 //     "java-klass" is a custom kind and falls into the `default:` stripping
@@ -76,7 +76,7 @@ using llvm::jeandle::getOopHandleId;
 using llvm::jeandle::isJavaOopType;
 using llvm::jeandle::isRootJavaMethodFunction;
 
-STATISTIC(NumRecovered, "Number of oop loads with recovered java-klass");
+STATISTIC(NumRecovered, "Number of oop reads with recovered java-klass");
 
 // Hidden test hook: when set (via -XX:JeandleLLVMOptions=--jeandle-disable-
 // recover-type-info), RecoverTypeInfo becomes a no-op, so the
@@ -116,7 +116,7 @@ namespace {
 //   * a typed load descends as its base widens (the field may disappear at an
 //     ancestor klass, taking the load Known -> Bottom);
 //   * Bottom is terminal.
-// Two transitions are deliberately not plain descents (see transferTypedLoad
+// Two transitions are deliberately not plain descents (see transferTypedRead
 // and the PHI case of transferForwarder): a dead-path contradiction between
 // the lattice bound and a context/edge fact retains the lattice bound
 // (vacuously sound — no live value satisfies both), which removes the
@@ -162,6 +162,29 @@ bool isForwarder(Instruction &I) {
     return false;
   return isa<PHINode, SelectInst, FreezeInst>(I) ||
          jeandle::getJavaIdentityInput(&I);
+}
+
+// Return the memory access that produced an oop read. A cmpxchg aggregate is
+// not itself an oop: only its old-value projection carries the witness type.
+Instruction *getReadAccess(Instruction &I) {
+  if (!isJavaOopType(I.getType()))
+    return nullptr;
+  if (isa<LoadInst>(I))
+    return &I;
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
+    return RMW->getOperation() == AtomicRMWInst::Xchg ? RMW : nullptr;
+  if (auto *EV = dyn_cast<ExtractValueInst>(&I))
+    if (EV->getNumIndices() == 1 && *EV->idx_begin() == 0)
+      return dyn_cast<AtomicCmpXchgInst>(EV->getAggregateOperand());
+  return nullptr;
+}
+
+Value *getReadPointer(Instruction &I) {
+  if (auto *LI = dyn_cast<LoadInst>(&I))
+    return LI->getPointerOperand();
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
+    return RMW->getPointerOperand();
+  return cast<AtomicCmpXchgInst>(I).getPointerOperand();
 }
 
 } // namespace
@@ -307,8 +330,8 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
 
   // Parse existing !java-klass metadata (same shape getBaseJavaType reads).
   // Returns Bottom if absent/malformed.
-  auto klassFromMetadata = [&](LoadInst &LI) -> Lattice {
-    MDNode *MD = LI.getMetadata(jeandle::Metadata::JavaKlass);
+  auto klassFromMetadata = [&](Instruction &I) -> Lattice {
+    MDNode *MD = I.getMetadata(jeandle::Metadata::JavaKlass);
     if (!MD || MD->getNumOperands() < 1)
       return Lattice::bottom();
     auto *CMD = dyn_cast<ConstantAsMetadata>(MD->getOperand(0));
@@ -320,7 +343,7 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
     uintptr_t Klass = CI->getZExtValue();
     if (Klass == 0)
       return Lattice::bottom();
-    bool Exact = LI.getMetadata(jeandle::Metadata::JavaKlassExact) != nullptr;
+    bool Exact = I.getMetadata(jeandle::Metadata::JavaKlassExact) != nullptr;
     return Lattice::known(Klass, Exact);
   };
 
@@ -364,9 +387,10 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
   DenseMap<Value *, Lattice> States;
   // Returned calls forward an input and may independently constrain the result.
   DenseMap<Instruction *, Lattice> ResultSeeds;
-  // A tracked typed load: an oop-typed load whose result klass can be derived
-  // from the klass of the object being loaded from.
-  struct LoadInfo {
+  // A typed read shares field/array transfer rules across loads and atomic
+  // witnesses. Context is the memory access, even for a later witness extract.
+  struct ReadInfo {
+    Instruction *Context;
     // The oop whose klass determines the load result: the stripped base when
     // the address is (base + constant offset), or the oop reached by peeling
     // variable-index GEPs when stripping stops at one.
@@ -376,10 +400,10 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
     // with). Whether such a load is really an array element load is NOT
     // decided here — constant-index aaloads have a constant offset too, and
     // the array-vs-field distinction is always made from the base klass in
-    // transferTypedLoad.
+    // transferTypedRead.
     std::optional<int> Offset;
   };
-  DenseMap<LoadInst *, LoadInfo> LoadInfos;
+  DenseMap<Instruction *, ReadInfo> ReadInfos;
 
   auto getLattice = [&](Value *V) -> Lattice {
     auto It = States.find(V);
@@ -424,17 +448,19 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
         continue;
       }
 
-      // Loads: surviving metadata seed, constant-oop-handle seed, or a
-      // recoverable field load.
-      if (auto *LI = dyn_cast<LoadInst>(&I)) {
-        if (Lattice L = klassFromMetadata(*LI); L.isKnown()) {
+      // Read results: surviving metadata, a constant-oop load, or a typed
+      // memory access. Atomic witnesses never forward expected/new values.
+      if (Instruction *Access = getReadAccess(I)) {
+        if (Lattice L = klassFromMetadata(I); L.isKnown()) {
           seed(&I, L);
           continue;
         }
-        if (std::optional<int> Id = getOopHandleId(LI->getPointerOperand())) {
-          uintptr_t K = getOopKlass(*Id);
-          seed(&I, K ? Lattice::known(K, /*Exact=*/true) : Lattice::bottom());
-          continue;
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          if (std::optional<int> Id = getOopHandleId(LI->getPointerOperand())) {
+            uintptr_t K = getOopKlass(*Id);
+            seed(&I, K ? Lattice::known(K, /*Exact=*/true) : Lattice::bottom());
+            continue;
+          }
         }
         // Typed load. Recoverable only if loading from a tracked oop
         // (Instruction/Argument). If offset stripping stops at a
@@ -445,8 +471,8 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
         // loop terminates because each peel strictly follows the SSA def
         // chain towards its root. Note this address shape does not prove an
         // array element load — that distinction is made from the base klass
-        // in transferTypedLoad.
-        auto [Base, OffOpt] = stripBaseOffset(LI->getPointerOperand());
+        // in transferTypedRead.
+        auto [Base, OffOpt] = stripBaseOffset(getReadPointer(*Access));
         Value *QueryBase = Base;
         bool HasVariableIndex = false;
         while (auto *GEP = dyn_cast<GetElementPtrInst>(QueryBase)) {
@@ -469,7 +495,8 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
         }
         // For a variable-index address the accumulated constant part (if any)
         // is not a field offset, so only the constant-offset case keeps it.
-        LoadInfos[LI] = {QueryBase, HasVariableIndex ? std::nullopt : OffOpt};
+        ReadInfos[&I] = {Access, QueryBase,
+                         HasVariableIndex ? std::nullopt : OffOpt};
         States[&I] = Lattice::top(); // resolved during the fixpoint
         continue;
       }
@@ -480,7 +507,7 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
         continue;
       }
 
-      // Opaque oop producer (call without java-klass, atomicrmw, non-zero GEP,
+      // Opaque oop producer (call without java-klass, non-zero GEP,
       // ...). Bottom is terminal and must propagate, so push it.
       seed(&I, Lattice::bottom());
     }
@@ -518,14 +545,15 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
   // union cannot see edge facts). The transfer intersects that lattice state
   // with the cached sharpening directly, so nothing is lost by caching.
   // ---------------------------------------------------------------------------
-  DenseMap<LoadInst *, jeandle::JavaType> CtxCache;
-  auto getCtxType = [&](LoadInst *LI) -> jeandle::JavaType {
-    auto It = CtxCache.find(LI);
+  DenseMap<Instruction *, jeandle::JavaType> CtxCache;
+  auto getCtxType = [&](Instruction *I) -> jeandle::JavaType {
+    auto It = CtxCache.find(I);
     if (It != CtxCache.end())
       return It->second;
+    const ReadInfo &Info = ReadInfos[I];
     jeandle::JavaType T =
-        jeandle::getJavaType(LoadInfos[LI].QueryBase, &DT, LI, IsNullEdge);
-    return CtxCache.insert({LI, T}).first->second;
+        jeandle::getJavaType(Info.QueryBase, &DT, Info.Context, IsNullEdge);
+    return CtxCache.insert({I, T}).first->second;
   };
 
   // Per-incoming edge sharpening for PHIs: the constraints that CFG edge
@@ -574,7 +602,7 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
       // incoming with a known edge fact contributes Known(S) immediately)
       // and even when the incoming recovers to a wider declared type.
       //
-      // Convergence note: mirroring transferTypedLoad, a dead-path
+      // Convergence note: mirroring transferTypedRead, a dead-path
       // contradiction retains the lattice side, and a Bottom incoming is
       // rescued to the edge-sharpened fact — a constant during the pass, so
       // stable across sweeps. Deep contradictions can still alternate; the
@@ -663,10 +691,10 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
     llvm_unreachable("transferForwarder on non-forwarder");
   };
 
-  auto transferTypedLoad = [&](LoadInst *LI) -> Lattice {
-    const LoadInfo &Info = LoadInfos[LI];
+  auto transferTypedRead = [&](Instruction *I) -> Lattice {
+    const ReadInfo &Info = ReadInfos[I];
     Lattice BL = getLattice(Info.QueryBase);
-    const jeandle::JavaType CtxType = getCtxType(LI);
+    const jeandle::JavaType CtxType = getCtxType(I);
     if (BL.isTop() && CtxType.isUnknown())
       return Lattice::top(); // base not resolved yet
     // Intersect the two views of the base's type: the lattice (declared or
@@ -762,9 +790,9 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
     SweepChanged = false;
     for (Instruction *I : Dynamic) {
       Lattice New;
-      if (auto *LI = dyn_cast<LoadInst>(I); LI && LoadInfos.count(LI)) {
-        // A tracked typed load.
-        New = transferTypedLoad(LI);
+      if (ReadInfos.count(I)) {
+        // A tracked load or atomic reference witness.
+        New = transferTypedRead(I);
       } else if (isForwarder(*I)) {
         // A forwarder (PHI / select / cast / freeze / zero-index GEP).
         New = transferForwarder(*I);
@@ -783,38 +811,33 @@ PreservedAnalyses RecoverTypeInfo::run(Function &F,
   }
 
   // ---------------------------------------------------------------------------
-  // Emit: attach metadata to resolved typed loads that do not already have it.
+  // Emit: attach metadata to resolved typed reads that do not already have it.
   // ---------------------------------------------------------------------------
   bool Changed = false;
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
-      auto *LI = dyn_cast<LoadInst>(&I);
-      if (!LI || !isJavaOopType(LI->getType()))
-        continue;
-      if (LI->getMetadata(jeandle::Metadata::JavaKlass))
+      if (I.getMetadata(jeandle::Metadata::JavaKlass))
         continue; // already typed (frontend or a prior run) — leave untouched
-      if (!LoadInfos.count(LI))
+      if (!ReadInfos.count(&I))
         continue; // not a tracked typed load (seed / opaque / non-oop base)
-      Lattice L = getLattice(LI);
+      Lattice L = getLattice(&I);
       if (!L.isKnown())
         continue;
 
       ConstantAsMetadata *KlassCMD = ConstantAsMetadata::get(
           ConstantInt::get(Type::getInt64Ty(Ctx), L.Klass));
-      LI->setMetadata(jeandle::Metadata::JavaKlass,
-                      MDNode::get(Ctx, {KlassCMD}));
+      I.setMetadata(jeandle::Metadata::JavaKlass, MDNode::get(Ctx, {KlassCMD}));
       // Set or clear the exact flag to match the recovered fact: a load can
       // arrive with a lone !java-klass-exact flag (an earlier pass that does
       // not strip the two together leaves this shape), and leaving it in
       // place would combine with the fresh non-exact klass into an unproven
       // exact claim for every consumer.
-      LI->setMetadata(jeandle::Metadata::JavaKlassExact,
-                      L.Exact ? MDNode::get(Ctx, {}) : nullptr);
+      I.setMetadata(jeandle::Metadata::JavaKlassExact,
+                    L.Exact ? MDNode::get(Ctx, {}) : nullptr);
       ++NumRecovered;
       Changed = true;
       LLVM_DEBUG(dbgs() << "recover-type-info: attached klass " << L.Klass
-                        << (L.Exact ? " (exact)" : "") << " to " << *LI
-                        << "\n");
+                        << (L.Exact ? " (exact)" : "") << " to " << I << "\n");
     }
   }
 

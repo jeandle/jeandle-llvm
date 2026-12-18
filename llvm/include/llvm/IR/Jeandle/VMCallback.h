@@ -68,6 +68,37 @@ enum class CloneInstanceInfoStatus : int {
   Ready = 4,
 };
 
+/// Libm entry selector for EvaluateLibm: the callee kind plus the selected
+/// runtime entry (the StubRoutines stub the interpreter calls, or the
+/// SharedRuntime fdlibm port). The pass evaluates constant arguments on the
+/// very entry the folded call targets, so the folded value is bit-identical
+/// to interpreted execution by construction. Keep the values stable: they
+/// are recorded in callback logs.
+enum class LibmEntry : int {
+  SinStub = 0,
+  SinShared = 1,
+  CosStub = 2,
+  CosShared = 3,
+  TanStub = 4,
+  TanShared = 5,
+  LogStub = 6,
+  LogShared = 7,
+  Log10Stub = 8,
+  Log10Shared = 9,
+  ExpStub = 10,
+  ExpShared = 11,
+  PowStub = 12,
+  PowShared = 13,
+};
+
+/// Field-state folding uses semantic field loads and ordinary replay stores;
+/// scalar copy expansion additionally needs a bounded, barrier-free raw copy.
+/// Keep these values stable because callback logs record the purpose as an int.
+enum class CloneInstanceInfoPurpose : int {
+  FieldState = 0,
+  ScalarCopy = 1,
+};
+
 /// Byte offset and JBasicType encoding for one non-static instance field.
 /// The type is not a HotSpot BasicType numeric value.
 using CloneInstanceFieldInfo = std::tuple<int, int>;
@@ -83,6 +114,9 @@ using CloneInstanceInfoResult =
 /// its represented type is unavailable. Zero remains available to encode the
 /// known-null Klass field of a primitive Class mirror.
 inline constexpr uintptr_t MirrorKlassUnavailable = ~uintptr_t{0};
+
+/// Class-file access flags and the immutable hidden-class bit.
+inline constexpr uint32_t ClassQueryAccessFlagsMask = 0x04007fff;
 
 /// Result reported for an inline attempt after LLVM starts processing it.
 /// Keep the numeric values stable because the JVM records them.
@@ -234,9 +268,37 @@ enum class JeandleInlineReason : int {
   def(GetMirrorKlass, uintptr_t, Uintptr,                                        \
       (int a1), (a1),                                                            \
       (VMCallbackValueType::Int), 1)                                             \
+  def(GetMirrorArrayKlass, uintptr_t, Uintptr,                                   \
+      (int a1), (a1),                                                            \
+      (VMCallbackValueType::Int), 1)                                             \
+  def(AreSameClassMirrors, int, Int,                                             \
+      (int a1, int a2), (a1, a2),                                                \
+      (VMCallbackValueType::Int, VMCallbackValueType::Int), 2)                   \
   def(GetKlassLayoutHelper, int, Int,                                            \
       (uintptr_t a1), (a1),                                                      \
       (VMCallbackValueType::Uintptr), 1)                                         \
+  def(GetSuperCheckOffset, int, Int,                                             \
+      (uintptr_t a1), (a1),                                                      \
+      (VMCallbackValueType::Uintptr), 1)                                         \
+  def(GetKlassModifierFlags, int, Int,                                           \
+      (uintptr_t a1), (a1),                                                      \
+      (VMCallbackValueType::Uintptr), 1)                                         \
+  def(GetKlassAccessFlags, int64_t, Long,                                        \
+      (uintptr_t a1, int a2), (a1, a2),                                         \
+      (VMCallbackValueType::Uintptr, VMCallbackValueType::Int), 2)               \
+  def(GetSuperKlass, uintptr_t, Uintptr,                                         \
+      (uintptr_t a1), (a1),                                                      \
+      (VMCallbackValueType::Uintptr), 1)                                         \
+  def(GetClassSuperclass, uintptr_t, Uintptr,                                    \
+      (int a1), (a1),                                                            \
+      (VMCallbackValueType::Int), 1)                                             \
+  def(GetCallerClass, int, Int,                                                 \
+      (int a1), (a1),                                                            \
+      (VMCallbackValueType::Int), 1)                                             \
+  def(GetKlassConstantField, ConstantFieldResult, Tuple,                          \
+      (uintptr_t a1, int a2, int a3), (a1, a2, a3),                              \
+      (VMCallbackValueType::Uintptr, VMCallbackValueType::Int,                    \
+       VMCallbackValueType::Int), 3)                                             \
   def(IsKlassInitialized, bool, Bool,                                            \
       (uintptr_t a1), (a1),                                                      \
       (VMCallbackValueType::Uintptr), 1)                                         \
@@ -289,8 +351,13 @@ enum class JeandleInlineReason : int {
       (uintptr_t a1), (a1),                                                      \
       (VMCallbackValueType::Uintptr), 1)                                         \
   def(GetCloneInstanceInfo, CloneInstanceInfoResult, Tuple,                      \
-      (uintptr_t a1, bool a2), (a1, a2),                                         \
-      (VMCallbackValueType::Uintptr, VMCallbackValueType::Bool), 2)
+      (uintptr_t a1, bool a2, CloneInstanceInfoPurpose a3), (a1, a2, a3),       \
+      (VMCallbackValueType::Uintptr, VMCallbackValueType::Bool,                  \
+       VMCallbackValueType::Int), 3)                                            \
+  def(EvaluateLibm, int64_t, Long,                                              \
+      (int a1, int64_t a2, int64_t a3), (a1, a2, a3),                           \
+      (VMCallbackValueType::Int, VMCallbackValueType::Long,                     \
+       VMCallbackValueType::Long), 3)
 // clang-format on
 
 // =============================================================================
@@ -425,10 +492,41 @@ enum class JeandleInlineReason : int {
 ///                         mirror represents a primitive type. Returns
 ///                         MirrorKlassUnavailable for a non-mirror or an
 ///                         unavailable value. Pure (id -> represented klass).
+///   GetMirrorArrayKlass — For a constant Class mirror, resolves its array
+///                         Klass using the compiler interface. Returns 0 for
+///                         void and MirrorKlassUnavailable when unavailable.
+///                         Records the Klass in the compiled method metadata.
+///   AreSameClassMirrors — Returns 1 when two constant Class mirrors are the
+///                         same object, 0 when they differ, or -1 if either
+///                         oop id is not a known Class mirror.
 ///   GetKlassLayoutHelper
 ///                       — Returns Klass::layout_helper() for a constant Klass
 ///                         pointer, or 0 if unavailable. Pure (klass ->
 ///                         layout helper).
+///   GetSuperCheckOffset — Return the immutable subtype-check offset for a
+///                         known, non-null recorded Klass.
+///   GetKlassModifierFlags
+///                       — Returns immutable Java modifier flags for a known,
+///                         non-null Klass.
+///   GetKlassAccessFlags — Returns the requested immutable access flag bits,
+///                         or -1 if the Klass or mask is unavailable. The mask
+///                         must be a subset of ClassQueryAccessFlagsMask.
+///   GetClassSuperclass  — For a constant Class mirror, returns its Java
+///                         superclass as a recorded Klass, 0 for null, or
+///                         MirrorKlassUnavailable. Arrays return Object;
+///                         primitive and interface mirrors return null.
+///   GetSuperKlass       — Returns the recorded superclass Klass, 0 for a root
+///                         Klass, or MirrorKlassUnavailable if unavailable.
+///   GetCallerClass      — Returns the caller mirror oop id for a committed
+///                         inline scope, or -1 when the stack query must
+///                         remain.
+///   GetKlassConstantField
+///                       — Returns (HotSpot BasicType, raw value) for a
+///                         VM-approved immutable field of a known Klass.
+///                         Arguments are Klass, byte offset and load bit width.
+///                         A negative BasicType means unavailable. Native
+///                         Method pointers use T_ADDRESS and are recorded as
+///                         nmethod metadata dependencies by the VM.
 ///   IsKlassInitialized  — Returns true iff a constant Klass is an initialized
 ///                         instance klass. ConstantFieldFolding only acts on a
 ///                         true result because initialization is monotonic;
@@ -502,8 +600,11 @@ enum class JeandleInlineReason : int {
 ///                         non-static field's byte offset and layout BasicType.
 ///                         It also rechecks concurrent subclass loading,
 ///                         records C2's leaf-type dependency, and reports
-///                         whether collector barriers require the bulk clone
-///                         expansion.
+///                         whether collector barriers prevent the requested
+///                         use. ScalarCopy applies ArrayCopyLoadStoreMaxElem
+///                         and the bulk-copy barrier policy. FieldState has
+///                         no expansion bound and admits semantic field loads
+///                         whose later replay stores receive ordinary barriers.
 
 struct VMCallbacks {
   ALL_JEANDLE_VM_CALLBACKS(DEF_VM_CALLBACK_FIELD)
