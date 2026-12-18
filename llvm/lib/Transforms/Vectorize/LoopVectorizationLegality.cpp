@@ -16,6 +16,7 @@
 
 #include "llvm/Transforms/Vectorize/LoopVectorizationLegality.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MustExecute.h"
@@ -1239,7 +1240,14 @@ bool LoopVectorizationLegality::canVectorizeIndirectUnsafeDependences() {
 }
 
 bool LoopVectorizationLegality::canVectorizeMemory() {
-  LAI = &LAIs.getInfo(*TheLoop);
+  if (HasUnorderedAccess) {
+    UnorderedLAI = std::make_unique<LoopAccessInfo>(
+        TheLoop, PSE.getSE(), TTI, TLI, AA, DT, LI, AC, /*AllowPartial=*/false,
+        /*AllowUnordered=*/true);
+    LAI = UnorderedLAI.get();
+  } else {
+    LAI = &LAIs.getInfo(*TheLoop);
+  }
   const OptimizationRemarkAnalysis *LAR = LAI->getReport();
   if (LAR) {
     ORE->emit([&]() {
@@ -1994,6 +2002,9 @@ bool LoopVectorizationLegality::canVectorize(bool UseVPlanNativePath) {
   // We need to have a loop header.
   LLVM_DEBUG(dbgs() << "LV: Found a loop: " << TheLoop->getHeader()->getName()
                     << '\n');
+
+  if (!jeandle::canVectorizeLoop(*TheLoop, HasUnorderedAccess))
+    return false;
 
   // Specific checks for outer loops. We skip the remaining legal checks at this
   // point because they don't support outer loops.
