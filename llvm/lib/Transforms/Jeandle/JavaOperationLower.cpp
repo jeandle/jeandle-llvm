@@ -75,6 +75,9 @@ static bool lowerHashCodeToStub(CallBase &CB, bool SingleSite) {
     Stub = Function::Create(Ty, Function::ExternalLinkage, Name, M);
     Stub->setCallingConv(CallingConv::Hotspot_JIT);
     Stub->addFnAttr("gc-leaf-function");
+    // The specialized kernel only scans a finite slice. A dead result
+    // must not keep the scan (or its lazy stub installation) alive.
+    Stub->setWillReturn();
     Stub->setDoesNotThrow();
     Stub->setMemoryEffects(Effects);
     Stub->addParamAttr(0, Attribute::ReadOnly);

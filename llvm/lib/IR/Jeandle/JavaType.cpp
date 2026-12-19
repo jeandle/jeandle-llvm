@@ -128,6 +128,10 @@ bool llvm::jeandle::isJavaOopBase(Value *V) {
                !isJavaHeapAtomicOop(Input)) {
       return false;
     }
+    // A direct reference source has no edges to propagate. Avoid allocating
+    // a use list for the common single load or method argument.
+    if (Input == V)
+      return true;
     Sources.push_back(Input);
   }
   // Every component must reach a reference source, including a cycle joined

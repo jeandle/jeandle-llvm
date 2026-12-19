@@ -95,6 +95,25 @@ bool jeandle::canCloneCheckCall(const CallBase &CB) {
          !CB.hasFnAttr(jeandle::Attribute::StatepointID);
 }
 
+bool jeandle::canCloneCheckLoop(const Loop &L) {
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      if (auto *CB = dyn_cast<CallBase>(&I))
+        if (!canCloneCheckCall(*CB))
+          return false;
+  return true;
+}
+
+// Non-trivial unswitching does not assign fresh HotSpot call-site IDs.
+// Check the actual loop, including any subloops that would be copied.
+PreservedAnalyses UnswitchCheckLoop::run(Loop &L, LoopAnalysisManager &AM,
+                                         LoopStandardAnalysisResults &AR,
+                                         LPMUpdater &U) {
+  if (!jeandle::canCloneCheckLoop(L))
+    return PreservedAnalyses::all();
+  return SimpleLoopUnswitchPass(true).run(L, AM, AR, U);
+}
+
 jeandle::CheckGrowthBudget::CheckGrowthBudget(Function &F)
     : F(F), Instructions(F.getInstructionCount()) {}
 
@@ -474,7 +493,11 @@ public:
 // side and the check executes before every backedge. Restore that form for
 // predication and range-check elimination without changing other cmp users.
 class PrepareLoopCheckExits : public PassInfoMixin<PrepareLoopCheckExits> {
+  bool Late;
+
 public:
+  explicit PrepareLoopCheckExits(bool Late) : Late(Late) {}
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
     auto &LI = FAM.getResult<LoopAnalysis>(F);
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
@@ -495,6 +518,12 @@ public:
         break;
       BasicBlock *Latch = L->getLoopLatch();
       if (!Latch || !L->getLoopPredecessor())
+        continue;
+      // After strip mining a checked sibling can bring an already unchecked
+      // batch back through this pass. With only the latch exit there is no
+      // side check to predicate. Keep LFTR's exact equality count available
+      // for runtime unrolling, especially when the batch limit is clamped.
+      if (Late && L->isInnermost() && L->getExitingBlock() == Latch)
         continue;
       EligibleLoops.insert(L);
       if (auto *BI = dyn_cast<BranchInst>(Latch->getTerminator()))
@@ -1021,19 +1050,33 @@ static bool hasLoopCheck(Function &F, LoopInfo &LI) {
 // Boolean results are often widened to int or selected into a frame-state
 // slot. Such encodings alone do not justify speculation. An inconclusive
 // search simply leaves the original Java null tests in place.
-static bool hasProgramUse(Use &U, unsigned &Budget, unsigned Depth = 0) {
+static bool hasSpecializableUse(Use &U, unsigned &Budget, unsigned Depth = 0) {
   if (!Budget || Depth == 8)
     return false;
   --Budget;
   auto *I = cast<Instruction>(U.getUser());
   if (auto *CB = dyn_cast<CallBase>(I))
     return !CB->isBundleOperand(&U);
+  // Returning a null test or a choice of integer constants already needs
+  // just one comparison. A speculative guard would keep that comparison
+  // and add a deopt edge. Other uses can still justify specialization.
+  if (isa<ReturnInst>(I)) {
+    if (Depth == 0)
+      return false;
+    if (Depth == 1) {
+      if (isa<ZExtInst, SExtInst>(U.get()))
+        return false;
+      if (auto *Select = dyn_cast<SelectInst>(U.get()))
+        return !isa<ConstantInt>(Select->getTrueValue()) ||
+               !isa<ConstantInt>(Select->getFalseValue());
+    }
+  }
   if (!isa<CastInst, SelectInst, BinaryOperator, FreezeInst, PHINode>(I))
     return true;
   for (Use &Next : I->uses()) {
     if (!Budget)
       break;
-    if (hasProgramUse(Next, Budget, Depth + 1))
+    if (hasSpecializableUse(Next, Budget, Depth + 1))
       return true;
   }
   return false;
@@ -1265,7 +1308,7 @@ static bool resolveArgumentNullProfiles(Function &F,
         for (Use &UseOfTest : Cmp->uses()) {
           if (!Budget)
             break;
-          if (hasProgramUse(UseOfTest, Budget))
+          if (hasSpecializableUse(UseOfTest, Budget))
             It->second.push_back(&UseOfTest);
         }
       }
@@ -1398,42 +1441,31 @@ static bool hasFaultingLoad(Value *Condition, BasicBlock &Pass) {
 }
 
 namespace {
-// IRCE runs on the entire function and does not expose its cloned blocks.
-// Reject loop-local alias declarations that would need remapping and reserve
-// space for both a pre-loop and a post-loop at each level of nesting.
-static bool canRunIRCE(Function &F, LoopInfo &LI) {
-  if (LI.empty())
-    return false;
-  uint64_t AddedIR = 0, AddedState = 0;
-  for (BasicBlock &BB : F) {
-    Loop *L = LI.getLoopFor(&BB);
-    if (!L)
-      continue;
-    if (BB.isEHPad() || BB.hasAddressTaken() ||
-        isa<IndirectBrInst, CallBrInst>(BB.getTerminator()))
+// Reserve both pre- and post-loops against a shared function budget. IRCE
+// visits inner loops first, so an outer loop includes the actual copies and
+// dispatch blocks already created for its children.
+static bool canRunIRCE(const Loop &L, jeandle::CheckGrowthBudget &Budget) {
+  uint64_t AddedIR = 2 * (32 + 2 * llvm::range_size(L.getHeader()->phis()));
+  uint64_t AddedState = 0;
+  for (BasicBlock *BB : L.blocks()) {
+    if (BB->isEHPad() || BB->hasAddressTaken() ||
+        isa<IndirectBrInst, CallBrInst>(BB->getTerminator()))
       return false;
-    uint64_t Copies = 1;
-    for (Loop *Parent = L; Parent; Parent = Parent->getParentLoop()) {
-      Copies *= 3;
-      if (Copies > jeandle::CheckGrowthBudget::MaxInstructions)
-        return false;
-    }
-    // In addition to the body, each split needs dispatch blocks and PHIs
-    // carrying the induction and live-out values across the new boundaries.
-    if (&BB == L->getHeader())
-      AddedIR += (Copies - 1) * (32 + 2 * llvm::range_size(BB.phis()));
-    for (Instruction &I : BB) {
-      AddedIR += Copies - 1;
+    for (Instruction &I : *BB) {
+      AddedIR += 2;
       if (I.getType()->isTokenTy() || isa<NoAliasScopeDeclInst>(I))
         return false;
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (!jeandle::canCloneCheckCall(*CB))
           return false;
-        AddedState += (Copies - 1) * CB->getNumTotalBundleOperands();
+        AddedState += 2 * CB->getNumTotalBundleOperands();
       }
     }
   }
-  return jeandle::CheckGrowthBudget(F).fits(AddedIR, AddedState);
+  if (!Budget.fits(AddedIR, AddedState))
+    return false;
+  Budget.charge(AddedIR, AddedState);
+  return true;
 }
 
 // IRCE's constrainer can create both pre- and post-loops without exposing
@@ -1441,9 +1473,9 @@ static bool canRunIRCE(Function &F, LoopInfo &LI) {
 // its next user discover the copies when IRCE changed the function.
 struct CheckIRCE : PassInfoMixin<CheckIRCE> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
-    if (!canRunIRCE(F, FAM.getResult<LoopAnalysis>(F)))
-      return PreservedAnalyses::all();
-    PreservedAnalyses PA = IRCEPass().run(F, FAM);
+    jeandle::CheckGrowthBudget Budget(F);
+    PreservedAnalyses PA = IRCEPass().runWithLoopFilter(
+        F, FAM, [&](const Loop &L) { return canRunIRCE(L, Budget); });
     if (!PA.areAllPreserved()) {
       Function *Assume =
           Intrinsic::getDeclarationIfExists(F.getParent(), Intrinsic::assume);
@@ -1783,7 +1815,7 @@ PreservedAnalyses CheckOptimization::run(Function &F,
       if (!HasAnchors)
         Prepare.addPass(LoopRotatePass(true, false));
       Prepare.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
-      Prepare.addPass(SimpleLoopUnswitchPass(true));
+      Prepare.addPass(UnswitchCheckLoop());
       PM.addPass(createFunctionToLoopPassAdaptor(std::move(Prepare), true));
     }
     if (HasLoops) {
@@ -1798,12 +1830,12 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     else if (Guards)
       PM.addPass(GuardWideningPass());
     if (HasLoops) {
-      PM.addPass(PrepareLoopCheckExits());
+      PM.addPass(PrepareLoopCheckExits(Late));
       LoopPassManager Predication;
       if (Guards)
         Predication.addPass(LoopPredicationPass());
       Predication.addPass(LICMPass(LICMOptions()));
-      Predication.addPass(SimpleLoopUnswitchPass(true));
+      Predication.addPass(UnswitchCheckLoop());
       PM.addPass(createFunctionToLoopPassAdaptor(std::move(Predication), true));
     }
     if (HasAnchors)

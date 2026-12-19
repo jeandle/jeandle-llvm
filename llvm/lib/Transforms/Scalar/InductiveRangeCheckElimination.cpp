@@ -251,7 +251,8 @@ public:
                                  LoopInfo &LI, GetBFIFunc GetBFI = nullptr)
       : SE(SE), BPI(BPI), DT(DT), LI(LI), GetBFI(GetBFI) {}
 
-  bool run(Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop);
+  bool run(Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop,
+           function_ref<bool(const Loop &)> Filter);
 };
 
 } // end anonymous namespace
@@ -898,6 +899,12 @@ IntersectUnsignedRange(ScalarEvolution &SE,
 }
 
 PreservedAnalyses IRCEPass::run(Function &F, FunctionAnalysisManager &AM) {
+  return runWithLoopFilter(F, AM, nullptr);
+}
+
+PreservedAnalyses
+IRCEPass::runWithLoopFilter(Function &F, FunctionAnalysisManager &AM,
+                            function_ref<bool(const Loop &)> Filter) {
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   LoopInfo &LI = AM.getResult<LoopAnalysis>(F);
   // There are no loops in the function. Return before computing other expensive
@@ -940,7 +947,7 @@ PreservedAnalyses IRCEPass::run(Function &F, FunctionAnalysisManager &AM) {
 
   while (!Worklist.empty()) {
     Loop *L = Worklist.pop_back_val();
-    if (IRCE.run(L, LPMAddNewLoop)) {
+    if (IRCE.run(L, LPMAddNewLoop, Filter)) {
       Changed = true;
       if (!SkipProfitabilityChecks) {
         PreservedAnalyses PA = PreservedAnalyses::all();
@@ -986,7 +993,8 @@ InductiveRangeCheckElimination::estimatedTripCount(const Loop &L) {
 }
 
 bool InductiveRangeCheckElimination::run(
-    Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop) {
+    Loop *L, function_ref<void(Loop *, bool)> LPMAddNewLoop,
+    function_ref<bool(const Loop &)> Filter) {
   if (L->getBlocks().size() >= LoopSizeCutoff) {
     LLVM_DEBUG(dbgs() << "irce: giving up constraining loop, too large\n");
     return false;
@@ -1078,6 +1086,9 @@ bool InductiveRangeCheckElimination::run(
     LLVM_DEBUG(dbgs() << "irce: could not compute subranges\n");
     return false;
   }
+
+  if (Filter && !Filter(*L))
+    return Changed;
 
   LoopConstrainer LC(*L, LI, LPMAddNewLoop, LS, SE, DT,
                      SafeIterRange->getBegin()->getType(), *MaybeSR);

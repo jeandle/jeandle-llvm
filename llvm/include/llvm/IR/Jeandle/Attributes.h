@@ -59,12 +59,9 @@ public:
   static constexpr const char *NotGuaranteedSafepoint =
       "jeandle.not-guaranteed-safepoint";
 
-  /// Call-site attribute attached by SafepointStripMining to the safepoint
-  /// poll it relocates onto the outer back-edge of a strip-mined loop nest.
-  /// The attribute identifies the nest: a loop whose parent loop's latch holds
-  /// a poll carrying it is the poll-free, batch-bounded inner loop. Marking
-  /// the relocated poll itself means the marker cannot outlive the coverage it
-  /// certifies.
+  /// Marks a poll relocated to a batch boundary. Consumers preserve the
+  /// poll and avoid batching the same loop again. Poll elimination must
+  /// independently prove the current inner loop's trip bound.
   static constexpr const char *StripMinedPoll = "jeandle.strip-mined-poll";
 
   /// A parent poll serving the final batch of a nested strip-mined loop.

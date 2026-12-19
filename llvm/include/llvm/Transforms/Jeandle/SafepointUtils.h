@@ -15,6 +15,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/PassManager.h"
 #include <cstdint>
 #include <optional>
 
@@ -65,6 +66,23 @@ public:
   bool spend(uint64_t Work = 1);
   bool checkDepth(Loop &L);
   bool exhausted() const { return Exhausted; }
+};
+
+// A natural loop can contain an irreducible cycle or supply its only poll.
+// In a mixed CFG, transform only whole, independently reducible loop trees.
+class SafepointLoopTrees {
+  LoopInfo &LI;
+  bool Irreducible;
+  SmallPtrSet<Loop *, 8> Independent;
+
+public:
+  SafepointLoopTrees(Function &F, LoopInfo &LI, FunctionAnalysisManager &AM,
+                     SafepointWorkBudget &Work);
+  bool hasIrreducibleCFG() const { return Irreducible; }
+  bool contains(Loop *Root) const {
+    return !Irreducible || Independent.contains(Root);
+  }
+  SmallVector<Loop *, 4> getLoopsInPreorder() const;
 };
 
 // Capture every dedicated exit input before cloning, including repeated
@@ -122,6 +140,9 @@ public:
   bool retainPolls(Loop &L, RequiredPolls &Retained);
   bool isEmptyLoopCandidate(Loop &L);
 };
+
+// The single-exit source loop's estimated trips, for cost decisions only.
+std::optional<unsigned> getSourceTripEstimate(Loop &L);
 
 // Drop only the source trip estimate, preserving other loop directives.
 void dropSourceTripCount(Loop &L);

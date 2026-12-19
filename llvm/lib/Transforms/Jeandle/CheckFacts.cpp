@@ -1355,10 +1355,9 @@ static bool isExhaustedLength(PHINode &Index, Value *Length, ICmpInst *Check,
                      ? dyn_cast<ICmpInst>(Back->getCondition())
                      : nullptr;
     Value *Next = Exit->getIncomingValue(0);
-    if (!Test || Back->getSuccessor(1) != From ||
-        Test->getPredicate() != More->getPredicate() ||
-        Test->getOperand(0) != Next || !DT.dominates(Length, Test) ||
-        !DT.dominates(Limit, Test) || !jeandle::isCheckValueDefined(Limit))
+    if (!Test || Back->getSuccessor(1) != From || Test->getOperand(0) != Next ||
+        !DT.dominates(Length, Test) || !DT.dominates(Limit, Test) ||
+        !jeandle::isCheckValueDefined(Limit))
       return false;
     // A constant-step recurrence from a constant seed cannot be undef.
     // Poison from flags on its update would already reach the latch branch.
@@ -1375,9 +1374,14 @@ static bool isExhaustedLength(PHINode &Index, Value *Length, ICmpInst *Check,
       return false;
     Value *End = Test->getOperand(1);
     if (More->getPredicate() == ICmpInst::ICMP_ULT) {
-      if (!match(End, m_c_UMin(m_Specific(Length), m_Specific(Limit))))
+      if (Test->getPredicate() != ICmpInst::ICMP_ULT ||
+          !match(End, m_c_UMin(m_Specific(Length), m_Specific(Limit))))
         return false;
     } else if (More->getPredicate() != ICmpInst::ICMP_SLT ||
+               // An unsigned backedge also rejects wrapped negative indices,
+               // which necessarily fail the unsigned check against Length.
+               (Test->getPredicate() != ICmpInst::ICMP_SLT &&
+                Test->getPredicate() != ICmpInst::ICMP_ULT) ||
                !match(End, m_c_SMin(m_Specific(Length), m_Specific(Limit))) ||
                !isKnownNonNegative(Length, SimplifyQuery(Check->getDataLayout(),
                                                          &DT, &AC, Test)))

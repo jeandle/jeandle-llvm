@@ -552,18 +552,15 @@ class OopComparisonFolder {
 
   // The comparison reads the narrow values, or the wide values behind an
   // encoded operand.
-  void foldOperands(ICmpInst &Cmp) {
-    Value *CastOperand = nullptr;
-    for (Value *Op : Cmp.operands())
-      if (getOopCast(Op))
-        CastOperand = Op;
+  void foldOperands(ICmpInst &Cmp, ArrayRef<AddrSpaceCastInst *> Casts) {
+    assert(Casts.size() == 2);
+    auto *First = Casts[0] ? Casts[0] : Casts[1];
     // A comparison that reads narrow values only is folded already.
-    if (!CastOperand)
+    if (!First)
       return;
-    auto *Null = ConstantPointerNull::get(
-        cast<PointerType>(getOopCast(CastOperand)->getSrcTy()));
+    auto *Null = ConstantPointerNull::get(cast<PointerType>(First->getSrcTy()));
     for (unsigned I = 0; I != 2; ++I) {
-      auto *Cast = getOopCast(Cmp.getOperand(I));
+      auto *Cast = Casts[I];
       auto It = SharedDecodes.find(Cast);
       if (It != SharedDecodes.end() && --It->second == 1)
         SharedDecodes.erase(It);
@@ -727,10 +724,13 @@ class OopComparisonFolder {
       track(Moved);
     // A comparison folded behind an encode still reads the wide value.
     for (auto *Cmp : Cmps) {
-      for (Value *Op : Cmp->operands())
-        if (auto *Cast = getOopCast(Op); Cast && Cast != &Decode)
+      // Removing encodes may have changed the operands since classification.
+      AddrSpaceCastInst *Casts[] = {getOopCast(Cmp->getOperand(0)),
+                                    getOopCast(Cmp->getOperand(1))};
+      for (auto *Cast : Casts)
+        if (Cast && Cast != &Decode)
           track(Cast);
-      foldOperands(*Cmp);
+      foldOperands(*Cmp, Casts);
     }
     rewriteSlots(DeoptSlots, Narrow, Moved);
     eraseCast(&Decode);
@@ -743,13 +743,16 @@ class OopComparisonFolder {
     if (Folded.count(&Cmp) || KeepWide.count(&Cmp) || !isCandidate(Cmp))
       return false;
     BasicBlock *NotNull = getNotNullSuccessor(Cmp);
-    SmallVector<AddrSpaceCastInst *, 2> Casts, Retirable;
+    // isCandidate just proved the base of every non-null operand. The
+    // profitability checks below do not change the IR.
+    AddrSpaceCastInst *Casts[] = {
+        dyn_cast<AddrSpaceCastInst>(Cmp.getOperand(0)),
+        dyn_cast<AddrSpaceCastInst>(Cmp.getOperand(1))};
+    SmallVector<AddrSpaceCastInst *, 2> Retirable;
     bool Profitable = false;
-    for (Value *Op : Cmp.operands()) {
-      auto *Cast = getOopCast(Op);
+    for (auto *Cast : Casts) {
       if (!Cast)
         continue;
-      Casts.push_back(Cast);
       // An encoded operand is compared in its wide form for free.
       if (!isDecode(*Cast)) {
         Profitable = true;
@@ -766,10 +769,10 @@ class OopComparisonFolder {
     // away. One that other wide uses keep in place is left alone.
     if (!Profitable)
       return false;
-    foldOperands(Cmp);
+    foldOperands(Cmp, Casts);
     for (auto *Cast : Casts) {
       // Both operands can be the same cast; the first one retired it.
-      if (Retired.count(Cast))
+      if (!Cast || Retired.count(Cast))
         continue;
       if (!isDecode(*Cast)) {
         if (Cast->use_empty())
