@@ -592,10 +592,11 @@ std::optional<BatchLimit> matchBatchLimit(Loop &L, ScalarEvolution &SE,
   // The clamp and the exit dispatch are paid even for a partial batch.
   // Use the natural exit profile, not the synthetic budget backedge, to
   // avoid that setup on short scans. A post-tested loop executes once
-  // plus the number of continuations per natural exit.
+  // plus the number of continuations per natural exit. Keep the ratio's
+  // round-to-nearest policy consistent with getSourceTripEstimate.
   uint64_t More, Finish;
   if (getNaturalWeights(*Exit, Latch, More, Finish) && Finish &&
-      More / Finish < MinProfiledTrips - 1)
+      divideNearest(More, Finish) < MinProfiledTrips - 1)
     return std::nullopt;
   return BatchLimit{&L, *Control, Trips, Increasing, EntryGuard};
 }

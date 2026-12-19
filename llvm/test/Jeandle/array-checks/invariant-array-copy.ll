@@ -1,5 +1,6 @@
 ; RUN: opt -passes='jeandle-invariant-type-checks,jeandle-invariant-type-checks' -verify-each -S %s | FileCheck %s
 ; RUN: sed '/^store:/a\  call void @probe(i32 %i) "statepoint-id"="0"' %s | opt -passes=jeandle-invariant-type-checks -verify-each -S | FileCheck %s --check-prefix=ID
+; RUN: opt -passes='loop-simplify,lcssa,jeandle-invariant-type-checks' -verify-each -S %s | FileCheck %s --check-prefix=ZERO
 ;
 ; A runtime S[] <: D[] test suffices for every element of S[]. A distinct
 ; D[] can still accept some elements, so the slow loop checks each store.
@@ -101,6 +102,39 @@ loop:
   %oop = addrspacecast ptr addrspace(3) %v to ptr addrspace(1)
   %ok = call hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1) %oop, ptr addrspace(1) %dst)
   br i1 %ok, label %loop, label %exit
+exit:
+  ret void
+}
+
+; A zero-trip header edge must not pay the array compatibility guard. The
+; source load is only reached on the body edge, so the original element check
+; remains in place.
+define void @zero_trip(ptr addrspace(1) noundef nonnull %src, ptr addrspace(1) noundef nonnull %dst, i32 noundef %n) {
+; ZERO-LABEL: define void @zero_trip(
+; ZERO-NOT: @jeandle.check_instanceof
+; ZERO: %ok = call hotspotcc i1 @jeandle.array_store_check
+entry:
+  %len = call hotspotcc i32 @jeandle.arraylength(ptr addrspace(1) %src)
+  br label %header
+header:
+  %i = phi i32 [0, %entry], [%next, %store]
+  %enter = icmp sgt i32 %n, 0
+  br i1 %enter, label %body, label %exit
+body:
+  %base = getelementptr inbounds i8, ptr addrspace(1) %src, i64 16
+  %slot = getelementptr inbounds ptr addrspace(3), ptr addrspace(1) %base, i32 %i
+  %value = load atomic ptr addrspace(3), ptr addrspace(1) %slot unordered, align 4, !noundef !1, !jeandle.array.access !0
+  %oop = addrspacecast ptr addrspace(3) %value to ptr addrspace(1)
+  %ok = call hotspotcc i1 @jeandle.array_store_check(ptr addrspace(1) %oop, ptr addrspace(1) %dst)
+  br i1 %ok, label %store, label %fail
+store:
+  %p = getelementptr inbounds ptr addrspace(3), ptr addrspace(1) %dst, i32 %i
+  store atomic ptr addrspace(3) %value, ptr addrspace(1) %p unordered, align 4, !jeandle.array.access !0
+  %next = add nuw i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %header, label %exit
+fail:
+  ret void
 exit:
   ret void
 }

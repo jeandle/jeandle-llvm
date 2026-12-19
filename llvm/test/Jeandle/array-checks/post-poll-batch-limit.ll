@@ -2,6 +2,7 @@
 ; RUN: sed -e "/^  br i1 .*more/s/$/, !prof !1/" -e "/^  br i1 .*again/s/$/, !prof !2/" %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=SHORT
 ; RUN: sed -e "/^  br i1 .*more/s/$/, !prof !3/" -e "/^  br i1 .*again/s/$/, !prof !2/" %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=SMALL
 ; RUN: sed -e "/^  br i1 .*more/s/$/, !prof !4/" -e "/^  br i1 .*again/s/$/, !prof !2/" %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=ENOUGH
+; RUN: sed -e "/^  br i1 .*more/s/$/, !prof !5/" -e "/^  br i1 .*again/s/$/, !prof !2, !llvm.loop !6/" %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=ROUND
 ; RUN: sed "/^  br i1 .*more/s/$/, !loop_constrainer.loop.clone !0/" %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=RESIDUAL
 ; RUN: sed 's/load atomic i32, ptr %field unordered/load atomic volatile i32, ptr %field unordered/' %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=VOLATILE
 ; RUN: sed 's/add nsw i32 %i, 1/add i32 %i, 3/' %s | opt -passes=jeandle-late-check-optimization -verify-each -S | FileCheck %s --check-prefix=WRAP
@@ -20,6 +21,9 @@ define i32 @field_limit(ptr addrspace(1) noundef nonnull %a, ptr noundef align 4
 ; ENOUGH-LABEL: define i32 @field_limit(
 ; ENOUGH: @llvm.smax
 ; ENOUGH: batch.exit:
+; ROUND-LABEL: define i32 @field_limit(
+; ROUND: @llvm.smax
+; ROUND: batch.exit:
 ; SMALL-LABEL: define i32 @field_limit(
 ; SMALL-NOT: batch.exit
 ; SMALL-NOT: @llvm.smax
@@ -94,3 +98,6 @@ fail:
 !2 = !{!"branch_weights", i32 999, i32 1}
 !3 = !{!"branch_weights", i32 7, i32 1}
 !4 = !{!"branch_weights", i32 15, i32 1}
+!5 = !{!"branch_weights", i32 29, i32 2}
+!6 = !{!6, !7}
+!7 = !{!"llvm.loop.jeandle.check.versioned"}

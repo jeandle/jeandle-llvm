@@ -735,8 +735,12 @@ static BinaryOperator *getIVUpdate(const LoopStructure &LS) {
       IV->getParent() != LS.Header)
     return nullptr;
 
-  if (Update->getOpcode() == Instruction::Add)
-    return Step == LS.IndVarStep ? Update : nullptr;
+  if (Update->getOpcode() == Instruction::Add) {
+    auto *C = dyn_cast<ConstantInt>(Step);
+    return C && C->getValue() == cast<ConstantInt>(LS.IndVarStep)->getValue()
+               ? Update
+               : nullptr;
+  }
 
   // Subtracting INT_MIN and adding INT_MIN wrap in opposite directions.
   auto *C = dyn_cast<ConstantInt>(Step);
@@ -745,6 +749,30 @@ static BinaryOperator *getIVUpdate(const LoopStructure &LS) {
       -C->getValue() != cast<ConstantInt>(LS.IndVarStep)->getValue())
     return nullptr;
   return Update;
+}
+
+// Set NUW only when the operation itself has unsigned no-wrap semantics.  An
+// increasing recurrence must use an add with a non-negative constant.  A
+// decreasing recurrence must use a subtract with a non-negative constant.
+// In particular, `add IV, -1` and `sub IV, -1` are wrapping operations in the
+// unsigned domain even when the mathematical recurrence moves in the desired
+// direction.
+static bool canSetUnsignedNoWrap(const LoopStructure &LS,
+                                 const BinaryOperator *Update) {
+  PHINode *IV;
+  Value *Start, *Step;
+  if (!matchSimpleRecurrence(Update, IV, Start, Step))
+    return false;
+
+  auto *C = dyn_cast<ConstantInt>(Step);
+  if (!C || C->isNegative())
+    return false;
+
+  if (Update->getOpcode() == Instruction::Add)
+    return LS.IndVarIncreasing;
+  if (Update->getOpcode() == Instruction::Sub)
+    return !LS.IndVarIncreasing;
+  return false;
 }
 
 // An update can step past the limit and wrap back into the main loop.
@@ -823,9 +851,11 @@ bool LoopConstrainer::run() {
           SE.getSCEV(LS.IndVarStart), SE.getSCEV(LS.LoopExitAt)))
     return false;
 
-  BinaryOperator *Update = IsSignedPredicate ? getIVUpdate(LS) : nullptr;
-  bool HasNSW = Update && Update->hasNoSignedWrap();
-  bool UseUnsignedBackedge = !HasNSW && !canReachLimitWithoutWrap(LS, SR, SE);
+  BinaryOperator *Update = getIVUpdate(LS);
+  bool HasNoWrap = Update && (IsSignedPredicate ? Update->hasNoSignedWrap()
+                                                : Update->hasNoUnsignedWrap());
+  bool UseUnsignedBackedge =
+      !HasNoWrap && !canReachLimitWithoutWrap(LS, SR, SE);
   if (UseUnsignedBackedge) {
     // For a nonnegative increasing IV, a signed wrap makes the next IV
     // negative. An unsigned backedge sends it to the checked suffix. Keep
@@ -976,8 +1006,12 @@ bool LoopConstrainer::run() {
     CanonicalizeLoop(PostL, false);
   CanonicalizeLoop(&OriginalLoop, true);
 
-  if (Update && !UseUnsignedBackedge)
-    Update->setHasNoSignedWrap(true);
+  if (Update && !UseUnsignedBackedge) {
+    if (IsSignedPredicate)
+      Update->setHasNoSignedWrap(true);
+    else if (canSetUnsignedNoWrap(LS, Update))
+      Update->setHasNoUnsignedWrap(true);
+  }
 
   return true;
 }

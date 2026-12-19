@@ -93,6 +93,21 @@ static Value *arrayLoadSource(Value *Stored, Instruction *Point,
   return nullptr;
 }
 
+// A preheader guard must not run when the loop can leave before reaching the
+// first per-element check.  LoopSafetyInfo proves that the check executes on
+// every entered iteration, which does not by itself cover a zero-trip edge
+// from the header.  Requiring the check's block to dominate every exiting
+// block keeps that edge in the loop version where the check was observed.
+static bool checkDominatesLoopExits(const Loop &L, const Instruction &Check,
+                                    DominatorTree &DT) {
+  SmallVector<BasicBlock *, 4> Exiting;
+  L.getExitingBlocks(Exiting);
+  for (BasicBlock *BB : Exiting)
+    if (!DT.dominates(Check.getParent(), BB))
+      return false;
+  return true;
+}
+
 // Like HotSpot's arraycopy, test S[] <: D[] once. On failure some or all
 // elements may still fit, so keep the original check at each aastore.
 static bool guardArrayStore(CallInst *Check, Value *Source,
@@ -200,6 +215,8 @@ InvariantTypeCheckOptimization::run(Function &F, FunctionAnalysisManager &FAM) {
         // Only the per-element case needs a fast and a slow version.
         // An invariant predicate can move even if its loop cannot be copied.
         if (Source) {
+          if (!checkDominatesLoopExits(*L, *CI, DT))
+            continue;
           if (!CanClone)
             CanClone = jeandle::canCloneCheckLoop(*L);
           if (!*CanClone)
