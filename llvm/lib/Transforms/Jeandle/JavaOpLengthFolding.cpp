@@ -68,7 +68,8 @@
 
 using namespace llvm;
 
-STATISTIC(NumResolveNodesExpanded, "Number of array length merge nodes expanded");
+STATISTIC(NumResolveNodesExpanded,
+          "Number of array length merge nodes expanded");
 STATISTIC(NumResolveCacheHits, "Number of array length cache hits");
 
 namespace {
@@ -303,9 +304,10 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
       SmallPtrSet<Value *, 8> Active;
       SmallPtrSet<Value *, 8> Allocations;
       ResolveCache Cache;
-      ResolveResult R = resolveArrayLength(CB->getArgOperand(0), DL, /*Depth=*/0,
-                                           Active, Allocations, Cache)
-                            .Result;
+      ResolveResult R =
+          resolveArrayLength(CB->getArgOperand(0), DL, /*Depth=*/0, Active,
+                             Allocations, Cache)
+              .Result;
       if (R.Kind != ResolveKind::Resolved)
         continue;
 
