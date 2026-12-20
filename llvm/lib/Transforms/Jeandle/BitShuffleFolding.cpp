@@ -47,6 +47,34 @@ bool isBitShuffle(const IntrinsicInst &II) {
   }
 }
 
+// Return the comparison when the PDEP consumes a constant mask and its
+// sole use is an equality comparison with zero.
+ICmpInst *getExpandZeroTest(IntrinsicInst &II) {
+  if ((II.getIntrinsicID() != Intrinsic::x86_bmi_pdep_32 &&
+       II.getIntrinsicID() != Intrinsic::x86_bmi_pdep_64) ||
+      !II.hasOneUse())
+    return nullptr;
+  auto *Cmp = dyn_cast<ICmpInst>(*II.user_begin());
+  if (!Cmp || !isa<ConstantInt>(II.getArgOperand(1)) || !Cmp->isEquality() ||
+      (!match(Cmp->getOperand(0), m_Zero()) &&
+       !match(Cmp->getOperand(1), m_Zero())))
+    return nullptr;
+
+  return Cmp;
+}
+
+void foldExpandZeroTest(IntrinsicInst &II, ICmpInst &Cmp) {
+  // PDEP consumes exactly the low popcount(mask) input bits.
+  const APInt &M = cast<ConstantInt>(II.getArgOperand(1))->getValue();
+  APInt LowMask = APInt::getLowBitsSet(M.getBitWidth(), M.popcount());
+  IRBuilder<> Builder(&Cmp);
+  Value *Masked = Builder.CreateAnd(II.getArgOperand(0),
+                                    ConstantInt::get(II.getType(), LowMask),
+                                    "expand.masked");
+  Cmp.replaceAllUsesWith(Builder.CreateICmp(
+      Cmp.getPredicate(), Masked, ConstantInt::get(Masked->getType(), 0)));
+}
+
 Value *foldBitShuffle(IntrinsicInst &II, AssumptionCache &AC,
                       DominatorTree &DT) {
   Intrinsic::ID IID = II.getIntrinsicID();
@@ -217,25 +245,47 @@ PreservedAnalyses BitShuffleFoldingPass::run(Function &F,
     Changed = true;
   }
 
-  while (!Worklist.isEmpty()) {
-    auto *II = dyn_cast_or_null<IntrinsicInst>(Worklist.removeOne());
+  // Give existing identities priority: removing a dead use can make an
+  // inverse pair foldable even after the outer PDEP was first visited.
+  InstructionWorklist ExpandZeroTests;
+  while (!Worklist.isEmpty() || !ExpandZeroTests.isEmpty()) {
+    bool TryZero = Worklist.isEmpty();
+    auto &Pending = TryZero ? ExpandZeroTests : Worklist;
+    auto *II = dyn_cast_or_null<IntrinsicInst>(Pending.removeOne());
     if (!II || !isBitShuffle(*II))
       continue;
-    Value *Replacement = foldBitShuffle(*II, AC, DT);
-    if (!Replacement)
+    Instruction *ToDelete = II;
+    // A producer's mask can change without replacing the producer itself.
+    // Retry its consumer's original fold before lowering a delayed zero test.
+    if (Value *Replacement = foldBitShuffle(*II, AC, DT)) {
+      bool IsZero = match(Replacement, m_Zero());
+      for (User *U : II->users()) {
+        Enqueue(U);
+        // Replacing the *other* side of a compare can expose a zero test.
+        if (IsZero)
+          if (auto *Cmp = dyn_cast<ICmpInst>(U); Cmp && Cmp->isEquality())
+            Enqueue(Cmp->getOperand(Cmp->getOperand(0) == II ? 1 : 0));
+      }
+      II->replaceAllUsesWith(Replacement);
+    } else if (auto *Cmp = getExpandZeroTest(*II)) {
+      if (!TryZero) {
+        ExpandZeroTests.push(II);
+        continue;
+      }
+      foldExpandZeroTest(*II, *Cmp);
+      ToDelete = Cmp;
+    } else {
       continue;
-
-    for (User *U : II->users())
-      Enqueue(U);
-    II->replaceAllUsesWith(Replacement);
+    }
     // The callback runs before operands are dropped. Keep weak handles until
     // recursive deletion finishes, including when an operand occurs twice or
     // is itself deleted. Remove deleted instructions from the worklist before
     // their addresses can be reused.
     SmallVector<WeakTrackingVH, 16> AffectedOperands;
     RecursivelyDeleteTriviallyDeadInstructions(
-        II, nullptr, nullptr, [&](Value *Dead) {
+        ToDelete, nullptr, nullptr, [&](Value *Dead) {
           Worklist.remove(cast<Instruction>(Dead));
+          ExpandZeroTests.remove(cast<Instruction>(Dead));
           for (Value *Operand : cast<Instruction>(Dead)->operands()) {
             auto *Producer = dyn_cast<Instruction>(Operand);
             if (!Producer || Producer->getFunction() != &F)
@@ -247,8 +297,10 @@ PreservedAnalyses BitShuffleFoldingPass::run(Function &F,
     // use is constant time even for operands shared by many bitshuffle calls.
     for (WeakTrackingVH &Operand : AffectedOperands)
       if (Value *V = Operand)
-        if (V->hasOneUse())
+        if (V->hasOneUse()) {
+          Enqueue(V); // Its sole user may now be a zero test.
           Enqueue(*V->user_begin());
+        }
     Changed = true;
   }
 
