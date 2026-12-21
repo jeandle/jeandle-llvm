@@ -22,6 +22,7 @@
 #include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/InstSimplifyFolder.h"
+#include "llvm/Analysis/Jeandle/JeandleAnalysisUtils.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/TargetFolder.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -209,10 +210,10 @@ static Value *peekThroughBitcasts(Value *V) {
 }
 
 static bool canWidenLoad(LoadInst *Load, const TargetTransformInfo &TTI) {
-  // Do not widen load if atomic/volatile or under asan/hwasan/memtag/tsan.
-  // The widened load may load data from dirty regions or create data races
-  // non-existent in the source.
-  if (!Load || !Load->isSimple() || !Load->hasOneUse() ||
+  // Do not widen a load with unsupported ordering or under
+  // asan/hwasan/memtag/tsan. The widened load may load data from dirty regions
+  // or create data races non-existent in the source.
+  if (!Load || !jeandle::isSimpleForVectorization(Load) || !Load->hasOneUse() ||
       Load->getFunction()->hasFnAttribute(Attribute::SanitizeMemTag) ||
       mustSuppressSpeculation(*Load))
     return false;

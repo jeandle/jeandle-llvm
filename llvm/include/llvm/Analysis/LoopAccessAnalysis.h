@@ -694,6 +694,14 @@ public:
                           DominatorTree *DT, LoopInfo *LI, AssumptionCache *AC,
                           bool AllowPartial = false);
 
+  /// Analyze unordered accesses for a vectorizer without changing the
+  /// shared analysis used by scalar clients.
+  LLVM_ABI LoopAccessInfo(Loop *L, ScalarEvolution *SE,
+                          const TargetTransformInfo *TTI,
+                          const TargetLibraryInfo *TLI, AAResults *AA,
+                          DominatorTree *DT, LoopInfo *LI, AssumptionCache *AC,
+                          bool AllowPartial, bool AllowUnordered);
+
   /// Return true we can analyze the memory accesses in the loop and there are
   /// no memory dependence cycles. Note that for dependences between loads &
   /// stores with uniform addresses,
@@ -786,7 +794,8 @@ private:
   /// Analyze the loop. Returns true if all memory access in the loop can be
   /// vectorized.
   bool analyzeLoop(AAResults *AA, const LoopInfo *LI,
-                   const TargetLibraryInfo *TLI, DominatorTree *DT);
+                   const TargetLibraryInfo *TLI, DominatorTree *DT,
+                   bool AllowUnordered);
 
   /// Check if the structure of the loop allows it to be analyzed by this
   /// pass.
