@@ -16,8 +16,11 @@
 namespace llvm {
 
 class TypeCheckElimination : public PassInfoMixin<TypeCheckElimination> {
+  bool FoldArrayStores;
+
 public:
-  TypeCheckElimination() {}
+  explicit TypeCheckElimination(bool FoldArrayStores = true)
+      : FoldArrayStores(FoldArrayStores) {}
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
 };
 

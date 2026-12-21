@@ -11,12 +11,10 @@
 #include "llvm/Transforms/Jeandle/SafepointStripMining.h"
 #include "LoopInduction.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
-#include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -1511,8 +1509,6 @@ static Constant *getAlignedStep(const StripMinePlan &Plan) {
   return ConstantInt::get(Start->getType(), Step);
 }
 
-static std::optional<unsigned> getSourceTripEstimate(Loop &L, BranchInst &Br);
-
 // With a variable end, a non-unit step can overshoot the last element.
 // The relational latch then needs a new no-wrap proof for each batch.
 // Amortize an explicit trip counter only on long, profiled scans.
@@ -1526,7 +1522,7 @@ static bool useStrideTripCount(const StripMinePlan &Plan) {
     return false;
   // Keep the relational latch when CheckLoopUnrollPolicy would suppress
   // runtime unrolling for a single group of eight iterations.
-  auto Trips = getSourceTripEstimate(*Plan.L, *Shape.ExitingBr);
+  auto Trips = jeandle::getSourceTripEstimate(*Plan.L);
   return Trips && *Trips > 8;
 }
 
@@ -1732,33 +1728,12 @@ static void buildOuterLatch(StripMinePlan &Plan, Type *Ty, Value *Limit,
                                          Frame.OuterLatch);
 }
 
-// A side exit or an llvm.expect hint cannot supply the required frequencies.
-static std::optional<unsigned> getSourceTripEstimate(Loop &L, BranchInst &Br) {
-  if (!L.getExitingBlock() || hasBranchWeightOrigin(Br))
-    return std::nullopt;
-  // The generic loop attribute reader sign-extends narrow operands.
-  if (auto *MD = findOptionMDForLoop(&L, LLVMLoopEstimatedTripCount)) {
-    auto *Count = mdconst::dyn_extract<ConstantInt>(MD->getOperand(1));
-    if (!Count || Count->isZero() || Count->getValue().getActiveBits() > 32)
-      return std::nullopt;
-    return Count->getZExtValue();
-  }
-  // The branch-weight reader requires both weights to fit in uint32_t.
-  auto *Weights = getValidBranchWeightMDNode(Br);
-  if (!Weights)
-    return std::nullopt;
-  for (const MDOperand &Op : drop_begin(Weights->operands()))
-    if (mdconst::extract<ConstantInt>(Op)->getValue().getActiveBits() > 32)
-      return std::nullopt;
-  return getLoopEstimatedTripCount(&L);
-}
-
 // Approximate the distribution by the mean source trip count. Each batch
 // takes one inner exit, and a pre-tested outer loop tests once more at exit.
 static void updateBatchProfile(StripMinePlan &Plan, OuterLoopFrame &Frame) {
   auto &Shape = Plan.Shape;
   auto &Inner = *Shape.ExitingBr;
-  auto Trips = getSourceTripEstimate(*Plan.L, Inner);
+  auto Trips = jeandle::getSourceTripEstimate(*Plan.L);
   jeandle::dropSourceTripCount(*Plan.L);
   if (!Trips) {
     Inner.setMetadata(LLVMContext::MD_prof, nullptr);
@@ -1883,9 +1858,8 @@ void applyStripMinePlan(StripMinePlan &Plan) {
   buildOuterLatch(Plan, Ty, Limit, Frame);
   updateBatchProfile(Plan, Frame);
 
-  // Relocate the back-edge poll onto the outer back-edge (cloned, with its
-  // deopt state remapped to the outer recurrences and tagged as the
-  // strip-mined poll that certifies the inner loop's bounded coverage).
+  // Remap deopt state to the outer recurrences and mark the batch poll.
+  // Poll elimination checks the inner bound against the transformed IR.
   relocatePollToOuterLatch(Plan, Frame.OuterIVNext, Frame.OuterReducNext,
                            Frame.OuterBr);
 
@@ -1924,15 +1898,15 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
   auto &LI = AM.getResult<LoopAnalysis>(F);
   if (LI.empty())
     return PreservedAnalyses::all();
-  ReversePostOrderTraversal<const Function *> RPOT(&F);
-  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+  jeandle::SafepointLoopTrees Trees(F, LI, AM, Work);
+  auto Loops = Trees.getLoopsInPreorder();
+  if (Loops.empty())
     return PreservedAnalyses::all();
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
   jeandle::SafepointLoopAnalysis A(LI, DT, SE, Work);
   unsigned CloneBudget = VersioningCloneBudget;
   SmallVector<LoopLimitPlan, 4> Plans;
-  auto Loops = LI.getLoopsInPreorder();
   for (Loop *L : llvm::reverse(Loops)) {
     if (!CloneBudget || !A.checkLoop(*L))
       break;
@@ -1990,13 +1964,13 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
   auto &LI = AM.getResult<LoopAnalysis>(F);
   if (LI.empty())
     return PreservedAnalyses::all();
-  ReversePostOrderTraversal<const Function *> RPOT(&F);
-  if (containsIrreducibleCFG<const BasicBlock *>(RPOT, LI))
+  jeandle::SafepointLoopTrees Trees(F, LI, AM, Work);
+  auto Loops = Trees.getLoopsInPreorder();
+  if (Loops.empty())
     return PreservedAnalyses::all();
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
   bool Changed = false;
-  auto Loops = LI.getLoopsInPreorder();
   if (!Versioning && jeandle::getLoopStripMiningIter() != 1)
     for (Loop *L : Loops) {
       if (!Work.spend() || !Work.checkDepth(*L))
@@ -2029,7 +2003,10 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
     if (Versioning)
       CloneBudget -= Plan->RuntimeGuard->Clone.Cost;
     else {
-      Plan->ExitCoverage = findExitCoverage(*L, Plan->Shape.ExitBB, A);
+      // Exit paths may enter an unrelated irreducible cycle. Keep the
+      // final batch poll unless the whole-function exit walk is valid.
+      if (!Trees.hasIrreducibleCFG())
+        Plan->ExitCoverage = findExitCoverage(*L, Plan->Shape.ExitBB, A);
       A.excludePlannedPolls(*L);
     }
     Plans.push_back(std::move(*Plan));
@@ -2039,7 +2016,8 @@ PreservedAnalyses SafepointStripMining::run(Function &F,
   // when the terminal batch is the only loop, leaving unrelated loops
   // and their coverage proofs untouched.
   CallInst *TerminalReturn = nullptr;
-  if (!Versioning && !LongCounted && Loops.size() == 1 && Plans.size() == 1)
+  if (!Versioning && !LongCounted && !Trees.hasIrreducibleCFG() &&
+      Loops.size() == 1 && Plans.size() == 1)
     TerminalReturn = getTerminalBatchReturn(Plans.front(), SE);
 
   // Versioning maintains DT/LI for cloning. Plain wrapping only uses the

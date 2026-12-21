@@ -22,6 +22,8 @@
 
 #ifdef JEANDLE_HAS_X86
 #include "MCTargetDesc/X86BaseInfo.h"
+#include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/SlotIndexes.h"
 #endif
 
 using namespace llvm;
@@ -42,6 +44,11 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesCFG();
+    // All defs already overwrite the register (undef sub_32bit) and all
+    // uses read the same value at the same slot. With lane tracking off,
+    // narrowing changes neither the def/use ranges nor the slot numbering.
+    AU.addPreserved<SlotIndexesWrapperPass>();
+    AU.addPreserved<LiveIntervalsWrapperPass>();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
 
