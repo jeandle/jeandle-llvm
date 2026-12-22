@@ -2150,9 +2150,16 @@ private:
   // ArrayStoreException instead of folding.
   bool copyElementKindsCompatible(uintptr_t SrcKlass, uintptr_t DestKlass,
                                   bool ElementsAreRefs, const CallBase *CB);
+  // Resolve V to a signed 64-bit constant within the current analysis: chase
+  // the scalar aliases recorded by earlier folds, then fold integer width
+  // casts and binary operators whose operands all resolve. Pure with respect
+  // to the IR and to the effect ledger. Returns nullopt when any operand is
+  // not a constant or the depth cap is reached.
+  std::optional<int64_t> resolveConstInt(Value *V, unsigned Depth = 0);
   // Extract a non-negative-foldable i64 copy operand: chase scalar aliases,
-  // peel one sext/zext wrapper, and require a ConstantInt. Returns nullopt
-  // for non-constant or negative-looking shapes (callers treat them as bail).
+  // peel one sext/zext wrapper, and resolve the remainder as a constant.
+  // Returns nullopt for non-constant or negative-looking shapes (callers
+  // treat them as bail).
   std::optional<int64_t> getCopyConstantI64(Value *V);
   // Create (or reuse from CopyElementLoadCache) the unparented element load
   // for a concrete-source copy fold: a GEP to the source element plus an
@@ -9209,25 +9216,71 @@ bool Analyzer::copyElementKindsCompatible(uintptr_t SrcKlass,
   return false;
 }
 
+std::optional<int64_t> Analyzer::resolveConstInt(Value *V, unsigned Depth) {
+  if (!V || Depth > 8)
+    return std::nullopt;
+  while (Value *Alias = Aliases.getScalarAlias(V))
+    V = Alias;
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return CI->getValue().trySExtValue();
+  if (!V->getType()->isIntegerTy())
+    return std::nullopt;
+  if (auto *Cast = dyn_cast<CastInst>(V)) {
+    // Integer width changes only: the folded value is re-widened from the
+    // source width, so a zext keeps its unsigned semantics.
+    switch (Cast->getOpcode()) {
+    case Instruction::Trunc:
+    case Instruction::ZExt:
+    case Instruction::SExt:
+      break;
+    default:
+      return std::nullopt;
+    }
+    Type *SrcTy = Cast->getOperand(0)->getType();
+    if (!SrcTy->isIntegerTy())
+      return std::nullopt;
+    auto Inner = resolveConstInt(Cast->getOperand(0), Depth + 1);
+    if (!Inner)
+      return std::nullopt;
+    auto *Folded = dyn_cast_or_null<ConstantInt>(ConstantFoldCastOperand(
+        Cast->getOpcode(), ConstantInt::get(SrcTy, *Inner), Cast->getDestTy(),
+        DL));
+    if (!Folded)
+      return std::nullopt;
+    return Folded->getValue().trySExtValue();
+  }
+  if (auto *BinOp = dyn_cast<BinaryOperator>(V)) {
+    auto Left = resolveConstInt(BinOp->getOperand(0), Depth + 1);
+    auto Right = resolveConstInt(BinOp->getOperand(1), Depth + 1);
+    if (!Left || !Right)
+      return std::nullopt;
+    Constant *LF = ConstantInt::get(BinOp->getOperand(0)->getType(), *Left);
+    Constant *RF = ConstantInt::get(BinOp->getOperand(1)->getType(), *Right);
+    auto *Folded = dyn_cast_or_null<ConstantInt>(
+        ConstantFoldBinaryOpOperands(BinOp->getOpcode(), LF, RF, DL));
+    if (!Folded)
+      return std::nullopt;
+    return Folded->getValue().trySExtValue();
+  }
+  return std::nullopt;
+}
+
 std::optional<int64_t> Analyzer::getCopyConstantI64(Value *V) {
   // A folded jeandle.arraylength leaves its result only as a scalar alias;
   // chase the alias chain before inspecting the value itself.
   while (Value *Alias = Aliases.getScalarAlias(V))
     V = Alias;
   // The frontend sign-extends the Java int operands to i64 at the lowering
-  // boundary; peel one extension wrapper to recover the underlying constant
-  // (a zext'd negative int still folds back to its negative i32 constant,
-  // which the caller's sign checks then reject).
+  // boundary; peel one extension wrapper so the result keeps the underlying
+  // int's sign (a zext'd negative int still folds back to its negative i32
+  // constant, which the caller's sign checks then reject). Whatever remains
+  // is resolved within the same round: scalar aliases recorded by earlier
+  // folds and integer arithmetic over them.
   if (auto *Cast = dyn_cast<CastInst>(V))
     if (Cast->getOpcode() == Instruction::SExt ||
         Cast->getOpcode() == Instruction::ZExt)
       V = Cast->getOperand(0);
-  // TODO: Chase scalar aliases after peeling sext/zext so copy operands can
-  // fold to constants within the same PEA round.
-  auto *CI = dyn_cast<ConstantInt>(V);
-  if (!CI)
-    return std::nullopt;
-  return CI->getValue().trySExtValue();
+  return resolveConstInt(V);
 }
 
 bool Analyzer::planVirtualPrimitiveCopy(
