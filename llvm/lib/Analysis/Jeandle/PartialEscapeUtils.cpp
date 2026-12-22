@@ -206,6 +206,11 @@ bool isJeandleGetClass(const CallBase *CB) {
   return isJeandleCallNamed(CB, "jeandle.get_class");
 }
 
+bool isJeandleMemcmp(const CallBase *CB) {
+  return isa<CallInst>(CB) && CB->arg_size() == 3 &&
+         isJeandleCallNamed(CB, "jeandle.memcmp");
+}
+
 bool isJeandleCheckInstanceOf(const CallBase *CB) {
   return getJavaTypeCheckKind(CB) == JavaTypeCheckKind::NonNullObject;
 }

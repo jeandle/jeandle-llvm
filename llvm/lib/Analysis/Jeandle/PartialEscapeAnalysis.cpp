@@ -774,6 +774,7 @@ struct PEAAttemptStatistics {
   uint64_t MaterializedNested = 0;
   uint64_t DeadLoopNests = 0;
   uint64_t CopyFolds = 0;
+  uint64_t MemcmpFolds = 0;
 
   void publish() const {
     JeandlePEAVirtualized += Virtualized;
@@ -2101,6 +2102,22 @@ private:
   Value *readStringCell(jeandle::ObjectID ID, int64_t Offset, unsigned Bits,
                         Instruction *InsertContext = nullptr,
                         bool ValidateOnly = false);
+  // One Bits-wide cell of a virtual primitive array, read for constant
+  // comparison only: C is the cell's constant (the Java default when no
+  // active group covers the offset), V is the SSA value of a group that is
+  // exactly one cell wide. nullopt for undef, partial coverage, or a
+  // non-constant packed group (which would need extraction instructions).
+  struct CompareCell {
+    ConstantInt *C = nullptr;
+    Value *V = nullptr;
+  };
+  std::optional<CompareCell> readCompareCell(jeandle::ObjectID ID,
+                                             int64_t Offset, unsigned Bits);
+  // Fold jeandle.memcmp over two virtual byte or char arrays whose complete
+  // payloads are compared: every cell pair must be provably equal or some
+  // pair provably distinct, otherwise the call survives and the generic
+  // escape path materializes both operands.
+  bool foldMemcmp(CallBase *CB);
   Value *placeStringInstruction(Instruction *I, Instruction *InsertContext);
   // Known non-escaping LLVM intrinsics (assume, lifetime/invariant
   // markers, debug, annotations, branch hints, ...) are no-ops for PEA;
@@ -5783,7 +5800,7 @@ void Analyzer::processInstruction(Instruction *I) {
     // checkcast, clear_oop_in_lock_stack_top, current_thread,
     // decrement_lock_count, g1_pre_barrier_loaded, get_class,
     // get_stack_pointer, idiv, increment_lock_count, instanceof, irem, ldiv,
-    // load_klass, lrem, monitorenter_with_lightweight_lock,
+    // load_klass, lrem, memcmp, monitorenter_with_lightweight_lock,
     // monitorenter_with_monitor_lock, monitorenter_with_thin_lock,
     // monitorexit_with_lightweight_lock, monitorexit_with_monitor_lock,
     // monitorexit_with_thin_lock, new_instance, new_array, post_barrier,
@@ -8213,6 +8230,144 @@ bool Analyzer::foldStringGetChar(CallBase *CB) {
   return true;
 }
 
+std::optional<Analyzer::CompareCell>
+Analyzer::readCompareCell(jeandle::ObjectID ID, int64_t Offset, unsigned Bits) {
+  using namespace jeandle;
+  const VirtualObject &VO = *Result.VirtualObjects[ID];
+  Type *Ty = Type::getIntNTy(F.getContext(), Bits);
+  for (const auto &Field : activeFields(VO, FieldStates[ID], DL)) {
+    auto Overlap = Field.overlaps(Offset, Bits / 8);
+    if (!Overlap)
+      return std::nullopt;
+    if (!*Overlap)
+      continue;
+    if (Field.Offset > Offset ||
+        Field.Offset + Field.ByteSize < Offset + Bits / 8)
+      return std::nullopt;
+    const FieldValue &FV = FieldStates[ID].find(Field.Offset)->second;
+    if (!FV.isScalar())
+      return std::nullopt;
+    Value *V = FV.getScalar();
+    while (Value *Alias = Aliases.getScalarAlias(V))
+      V = Alias;
+    if (isa<UndefValue>(V))
+      return std::nullopt;
+    unsigned GroupBits = Field.ByteSize * 8;
+    Type *GroupTy = Type::getIntNTy(F.getContext(), GroupBits);
+    if (!CastInst::isBitCastable(V->getType(), GroupTy))
+      return std::nullopt;
+    unsigned Shift = DL.isLittleEndian()
+                         ? (Offset - Field.Offset) * 8
+                         : (Field.Offset + Field.ByteSize - Offset) * 8 - Bits;
+    if (auto *C = dyn_cast<Constant>(V)) {
+      Constant *Part =
+          ConstantFoldCastOperand(Instruction::BitCast, C, GroupTy, DL);
+      if (!Part)
+        return std::nullopt;
+      if (Shift)
+        Part = ConstantFoldBinaryOpOperands(
+            Instruction::LShr, Part, ConstantInt::get(GroupTy, Shift), DL);
+      if (GroupBits != Bits)
+        Part = ConstantFoldCastOperand(Instruction::Trunc, Part, Ty, DL);
+      auto *CI = dyn_cast_or_null<ConstantInt>(Part);
+      if (!CI)
+        return std::nullopt;
+      return CompareCell{CI, nullptr};
+    }
+    // A symbolic group is comparable only as a whole cell; extracting a
+    // cell from a wider non-constant group would need placed instructions.
+    if (Shift == 0 && GroupBits == Bits)
+      return CompareCell{nullptr, V};
+    return std::nullopt;
+  }
+  return CompareCell{ConstantInt::get(cast<IntegerType>(Ty), 0), nullptr};
+}
+
+bool Analyzer::foldMemcmp(CallBase *CB) {
+  using namespace jeandle;
+  using namespace jeandle::pea;
+  assert(isJeandleMemcmp(CB) && "caller dispatches on isJeandleMemcmp");
+  if (!CB->getType()->isIntegerTy())
+    return false;
+  // The operands are the arrays' data addresses (a GEP to the element base
+  // over the array oop). Both sides must be eligible virtual arrays of the
+  // same primitive element kind; a virtual side against a concrete one is
+  // left to the generic escape path, which materializes the virtual side.
+  auto LeftRes =
+      resolveVirtualIdentity(CB->getArgOperand(0), CurrentState, Aliases, DL,
+                             VirtualIdentityMode::BaseObject);
+  auto RightRes =
+      resolveVirtualIdentity(CB->getArgOperand(1), CurrentState, Aliases, DL,
+                             VirtualIdentityMode::BaseObject);
+  if (!LeftRes.isDefined() || !RightRes.isDefined())
+    return false;
+  ObjectID Left = LeftRes.getObjectID();
+  ObjectID Right = RightRes.getObjectID();
+  if (!Eligible.lookup(Left) || !Eligible.lookup(Right))
+    return false;
+  const VirtualObject &L = *Result.VirtualObjects[Left];
+  const VirtualObject &R = *Result.VirtualObjects[Right];
+  auto IsComparableArray = [this](const VirtualObject &VO) {
+    if (!VO.isArray() || !VO.ArrayElementType || VO.ArrayIndexScale == 0)
+      return false;
+    unsigned Width = VO.ArrayElementType->getIntegerBitWidth();
+    if (Width != 8 && Width != 16)
+      return false;
+    JBasicType Kind = Width == 8 ? JBasicType::Byte : JBasicType::Char;
+    return VO.ArrayIndexScale == Width / 8 &&
+           VO.ArrayBaseOffset == VMConsts.arrayBaseOffsetFor(Kind);
+  };
+  if (!IsComparableArray(L) || !IsComparableArray(R) ||
+      L.ArrayElementType != R.ArrayElementType)
+    return false;
+  // The whole payload is compared from element 0 with the byte length the
+  // frontend derives from the left length; requiring it to cover exactly
+  // both arrays keeps every read inside virtual state.
+  auto LeftOffset = resolveFieldOffset(CB->getArgOperand(0), DL);
+  auto RightOffset = resolveFieldOffset(CB->getArgOperand(1), DL);
+  auto Bytes = resolveConstInt(CB->getArgOperand(2));
+  int64_t Scale = L.ArrayIndexScale;
+  if (!LeftOffset || *LeftOffset != L.ArrayBaseOffset || !RightOffset ||
+      *RightOffset != R.ArrayBaseOffset || !Bytes || *Bytes < 0 ||
+      *Bytes != static_cast<int64_t>(L.ArrayLength) * Scale ||
+      *Bytes != static_cast<int64_t>(R.ArrayLength) * Scale)
+    return false;
+
+  // Read-only validation: every cell pair must be provably equal, or some
+  // pair provably distinct (which settles the result). Any pair that is
+  // neither keeps the real comparison.
+  bool Equal = true;
+  unsigned Bits = Scale * 8;
+  for (int64_t I = 0; I < L.ArrayLength; ++I) {
+    int64_t Offset = L.ArrayBaseOffset + I * Scale;
+    auto LC = readCompareCell(Left, Offset, Bits);
+    auto RC = readCompareCell(Right, Offset, Bits);
+    if (!LC || !RC)
+      return false;
+    if (LC->C && RC->C) {
+      if (LC->C->getValue() != RC->C->getValue()) {
+        Equal = false;
+        break;
+      }
+      continue;
+    }
+    if (LC->V && RC->V && LC->V == RC->V)
+      continue;
+    return false;
+  }
+
+  // Commit. Both arrays are observed in full so a revived call (its owner
+  // turning ineligible) reads every reaching store of the compared window,
+  // and the non-owner side is kept real for exactly that revival.
+  observeFieldDefinitions(Left, FieldDefinitions);
+  observeFieldDefinitions(Right, FieldDefinitions);
+  if (Left != Right)
+    MemoryFoldVirtualSources.emplace_back(Right, Left);
+  emitReplaceCall(CB, ConstantInt::get(CB->getType(), Equal ? 0 : 1), Left);
+  ++AttemptStats.MemcmpFolds;
+  return true;
+}
+
 bool Analyzer::stringArrayRange(jeandle::ObjectID ID, int64_t Start,
                                 int64_t Count, bool UTF16, bool CharArray) {
   using namespace jeandle;
@@ -9124,6 +9279,8 @@ bool Analyzer::processJavaOp(CallBase *CB) {
   if (jeandle::decodeVectorizedHashCode(*CB))
     return foldVectorizedHashCode(CB);
   using namespace jeandle::pea;
+  if (isJeandleMemcmp(CB))
+    return foldMemcmp(CB);
   if (jeandle::isReplayPublicationBarrier(CB)) {
     auto Owners = jeandle::getReplayPublicationOwners(*CB);
     // Materialize unsupported virtual inputs first. This may recursively
@@ -12809,6 +12966,10 @@ void Analyzer::publishAttemptOutputs() {
                  << " PartiallyEscapes=" << PartialEsc
                  << " AlwaysEscapes=" << AlwaysEsc
                  << " CopyFolds=" << AttemptStats.CopyFolds << "\n";
+    // Reported on its own line: the stats line above is parsed whole by the
+    // jtreg shape harness, which must keep matching unchanged.
+    llvm::errs() << ";; PEA memcmp folds @" << F.getName() << ": "
+                 << AttemptStats.MemcmpFolds << "\n";
   }
 }
 

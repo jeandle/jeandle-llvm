@@ -357,6 +357,9 @@ Value *getJeandleNewArrayLength(const CallBase *CB);
 bool isJeandleArrayLength(const CallBase *CB);
 bool isJeandleLoadKlass(const CallBase *CB);
 bool isJeandleGetClass(const CallBase *CB);
+// jeandle.memcmp(a, b, n): a leaf byte comparison over two Java-heap ranges,
+// emitted by the Arrays.equals lowering for byte[] and char[].
+bool isJeandleMemcmp(const CallBase *CB);
 bool isJeandleCheckInstanceOf(const CallBase *CB);
 bool isJeandleCheckIfValueBased(const CallBase *CB);
 bool isJeandleArrayStoreCheck(const CallBase *CB);
