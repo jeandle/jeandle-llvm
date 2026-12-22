@@ -7735,10 +7735,12 @@ bool Analyzer::foldArrayStoreCheck(CallBase *CB) {
     // Virtual values carry an exact, concrete klass.
     ValueKlass = Result.VirtualObjects[*ValueID]->Klass;
   } else {
-    // Fall back to attribute / metadata sharpening for non-virtual values.
-    // Context-insensitive query: no dominator tree and no context, so the
-    // edge-semantics engine does not run and the oracle is unused.
-    jeandle::JavaType JT = jeandle::getJavaType(Val, nullptr, nullptr, nullptr);
+    // Non-virtual values: static attributes and metadata, plus the types
+    // that dominating checks (checkcast, instanceof, profile guards) prove
+    // for the value on this edge — the same query processCopyCall uses for
+    // a concrete source. The result only feeds the subtype decision below,
+    // so a null value is harmless: null passes the real check too.
+    jeandle::JavaType JT = jeandle::getJavaType(Val, &DT, CB, IsNullEdge);
     ValueKlass = JT.Klass;
   }
 
