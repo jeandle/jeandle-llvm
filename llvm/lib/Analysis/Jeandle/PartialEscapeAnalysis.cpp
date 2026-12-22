@@ -5738,7 +5738,10 @@ void Analyzer::processInstruction(Instruction *I) {
     // (mirroring processBlockPhis' AnyDerived): a Select whose arms carry a
     // non-zero field offset materializes rather than alias-forwarding, since
     // resolveFieldOffset has no Select case and would otherwise lose the
-    // offset.
+    // offset. jeandle.assume_java_type belongs to the same family: it is a
+    // type-asserting wrapper that returns its operand unchanged, so the
+    // alias is forwarded and the wrapper itself is recorded as an identity
+    // ReplaceCall (its operand replaces it once the virtual is committed).
     if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
         isa<AddrSpaceCastInst>(I) || isa<FreezeInst>(I) || isa<SelectInst>(I) ||
         jeandle::pea::isJeandleJavaTypeAssume(I)) {
@@ -5763,29 +5766,22 @@ void Analyzer::processInstruction(Instruction *I) {
       }
       // default: fall through to the ICmp / JavaOp / generic-escape path.
     }
-    // TODO(deferred-virtualizers): deferred virtualization handlers — NOT WIRED
-    // yet:
-    //   - processCopyCall folds the jeandle.copy pseudo call (the pre-PEA
-    //     shape of System.arraycopy / Arrays.copyOf[Range] / reference-array
-    //     clone). llvm.memcpy/memmove/memset shapes would need their own
-    //     handler; the only llvm.memset producer today is
-    //     jeandle.new_instance's lower-phase=1 template, inlined AFTER PEA,
-    //     so neither shape reaches PEA yet.
-    //   - TODO: llvm.reachability_fence — upstream LLVM this fork tracks
-    //     does not define Intrinsic::reachability_fence, and the frontend
-    //     emits no analogue.
-    //   - TODO: ObjectClone / FinalFieldBarrier / EnsureVirtualized — no
+    // Shapes without a handler (none reaches PEA from the frontend today):
+    //   - llvm.memcpy/memmove/memset would need their own handler. The only
+    //     llvm.memset producer is jeandle.new_instance's lower-phase=1
+    //     template, inlined AFTER PEA; System.arraycopy / Arrays.copyOf[Range]
+    //     / reference-array clone reach PEA as jeandle.copy and are folded by
+    //     processCopyCall below.
+    //   - llvm.reachability_fence — upstream LLVM this fork tracks does not
+    //     define Intrinsic::reachability_fence, and the frontend emits no
+    //     analogue.
+    //   - ObjectClone / FinalFieldBarrier / EnsureVirtualized — no
     //     jeandle.clone / final_field_barrier / ensure_virtualized JavaOp
     //     exists in the frontend inventory.
-    //   - get_class: IMPLEMENTED (foldGetClass). The frontend emits
-    //     jeandle.get_class for vmIntrinsic _getClass
-    //     (jeandleIntrinsicLowering.cpp). A virtual receiver of known klass
-    //     folds to a GC-safe load of its java.lang.Class mirror: the
-    //     GetJavaMirror VMCallback maps the klass to a mirror oop id, and the
-    //     transform builds the oop-handle load (createConstOopLoad) recorded
-    //     via ReplaceCallEffect::OopHandleId. When the callback is unavailable
-    //     (offline tests without a callback log) or returns -1, foldGetClass
-    //     bails and this fall-through materializes (sound, conservative).
+    //   - get_class folds in foldGetClass (a virtual receiver of known klass
+    //     becomes a GC-safe load of its java.lang.Class mirror through the
+    //     GetJavaMirror VMCallback); when the callback is unavailable or
+    //     returns -1, this fall-through materializes (sound, conservative).
     //
     // Current frontend JavaOp inventory (regenerate with:
     //   grep -rhoE 'jeandle\.[a-z0-9_]+' \
