@@ -5740,7 +5740,8 @@ void Analyzer::processInstruction(Instruction *I) {
     // resolveFieldOffset has no Select case and would otherwise lose the
     // offset.
     if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
-        isa<AddrSpaceCastInst>(I) || isa<FreezeInst>(I) || isa<SelectInst>(I)) {
+        isa<AddrSpaceCastInst>(I) || isa<FreezeInst>(I) || isa<SelectInst>(I) ||
+        jeandle::pea::isJeandleJavaTypeAssume(I)) {
       propagatePointerAlias(I);
       return;
     }
@@ -5795,10 +5796,10 @@ void Analyzer::processInstruction(Instruction *I) {
     // g1_pre_barrier / g1_post_barrier / g1_satb_enqueue, called from
     // pre_barrier / post_barrier and never emitted as standalone calls) —
     // which are excluded below: array_store_check, arraylength,
-    // card_table_barrier, check_if_value_based, check_inflated,
-    // check_instanceof, check_klass_subtype, check_klass_subtype_slow_path,
-    // checkcast, clear_oop_in_lock_stack_top, current_thread,
-    // decrement_lock_count, g1_pre_barrier_loaded, get_class,
+    // assume_java_type, card_table_barrier, check_if_value_based,
+    // check_inflated, check_instanceof, check_klass_subtype,
+    // check_klass_subtype_slow_path, checkcast, clear_oop_in_lock_stack_top,
+    // current_thread, decrement_lock_count, g1_pre_barrier_loaded, get_class,
     // get_stack_pointer, idiv, increment_lock_count, instanceof, irem, ldiv,
     // load_klass, lrem, memcmp, monitorenter_with_lightweight_lock,
     // monitorenter_with_monitor_lock, monitorenter_with_thin_lock,
@@ -10283,6 +10284,21 @@ void Analyzer::propagatePointerAlias(Instruction *I) {
   }
   Aliases.addVirtualAlias(I, *BaseID,
                           /*IsWholeObject=*/WholeIdentity.isDefined());
+  // A type assume over a virtual object is replaced by its argument: the
+  // wrapper's definition is `ret %oop`, and leaving the call would hand the
+  // eliminated allocation's poison to it. The effect is owned by the object,
+  // so a later materialization drops it and the call survives on the
+  // materialized pointer. No scalar alias is registered: the call is a
+  // pointer, and the virtual alias above already carries the identity.
+  if (jeandle::pea::isJeandleJavaTypeAssume(I)) {
+    auto E = std::make_unique<jeandle::ReplaceCallEffect>();
+    E->Block = I->getParent();
+    E->Target = I;
+    E->Replacement = cast<CallInst>(I)->getArgOperand(0);
+    E->SeqNo = Result.nextSeqNo();
+    E->setMutationOwner(*BaseID);
+    Result.addBlockEffect(std::move(E));
+  }
 }
 
 // True iff U is a "deopt" operand-bundle input of the call currently
