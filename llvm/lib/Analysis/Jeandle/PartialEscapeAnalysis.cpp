@@ -12794,6 +12794,21 @@ void Analyzer::validateFinalDeoptObligations() {
       }
       if (isa<CallBase>(Current))
         continue;
+      // A PHI input arriving over an edge the plan proves dead never flows
+      // at run time, and the dead arm is often where the merged values are
+      // computed (the surviving safepoint's deopt bundle then reaches the
+      // input's defining block only through this PHI). Auditing such an
+      // input would reject a sound plan merely for its dead arm's uses of
+      // NeverEscapes allocations, which the transform drops with the arm.
+      if (auto *PN = dyn_cast<PHINode>(Current)) {
+        for (unsigned I = 0; I < PN->getNumIncomingValues(); ++I) {
+          auto ExitIt = BlockExits.find(PN->getIncomingBlock(I));
+          if (ExitIt != BlockExits.end() && ExitIt->second.IsDead)
+            continue;
+          Worklist.push_back(PN->getIncomingValue(I));
+        }
+        continue;
+      }
       if (auto *U = dyn_cast<User>(Current))
         for (Value *Operand : U->operand_values())
           Worklist.push_back(Operand);
