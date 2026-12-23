@@ -2129,6 +2129,13 @@ private:
   // are non-null by construction; identity comparison). Returns true if
   // folded, false to fall through to materialization.
   bool foldICmpEquality(llvm::ICmpInst *ICmp);
+  // Fold an integer comparison whose sides both resolve to constants within
+  // the current plan: record a generic replacement owned by the object behind
+  // those constants (so it is dropped together with the effect producing them)
+  // and alias the comparison to its result. Returns true when folded.
+  bool foldConstantIntegerICmp(llvm::ICmpInst *ICmp);
+  // The replacement effect the current plan holds for I, or null.
+  const jeandle::Effect *replacingEffectFor(llvm::Instruction *I) const;
   // Fold handlers for the individual jeandle JavaOps on virtual receivers:
   // each folds its op to a constant / alias / elision and returns true, or
   // returns false so the op falls through to materialization of its virtual
@@ -2171,8 +2178,11 @@ private:
   // the scalar aliases recorded by earlier folds, then fold integer width
   // casts and binary operators whose operands all resolve. Pure with respect
   // to the IR and to the effect ledger. Returns nullopt when any operand is
-  // not a constant or the depth cap is reached.
-  std::optional<int64_t> resolveConstInt(Value *V, unsigned Depth = 0);
+  // not a constant or the depth cap is reached. Owners, when given, collects
+  // the mutation owner of every replacement effect the resolution consumes.
+  std::optional<int64_t>
+  resolveConstInt(Value *V, unsigned Depth = 0,
+                  SmallVectorImpl<jeandle::ObjectID> *Owners = nullptr);
   // Extract a non-negative-foldable i64 copy operand: chase scalar aliases,
   // peel one sext/zext wrapper, and resolve the remainder as a constant.
   // Returns nullopt for non-constant or negative-looking shapes (callers
@@ -5728,6 +5738,14 @@ void Analyzer::processInstruction(Instruction *I) {
   // cannot propagate through an arbitrarily long load/cast/copy chain within
   // one analysis. Preserve integer width/poison semantics and invalidate
   // derived folds when a supporting virtual object becomes ineligible.
+  // A comparison over scalars the plan already resolved (a folded arraylength
+  // or string op against a literal) is constant now, not only after the
+  // canonicalization between rounds: replacing it makes a branch on it a
+  // folded terminator, and a select or call fed by it resolves in the same
+  // round.
+  if (auto *ICmp = dyn_cast<ICmpInst>(I))
+    if (foldConstantIntegerICmp(ICmp))
+      return;
   // Other virtual-input consumers (access folding + scalar-replaced inputs).
   if (Aliases.hasVirtualInputs(I)) {
     // Pointer-derivation forwards the virtual alias to the derived pointer so
@@ -7933,6 +7951,57 @@ bool Analyzer::processIntrinsic(IntrinsicInst *II) {
   }
 }
 
+const jeandle::Effect *Analyzer::replacingEffectFor(Instruction *I) const {
+  auto It = Result.BlockEffects.find(I->getParent());
+  if (It == Result.BlockEffects.end())
+    return nullptr;
+  for (const jeandle::Effect &E : It->second)
+    if (E.getTarget() == I && (isa<jeandle::ReplaceLoadEffect>(E) ||
+                               isa<jeandle::ReplaceCallEffect>(E)))
+      return &E;
+  return nullptr;
+}
+
+bool Analyzer::foldConstantIntegerICmp(ICmpInst *ICmp) {
+  Type *Ty = ICmp->getOperand(0)->getType();
+  if (!Ty->isIntegerTy())
+    return false;
+  // The comparison is only as durable as the effects that made its operands
+  // constant: the resolution reports the owner of every effect it consumes,
+  // so a result depending on two different objects cannot be owned by one of
+  // them and is left to the canonicalization between rounds.
+  SmallVector<jeandle::ObjectID, 4> Owners;
+  auto Left = resolveConstInt(ICmp->getOperand(0), 0, &Owners);
+  auto Right = resolveConstInt(ICmp->getOperand(1), 0, &Owners);
+  if (!Left || !Right)
+    return false;
+  llvm::sort(Owners);
+  Owners.erase(std::unique(Owners.begin(), Owners.end()), Owners.end());
+  // Without an owner there is nothing the plan has to own: a comparison of
+  // literal constants is the canonicalizer's, and one that depends on two
+  // objects cannot be dropped by either alone.
+  if (Owners.size() != 1)
+    return false;
+  Constant *LF = ConstantInt::get(Ty, *Left);
+  Constant *RF = ConstantInt::get(ICmp->getOperand(1)->getType(), *Right);
+  auto *Folded = dyn_cast_or_null<ConstantInt>(
+      ConstantFoldCompareInstOperands(ICmp->getPredicate(), LF, RF, DL));
+  if (!Folded)
+    return false;
+  // A generic instruction replacement (the foldICmpEquality shape): a branch
+  // on it becomes a folded terminator whose CFG deadness proof validates
+  // through the effect plan, instead of waiting for InstSimplify.
+  auto E = std::make_unique<jeandle::ReplaceLoadEffect>();
+  E->Block = ICmp->getParent();
+  E->Target = ICmp;
+  E->Replacement = Folded;
+  E->SeqNo = Result.nextSeqNo();
+  E->setMutationOwner(Owners.front());
+  Result.addBlockEffect(std::move(E));
+  Aliases.addScalarAlias(ICmp, Folded);
+  return true;
+}
+
 bool Analyzer::foldICmpEquality(ICmpInst *ICmp) {
   // Equality compare against a virtual pointer folds. Virtual objects are
   // never null (by construction they track an in-flight alloc), so `icmp eq
@@ -8332,28 +8401,37 @@ bool Analyzer::foldMemcmp(CallBase *CB) {
       *Bytes != static_cast<int64_t>(R.ArrayLength) * Scale)
     return false;
 
-  // Read-only validation: every cell pair must be provably equal, or some
-  // pair provably distinct (which settles the result). Any pair that is
-  // neither keeps the real comparison.
-  bool Equal = true;
+  // Read-only validation, cell pair by cell pair. A provably equal pair
+  // (identical constants or the same SSA value) keeps the "equal" verdict
+  // alive; a provably distinct pair (two different constants) settles bcmp's
+  // result as "not equal" whatever the other cells hold, so the scan stops
+  // there. Any other pair — two runtime values, undef, or a cell that cannot
+  // be read without placed instructions — only rules out "equal"; it does not
+  // rule out a distinct pair further on.
+  bool AllEqual = true;
+  bool Distinct = false;
   unsigned Bits = Scale * 8;
   for (int64_t I = 0; I < L.ArrayLength; ++I) {
     int64_t Offset = L.ArrayBaseOffset + I * Scale;
     auto LC = readCompareCell(Left, Offset, Bits);
     auto RC = readCompareCell(Right, Offset, Bits);
-    if (!LC || !RC)
-      return false;
+    if (!LC || !RC) {
+      AllEqual = false;
+      continue;
+    }
     if (LC->C && RC->C) {
       if (LC->C->getValue() != RC->C->getValue()) {
-        Equal = false;
+        Distinct = true;
         break;
       }
       continue;
     }
     if (LC->V && RC->V && LC->V == RC->V)
       continue;
-    return false;
+    AllEqual = false;
   }
+  if (!AllEqual && !Distinct)
+    return false;
 
   // Commit. Both arrays are observed in full so a revived call (its owner
   // turning ineligible) reads every reaching store of the compared window,
@@ -8362,7 +8440,7 @@ bool Analyzer::foldMemcmp(CallBase *CB) {
   observeFieldDefinitions(Right, FieldDefinitions);
   if (Left != Right)
     MemoryFoldVirtualSources.emplace_back(Right, Left);
-  emitReplaceCall(CB, ConstantInt::get(CB->getType(), Equal ? 0 : 1), Left);
+  emitReplaceCall(CB, ConstantInt::get(CB->getType(), Distinct ? 1 : 0), Left);
   ++AttemptStats.MemcmpFolds;
   return true;
 }
@@ -8408,12 +8486,7 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
   if (!Op || CB->hasOperandBundles())
     return false;
   auto A = [&](unsigned I) { return CB->getArgOperand(I); };
-  auto N = [&](unsigned I) {
-    Value *V = A(I);
-    while (Value *Alias = Aliases.getScalarAlias(V))
-      V = Alias;
-    return stringConstantInt(V);
-  };
+  auto N = [&](unsigned I) { return resolveConstInt(A(I)); };
   auto Left = resolveStringArray(A(0));
   bool Eq = Op->Kind == StringIntrinsicKind::Equals;
   bool Char = Op->Kind == StringIntrinsicKind::IndexOfChar;
@@ -8465,16 +8538,29 @@ bool Analyzer::foldStringIntrinsic(CallBase *CB) {
     int64_t Count = std::min(LC, RC);
     if (*Left == *Right && LU == RU)
       return Finish(Eq ? 1 : LC - RC, *Left);
-    if (Count > StringScalarLimit)
-      return false;
+    // The compared window is already bounded by the virtualizable array
+    // length (stringArrayRange), which is the only budget jeandle.memcmp
+    // applies to the same decision. Equality has no first-difference rule:
+    // a provably distinct pair settles "not equal" wherever it occurs, so an
+    // undecided pair (two runtime values, undef) only rules out the "equal"
+    // verdict and the scan goes on. An ordering comparison returns at the
+    // first difference, so an undecided pair there hides the sign of every
+    // later pair and the call must stay.
+    bool AllEqual = true;
     for (int64_t I = 0; I < Count; ++I) {
       auto D = Difference(readStringElement(*Left, I, LU),
                           readStringElement(*Right, I, RU));
-      if (!D)
-        return false;
+      if (!D) {
+        if (!Eq)
+          return false;
+        AllEqual = false;
+        continue;
+      }
       if (*D)
         return Finish(Eq ? 0 : *D, *Left);
     }
+    if (!AllEqual)
+      return false;
     return Finish(Eq ? 1 : LC - RC, *Left);
   }
   if (Char) {
@@ -8535,18 +8621,16 @@ bool Analyzer::foldArrayConversion(CallBase *CB,
                                    bool PrefixResult) {
   using namespace jeandle;
   using namespace jeandle::pea;
-  auto N = [&](unsigned I) {
-    Value *V = CB->getArgOperand(I);
-    while (Value *Alias = Aliases.getScalarAlias(V))
-      V = Alias;
-    return stringConstantInt(V);
-  };
-  // Encoding consumes virtual fields without introducing per-character CFG.
-  // Its work is bounded by the existing virtual-array limit; the separate
-  // String and control-flow expansion limits remain unchanged.
-  unsigned Limit =
-      PrefixResult ? getMaximumEscapeAnalysisArrayLength() : StringScalarLimit;
-  if (!N(1) || !N(3) || !N(4) || *N(4) > Limit ||
+  auto N = [&](unsigned I) { return resolveConstInt(CB->getArgOperand(I)); };
+  // Encoding consumes virtual fields without introducing per-character CFG,
+  // so its work is bounded by the virtual-array limit — the budget
+  // jeandle.copy applies to the same window. A virtual source must present a
+  // constant character in every cell (a constant byte pair for UTF-16); a
+  // concrete source is admitted past CharacterScalarLimit only when it is a
+  // non-escaping local array whose stores can feed the cells. The
+  // search-style intrinsics keep their separate String limits.
+  if (!N(1) || !N(3) || !N(4) ||
+      *N(4) > static_cast<int64_t>(getMaximumEscapeAnalysisArrayLength()) ||
       (Left && !stringArrayRange(*Left, *N(1), *N(4), SrcUTF16, SrcChar)) ||
       !stringArrayRange(Right, *N(3), *N(4), DstUTF16, DstChar) ||
       Left == Right)
@@ -8853,12 +8937,7 @@ bool Analyzer::foldCharacterIntrinsic(CallBase *CB) {
   }
   if (!Left)
     return false;
-  auto N = [&](unsigned I) {
-    Value *V = CB->getArgOperand(I);
-    while (Value *Alias = Aliases.getScalarAlias(V))
-      V = Alias;
-    return stringConstantInt(V);
-  };
+  auto N = [&](unsigned I) { return resolveConstInt(CB->getArgOperand(I)); };
   auto Offset = N(1);
   auto Count = N(2);
   if (!Offset || !Count || *Count > CharacterScalarLimit ||
@@ -8893,10 +8972,7 @@ bool Analyzer::foldVectorizedHashCode(CallBase *CB) {
   if (!ID)
     return false;
   auto N = [&](unsigned I) -> std::optional<int64_t> {
-    Value *V = CB->getArgOperand(I);
-    while (Value *Alias = Aliases.getScalarAlias(V))
-      V = Alias;
-    return stringConstantInt(V);
+    return resolveConstInt(CB->getArgOperand(I));
   };
   auto Length = N(2);
   Value *Initial = CB->getArgOperand(3);
@@ -9372,11 +9448,22 @@ bool Analyzer::copyElementKindsCompatible(uintptr_t SrcKlass,
   return false;
 }
 
-std::optional<int64_t> Analyzer::resolveConstInt(Value *V, unsigned Depth) {
+std::optional<int64_t>
+Analyzer::resolveConstInt(Value *V, unsigned Depth,
+                          SmallVectorImpl<jeandle::ObjectID> *Owners) {
   if (!V || Depth > 8)
     return std::nullopt;
-  while (Value *Alias = Aliases.getScalarAlias(V))
+  while (true) {
+    if (Owners)
+      if (auto *I = dyn_cast<Instruction>(V))
+        if (const jeandle::Effect *E = replacingEffectFor(I))
+          if (E->hasMutationOwner())
+            Owners->push_back(E->getMutationOwner());
+    Value *Alias = Aliases.getScalarAlias(V);
+    if (!Alias)
+      break;
     V = Alias;
+  }
   if (auto *CI = dyn_cast<ConstantInt>(V))
     return CI->getValue().trySExtValue();
   if (!V->getType()->isIntegerTy())
@@ -9395,7 +9482,7 @@ std::optional<int64_t> Analyzer::resolveConstInt(Value *V, unsigned Depth) {
     Type *SrcTy = Cast->getOperand(0)->getType();
     if (!SrcTy->isIntegerTy())
       return std::nullopt;
-    auto Inner = resolveConstInt(Cast->getOperand(0), Depth + 1);
+    auto Inner = resolveConstInt(Cast->getOperand(0), Depth + 1, Owners);
     if (!Inner)
       return std::nullopt;
     auto *Folded = dyn_cast_or_null<ConstantInt>(ConstantFoldCastOperand(
@@ -9406,8 +9493,8 @@ std::optional<int64_t> Analyzer::resolveConstInt(Value *V, unsigned Depth) {
     return Folded->getValue().trySExtValue();
   }
   if (auto *BinOp = dyn_cast<BinaryOperator>(V)) {
-    auto Left = resolveConstInt(BinOp->getOperand(0), Depth + 1);
-    auto Right = resolveConstInt(BinOp->getOperand(1), Depth + 1);
+    auto Left = resolveConstInt(BinOp->getOperand(0), Depth + 1, Owners);
+    auto Right = resolveConstInt(BinOp->getOperand(1), Depth + 1, Owners);
     if (!Left || !Right)
       return std::nullopt;
     Constant *LF = ConstantInt::get(BinOp->getOperand(0)->getType(), *Left);
@@ -9417,6 +9504,33 @@ std::optional<int64_t> Analyzer::resolveConstInt(Value *V, unsigned Depth) {
     if (!Folded)
       return std::nullopt;
     return Folded->getValue().trySExtValue();
+  }
+  if (auto *ICmp = dyn_cast<ICmpInst>(V)) {
+    // An integer comparison of two resolved sides: the inlined
+    // StringLatin1.equals compares two folded jeandle.arraylength results
+    // before guarding its call with a select.
+    auto Left = resolveConstInt(ICmp->getOperand(0), Depth + 1, Owners);
+    auto Right = resolveConstInt(ICmp->getOperand(1), Depth + 1, Owners);
+    if (!Left || !Right)
+      return std::nullopt;
+    Constant *LF = ConstantInt::get(ICmp->getOperand(0)->getType(), *Left);
+    Constant *RF = ConstantInt::get(ICmp->getOperand(1)->getType(), *Right);
+    auto *Folded = dyn_cast_or_null<ConstantInt>(
+        ConstantFoldCompareInstOperands(ICmp->getPredicate(), LF, RF, DL));
+    if (!Folded)
+      return std::nullopt;
+    return Folded->getValue().trySExtValue();
+  }
+  if (auto *Sel = dyn_cast<SelectInst>(V)) {
+    // A select whose condition resolves picks that arm. An unresolved
+    // condition keeps the value unresolved even when both arms agree: the
+    // select would still propagate a poison condition.
+    auto Cond = resolveConstInt(Sel->getCondition(), Depth + 1, Owners);
+    if (!Cond)
+      return std::nullopt;
+    return resolveConstInt(*Cond != 0 ? Sel->getTrueValue()
+                                      : Sel->getFalseValue(),
+                           Depth + 1, Owners);
   }
   return std::nullopt;
 }
@@ -10282,8 +10396,10 @@ void Analyzer::propagatePointerAlias(Instruction *I) {
                           /*IsWholeObject=*/WholeIdentity.isDefined());
   // A type assume over a virtual object is replaced by its argument: the
   // wrapper's definition is `ret %oop`, and leaving the call would hand the
-  // eliminated allocation's poison to it. The effect is owned by the object,
-  // so a later materialization drops it and the call survives on the
+  // eliminated allocation's poison to it. The effect is owned by the object.
+  // It survives a later materialization — the argument is then the real
+  // allocation and the identity rewrite stays exact — and is dropped only if
+  // the owner turns ineligible, in which case the call stays on the
   // materialized pointer. No scalar alias is registered: the call is a
   // pointer, and the virtual alias above already carries the identity.
   if (jeandle::pea::isJeandleJavaTypeAssume(I)) {
