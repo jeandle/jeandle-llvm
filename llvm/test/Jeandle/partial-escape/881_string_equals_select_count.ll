@@ -1,11 +1,15 @@
-; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg" -jeandle-vm-callback-log=%S/Inputs/881_string_equals_select_count.cblog %s | FileCheck %s
+; RUN: opt -S -jeandle-pea-iterations=1 -jeandle-trace-pea -jeandle-dump-pea-stats -passes="require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg" -jeandle-vm-callback-log=%S/Inputs/881_string_equals_select_count.cblog %s 2>&1 | FileCheck %s --check-prefixes=TRACE,CHECK
 
 ; The inlined StringLatin1.equals guards its call with the length check as a
 ; select: the count operand is `select (arraylength(a) == arraylength(b)),
 ; arraylength(a), 0`. Both jeandle.arraylength calls fold to the allocation
 ; length within the same round, so the comparison and the select resolve to a
 ; constant and jeandle.string_equals folds over the two virtual byte[4]
-; payloads without waiting for a later canonicalization round.
+; payloads without waiting for a later canonicalization round. The single
+; round rules out that later round. The length comparison itself depends on
+; two different owners, so PEA must not replace it: only the two arraylength
+; calls and the comparison call are replaced, and the icmp and select are
+; left for the canonicalization after the round.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare i32 @jeandle.arraylength(ptr addrspace(1))
@@ -44,6 +48,10 @@ u:
   resume i64 %lp
 }
 
+; TRACE: PEA: ReplaceCall function=@test [VO=1] {{.*}}jeandle.arraylength
+; TRACE-NOT: PEA: ReplaceLoad function=@test {{.*}}icmp eq i32
+; TRACE: PEA: ReplaceCall function=@test {{.*}}jeandle.string_equals
+; TRACE: PEA stats @test: NeverEscapes=2 PartiallyEscapes=0 AlwaysEscapes=0
 ; CHECK-LABEL: define i32 @test
 ; CHECK-NOT: jeandle.new_array
 ; CHECK-NOT: call i32 @jeandle.string_equals

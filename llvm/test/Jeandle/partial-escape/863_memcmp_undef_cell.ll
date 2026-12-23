@@ -1,8 +1,9 @@
-; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg" -jeandle-vm-callback-log=%S/Inputs/863_memcmp_undef_cell.cblog %s | FileCheck %s
+; RUN: opt -S -jeandle-trace-pea -jeandle-dump-pea-stats -passes="require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg" -jeandle-vm-callback-log=%S/Inputs/863_memcmp_undef_cell.cblog %s 2>&1 | FileCheck %s --check-prefixes=TRACE,CHECK
 
 ; One cell of the right virtual array is undef: no equality or difference
 ; can be proven, so both arrays materialize and the real jeandle.memcmp
-; survives (never folded from an undef cell).
+; survives (never folded from an undef cell). The stats pin that PEA
+; analyzed both allocations and classified them as partially escaping.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare i32 @jeandle.arraylength(ptr addrspace(1))
@@ -38,6 +39,8 @@ u:
   resume i64 %lp
 }
 
+; TRACE: PEA stats @test: NeverEscapes=0 PartiallyEscapes=2 AlwaysEscapes=0
+; TRACE: PEA memcmp folds @test: 0
 ; CHECK-LABEL: define i1 @test
 ; CHECK: jeandle.new_array
 ; CHECK: call hotspotcc i32 @jeandle.memcmp

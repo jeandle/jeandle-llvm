@@ -1,8 +1,10 @@
-; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg" -jeandle-vm-callback-log=%S/Inputs/862_memcmp_virtual_concrete.cblog %s | FileCheck %s
+; RUN: opt -S -jeandle-trace-pea -jeandle-dump-pea-stats -passes="require<partial-escape-analysis>,partial-escape-transform,instcombine,simplifycfg" -jeandle-vm-callback-log=%S/Inputs/862_memcmp_virtual_concrete.cblog %s 2>&1 | FileCheck %s --check-prefixes=TRACE,CHECK
 
 ; The left array is virtual, the right array is a concrete parameter: PEA
 ; cannot prove the comparison, so the virtual side materializes at the call
-; and the real jeandle.memcmp survives with a real pointer (no poison).
+; and the real jeandle.memcmp survives with a real pointer (no poison). The
+; stats pin that PEA analyzed the allocation and classified it as partially
+; escaping instead of folding the comparison.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare i32 @jeandle.arraylength(ptr addrspace(1))
@@ -28,6 +30,8 @@ u:
   resume i64 %lp
 }
 
+; TRACE: PEA stats @test: NeverEscapes=0 PartiallyEscapes=1 AlwaysEscapes=0
+; TRACE: PEA memcmp folds @test: 0
 ; CHECK-LABEL: define i1 @test
 ; CHECK: jeandle.new_array
 ; CHECK: call hotspotcc i32 @jeandle.memcmp

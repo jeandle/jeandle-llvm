@@ -1,9 +1,11 @@
-; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/866_arraystorecheck_guard_mismatch.cblog %s | FileCheck %s
+; RUN: opt -S -jeandle-trace-pea -jeandle-dump-pea-stats -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/866_arraystorecheck_guard_mismatch.cblog %s 2>&1 | FileCheck %s --check-prefixes=TRACE,CHECK
 
 ; A value statically typed 6666 (Double) passes a jeandle.check_instanceof
 ; guard for its own klass before an aastore into a virtual Number[] (element
 ; klass 4444). 6666 is not a Number, so the store check must survive and
-; the array materializes at it (a failed guard never elides the check).
+; the array materializes at it (a failed guard never elides the check). The
+; stats pin that PEA analyzed the allocation and classified it as partially
+; escaping instead of eliding the check.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare hotspotcc i1 @jeandle.check_instanceof(ptr, ptr addrspace(1))
@@ -29,6 +31,7 @@ u:
   resume i64 %lp
 }
 
+; TRACE: PEA stats @test: NeverEscapes=0 PartiallyEscapes=1 AlwaysEscapes=0
 ; CHECK-LABEL: define i1 @test
 ; CHECK: jeandle.new_array
 ; CHECK: call hotspotcc i1 @jeandle.array_store_check

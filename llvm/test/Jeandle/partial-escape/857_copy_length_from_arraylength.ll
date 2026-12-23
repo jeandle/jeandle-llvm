@@ -1,9 +1,11 @@
-; RUN: opt -S -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/857_copy_length_from_arraylength.cblog %s | FileCheck %s
+; RUN: opt -S -jeandle-pea-iterations=1 -passes="require<partial-escape-analysis>,partial-escape-transform" -jeandle-vm-callback-log=%S/Inputs/857_copy_length_from_arraylength.cblog %s | FileCheck %s
 
 ; Both ends of an arraycopy are virtual byte[4]. The length operand is the
 ; source's jeandle.arraylength result widened to i64; PEA folds arraylength
 ; to the allocation's constant length in the same block, and the copy must
 ; consume that scalar alias without waiting for a later canonicalization.
+; The single PEA round rules out a later round: the copy folds in the round
+; that resolved its length.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_array(ptr, i32, i32, i32, i32, i1, i1)
 declare i32 @jeandle.arraylength(ptr addrspace(1))
