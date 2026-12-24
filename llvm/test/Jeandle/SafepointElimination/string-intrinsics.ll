@@ -1,7 +1,7 @@
 ; RUN: opt -passes='safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -S %s | FileCheck %s
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-strip-mining,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -jeandle-loop-strip-mining-iter=32 -verify-each -S %s | FileCheck %s
 
-; RUN: opt -passes='safepoint-poll-normalization,simplifycfg,safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -verify-each -S %s | FileCheck %s --check-prefix=CLONE
+; RUN: opt -passes='simplifycfg,safepoint-poll-elimination' -jeandle-loop-strip-mining-iter=0 -verify-each -S %s | FileCheck %s --check-prefix=CLONE
 
 ; Leaf string calls follow the same rules as any other non-polling call.
 declare hotspotcc void @jeandle.safepoint_poll()
