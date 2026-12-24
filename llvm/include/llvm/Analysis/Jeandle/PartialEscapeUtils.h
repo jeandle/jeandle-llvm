@@ -357,6 +357,13 @@ Value *getJeandleNewArrayLength(const CallBase *CB);
 bool isJeandleArrayLength(const CallBase *CB);
 bool isJeandleLoadKlass(const CallBase *CB);
 bool isJeandleGetClass(const CallBase *CB);
+// jeandle.memcmp(a, b, n): a leaf byte comparison over two Java-heap ranges,
+// emitted by the Arrays.equals lowering for byte[] and char[].
+bool isJeandleMemcmp(const CallBase *CB);
+// jeandle.assume_java_type(oop): an identity wrapper whose body is `ret %oop`
+// and whose return attribute only narrows the static type. Matched on the
+// exact call shape the type-recovery passes emit.
+bool isJeandleJavaTypeAssume(const Value *V);
 bool isJeandleCheckInstanceOf(const CallBase *CB);
 bool isJeandleCheckIfValueBased(const CallBase *CB);
 bool isJeandleArrayStoreCheck(const CallBase *CB);
