@@ -1,0 +1,63 @@
+# Root: Helper.log() is declined every round; Holder.run is inlined from the
+# root scope (-1, bci 25).
+IsOkToInline -1 20 104 = false
+IsOkToInline -1 25 101 = true
+GetInlineCalleeIR 101 = true
+RecordInlineResult -1 25 101 0 = true
+
+# First devirtualization: both interface receivers are field loads typed as
+# the declared interfaces (550 / 560), so nothing resolves yet.
+GetCHAOptInfo 101 102 550 550 false 3 -1 = (0, 0, 0, "")
+GetProfileDevirtualizationInfo 101 102 550 5 3 = ((0, 0, 0, ""), 0, 0, 0, (0, 0, 0, ""))
+GetCHAOptInfo 105 106 560 560 false 3 -1 = (0, 0, 0, "")
+GetProfileDevirtualizationInfo 105 106 560 5 3 = ((0, 0, 0, ""), 0, 0, 0, (0, 0, 0, ""))
+
+# PEA refinement: Holder (500), Add (600) and Inner (700) are all
+# virtualizable classes.
+RequiresStrictLockOrder = 0
+HasFinalizer 500 = false
+CanVirtualize 500 = true
+IsBoxed 500 = 9
+HasFinalizer 600 = false
+CanVirtualize 600 = true
+IsBoxed 600 = 9
+HasFinalizer 700 = false
+CanVirtualize 700 = true
+IsBoxed 700 = 9
+IsInterface 500 = false
+GetSecondarySupers 500 = []
+IsInterface 550 = true
+GetSecondarySupers 550 = []
+IsInterface 560 = true
+GetSecondarySupers 560 = []
+IsInterface 600 = false
+GetSecondarySupers 600 = []
+IsInterface 700 = false
+GetSecondarySupers 700 = []
+IsObjectKlass 700 = false
+IsSubtype 700 700 = true
+IsSubtype 700 550 = true
+IsObjectKlass 600 = false
+IsSubtype 600 600 = true
+IsSubtype 600 560 = true
+
+# Round 1 virtualizes the Holder: Op.apply's receiver becomes the exact Inner
+# allocation. TargetInfo 4 = instance method, non-accessor, deopt reason 1.
+GetCHAOptInfo 101 102 550 700 true 3 -1 = (700, 105, 4, "Inner_apply")
+UpdateCallSite 1 2 false 105 = true
+
+# Inline Inner.apply from the Holder.run inline scope (scope 0, bci 5).
+IsOkToInline 0 5 105 = true
+GetInlineCalleeIR 105 = true
+RecordInlineResult 0 5 105 0 = true
+
+# Round 2 virtualizes the Inner: Op2.apply's receiver becomes the exact Add
+# allocation.
+GetCHAOptInfo 105 106 560 600 true 3 -1 = (600, 103, 4, "Add_apply")
+UpdateCallSite 2 2 false 103 = true
+
+# Inline Add.apply from the Inner.apply inline scope (scope 1, bci 5).
+IsOkToInline 1 5 103 = true
+GetInlineCalleeIR 103 = true
+RecordInlineResult 1 5 103 0 = true
+RecordInliningComplete = true

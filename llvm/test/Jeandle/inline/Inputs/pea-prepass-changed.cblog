@@ -1,0 +1,10 @@
+# The VM declines the only inline request; no callee IR is ever requested.
+IsOkToInline -1 14 101 = false
+
+# PEA refinement round: the Holder escapes at once, so the transform is idle.
+RequiresStrictLockOrder = 0
+HasFinalizer 500 = false
+CanVirtualize 500 = true
+IsBoxed 500 = 9
+
+RecordInliningComplete = true

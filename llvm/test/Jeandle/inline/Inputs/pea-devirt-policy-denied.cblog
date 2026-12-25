@@ -1,0 +1,16 @@
+# The VM declines every inline request of the pea-devirt.ll root, as an
+# accessor-only inline policy would for Holder.run. No callee IR is ever
+# requested, so no inline callee replay module is needed.
+IsOkToInline -1 9 104 = false
+IsOkToInline -1 14 101 = false
+
+# PEA refinement round: the Holder is virtual until the call publishes it.
+RequiresStrictLockOrder = 0
+HasFinalizer 500 = false
+CanVirtualize 500 = true
+IsBoxed 500 = 9
+HasFinalizer 600 = false
+CanVirtualize 600 = true
+IsBoxed 600 = 9
+
+RecordInliningComplete = true

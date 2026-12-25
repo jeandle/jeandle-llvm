@@ -232,10 +232,13 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   PM.addPass(createModuleToFunctionPassAdaptor(RecoverTypeInfo()));
   PM.addPass(createModuleToFunctionPassAdaptor(CHADevirtualization()));
   PM.addPass(createModuleToFunctionPassAdaptor(ProfileDevirtualization()));
-  // JeandleInlineDriver owns the inline-specific loop. Devirtualization
-  // refinement between inline rounds should be wired inside the driver so
-  // inline-scope state can be preserved across IR rewrites. Stub compilation
-  // never inlines.
+  // JeandleInlineDriver owns the inline fixpoint: inline rounds alternate
+  // with devirtualization, and whenever both are idle the driver runs a
+  // single-round light PEA refinement of the root so an exact receiver type
+  // exposed by a folded field load can devirtualize another call site. The
+  // loop, its devirtualization steps and the refinement step live inside the
+  // driver so inline-scope state is preserved across IR rewrites. Stub
+  // compilation never inlines.
   if (Mode == PipelineMode::MethodCompilation) {
     switch (JeandleInlinePolicy) {
     case InlinePolicy::Off:
@@ -391,27 +394,42 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     // `-jeandle-pea-iterations=N` (default 2).
     //
     // Pipeline position decision.
-    //   Jeandle runs PEA at exactly ONE position. JavaOperationLower(0) is
-    //   hoisted above the inline driver (so phase-0 helpers like
-    //   instanceof/idiv are inlined before inlining runs); PEA runs after the
-    //   driver and the pre-PEA cleanup, before InstSimplify,
-    //   TypeCheckElimination, and the standard O2 pipeline. Ops that PEA can
-    //   fold — allocations, monitors, and helpers whose expanded body would
-    //   expose a raw header/klass load that kills virtualization
-    //   (load_klass / arraylength / array_store_check / check_if_value_based)
-    //   — carry `"lower-phase"="1"` and are left untouched by
-    //   JavaOperationLower(0) (phase-0 only) and by every pass downstream of
-    //   PEA, surviving until JavaOperationLower(1) below. addrspace(1)
-    //   survives until RewriteStatepointsForGC rewrites it to gc-managed
-    //   pointers.
+    //   Jeandle runs PEA at TWO positions. JavaOperationLower(0) is hoisted
+    //   above the inline driver (so phase-0 helpers like instanceof/idiv are
+    //   inlined before inlining runs).
+    //     1. Inside the inline driver (JeandleInlineDriver): a single-round
+    //        light refinement of the root at every idle point of the
+    //        inline/devirtualization loop, after a light cleanup (ADCE,
+    //        SimplifyCFG, LoopSimplify, CorrelatedValuePropagation,
+    //        InstCombine). Its purpose is devirtualization and inlining
+    //        feedback: a folded field load exposes the exact type of a
+    //        receiver, which lets CHA tag a call site that the next inline
+    //        round inlines. It is budgeted by `-jeandle-inline-pea-rounds=N`
+    //        (default 2 productive rounds, 0 disables it) and runs without
+    //        the loop transforms below, so nested merges that need a second
+    //        round are left to the full PEA.
+    //     2. After the driver and the pre-PEA cleanup above, before
+    //        InstSimplify, TypeCheckElimination, and the standard O2
+    //        pipeline: the full PartialEscapeIterative, preceded by the loop
+    //        transforms (full unroll, unswitch, GVN) that expose
+    //        straight-line allocations to it.
+    //   Ops that PEA can fold — allocations, monitors, and helpers whose
+    //   expanded body would expose a raw header/klass load that kills
+    //   virtualization (load_klass / arraylength / array_store_check /
+    //   check_if_value_based) — carry `"lower-phase"="1"` and are left
+    //   untouched by JavaOperationLower(0) (phase-0 only) and by every pass
+    //   downstream of PEA, surviving until JavaOperationLower(1) below.
+    //   addrspace(1) survives until RewriteStatepointsForGC rewrites it to
+    //   gc-managed pointers.
     //
-    //   Considered and rejected: a second `PartialEscapeIterative` after the
+    //   Considered and rejected: a third `PartialEscapeIterative` after the
     //   O2 pipeline. The named intrinsics and addrspace(1) survive through
     //   O2 + GC barriers, so it would be technically feasible. However:
-    //     - Phase-0 helpers (instanceof / div/rem) do not allocate or escape;
-    //       inlining them via JavaOperationLower(0) cannot expose new
-    //       allocation-virtualization opportunities for a second PEA round to
-    //       capture.
+    //     - O2's stock passes create no allocations, so every allocation
+    //       visible after O2 was already visible to the post-driver PEA. The
+    //       driver's refinement step runs before the post-driver PEA and
+    //       feeds it, so nothing the inline rounds expose is left for a
+    //       third pass to pick up.
     //     - O2's stock passes (InstCombine, SimplifyCFG, GVN, SROA, LICM,
     //       loop unroll) cannot SROA or fold addrspace(1) loads — they have
     //       no Java semantic model for the heap — so they neither destroy
@@ -422,7 +440,7 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
     PM.addPass(createModuleToFunctionPassAdaptor(PartialEscapeIterative()));
   }
   // Post-inline type recovery + TCE — unconditional. Runs for both PEA-on
-  // (cleans up PEA's materializations) and PEA-off (the default config) so
+  // (cleans up PEA's materializations) and PEA-off configurations so
   // RecoverTypeInfo re-attaches !java-klass metadata stripped by the inline
   // driver's load CSE (EarlyCSE/InstCombine) before each TypeCheckElimination
   // round and TCE sees the recovered declared field types.
