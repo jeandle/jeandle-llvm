@@ -45,8 +45,10 @@
 
 #include "llvm/Transforms/Jeandle/JavaOpLengthFolding.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/Jeandle/PartialEscapeUtils.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -60,10 +62,15 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include <utility>
 
 #define DEBUG_TYPE "jeandle-java-op-length-folding"
 
 using namespace llvm;
+
+STATISTIC(NumResolveNodesExpanded,
+          "Number of array length merge nodes expanded");
+STATISTIC(NumResolveCacheHits, "Number of array length cache hits");
 
 namespace {
 
@@ -80,16 +87,25 @@ struct ResolveResult {
   Value *Length; // valid only when Kind == Resolved
 };
 
+struct ResolveStep {
+  ResolveResult Result;
+  bool Cacheable;
+};
+
+using ResolveCache =
+    SmallDenseMap<std::pair<Value *, unsigned>, ResolveResult, 16>;
+
 // Bound on the recursion depth over PHI/select chains. Pathological merge
 // diamonds give up conservatively instead of burning compile time.
 static constexpr unsigned MaxResolveDepth = 16;
 
-static ResolveResult resolveArrayLength(Value *V, const DataLayout &DL,
-                                        unsigned Depth,
-                                        SmallPtrSetImpl<Value *> &Active,
-                                        SmallPtrSetImpl<Value *> &Allocations) {
+static ResolveStep resolveArrayLength(Value *V, const DataLayout &DL,
+                                      unsigned Depth,
+                                      SmallPtrSetImpl<Value *> &Active,
+                                      SmallPtrSetImpl<Value *> &Allocations,
+                                      ResolveCache &Cache) {
   if (Depth > MaxResolveDepth)
-    return {ResolveKind::Conflict, nullptr};
+    return {{ResolveKind::Conflict, nullptr}, false};
 
   // Peel identity-preserving wrappers (bitcast, addrspacecast within
   // addrspace(1), freeze) and constant-offset GEPs — the same helper PEA
@@ -101,41 +117,53 @@ static ResolveResult resolveArrayLength(Value *V, const DataLayout &DL,
   Value *Root =
       jeandle::pea::stripPointerCastsAndOffsets(V, DL, &Offset, &NonConstant);
   if (NonConstant || Offset != 0 || !Root)
-    return {ResolveKind::Conflict, nullptr};
+    return {{ResolveKind::Conflict, nullptr}, true};
 
   if (auto *CB = dyn_cast<CallBase>(Root)) {
     if (Value *Length = jeandle::pea::getJeandleNewArrayLength(CB)) {
       Allocations.insert(CB);
-      return {ResolveKind::Resolved, Length};
+      return {{ResolveKind::Resolved, Length}, true};
     }
-    return {ResolveKind::Conflict, nullptr};
+    return {{ResolveKind::Conflict, nullptr}, true};
   }
 
   // PHI and select merge several candidate arrays. All non-cycle incomings
   // must resolve to the SAME length Value (pointer equality; constants are
   // context-uniqued, so equal constants compare equal).
+  if (!isa<PHINode, SelectInst>(Root))
+    return {{ResolveKind::Conflict, nullptr}, true};
+
+  if (!Active.insert(Root).second)
+    return {{ResolveKind::NoInfo, nullptr}, false}; // cycle back-edge
+  const auto Key = std::make_pair(Root, Depth);
+  if (auto It = Cache.find(Key); It != Cache.end()) {
+    ++NumResolveCacheHits;
+    Active.erase(Root);
+    return {It->second, true};
+  }
+
+  ++NumResolveNodesExpanded;
   SmallVector<Value *, 4> Incomings;
   if (auto *PN = dyn_cast<PHINode>(Root)) {
-    if (!Active.insert(PN).second)
-      return {ResolveKind::NoInfo, nullptr}; // cycle back-edge
     for (Value *Inc : PN->incoming_values())
       Incomings.push_back(Inc);
-  } else if (auto *SI = dyn_cast<SelectInst>(Root)) {
-    if (!Active.insert(SI).second)
-      return {ResolveKind::NoInfo, nullptr};
+  } else {
+    auto *SI = cast<SelectInst>(Root);
     Incomings.push_back(SI->getTrueValue());
     Incomings.push_back(SI->getFalseValue());
-  } else {
-    // Function arguments, loads, other calls, undef/poison, ... — opaque.
-    return {ResolveKind::Conflict, nullptr};
   }
 
   ResolveResult Acc{ResolveKind::NoInfo, nullptr};
+  bool Cacheable = true;
   for (Value *Inc : Incomings) {
-    if (Inc == Root)
+    if (Inc == Root) {
+      Cacheable = false;
       continue; // self-edge adds no new value
-    ResolveResult R =
-        resolveArrayLength(Inc, DL, Depth + 1, Active, Allocations);
+    }
+    ResolveStep Child =
+        resolveArrayLength(Inc, DL, Depth + 1, Active, Allocations, Cache);
+    Cacheable &= Child.Cacheable;
+    ResolveResult R = Child.Result;
     if (R.Kind == ResolveKind::Conflict) {
       Acc = R;
       break;
@@ -150,7 +178,11 @@ static ResolveResult resolveArrayLength(Value *V, const DataLayout &DL,
     }
   }
   Active.erase(Root);
-  return Acc;
+  // Allocations grows for this entire query. A hit need not reinsert the
+  // allocations already recorded while expanding the cached subgraph.
+  if (Cacheable)
+    Cache.try_emplace(Key, Acc);
+  return {Acc, Cacheable};
 }
 
 // Dead pointer wrappers can keep an otherwise unused allocation alive after
@@ -271,8 +303,11 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
 
       SmallPtrSet<Value *, 8> Active;
       SmallPtrSet<Value *, 8> Allocations;
-      ResolveResult R = resolveArrayLength(CB->getArgOperand(0), DL,
-                                           /*Depth=*/0, Active, Allocations);
+      ResolveCache Cache;
+      ResolveResult R =
+          resolveArrayLength(CB->getArgOperand(0), DL, /*Depth=*/0, Active,
+                             Allocations, Cache)
+              .Result;
       if (R.Kind != ResolveKind::Resolved)
         continue;
 
