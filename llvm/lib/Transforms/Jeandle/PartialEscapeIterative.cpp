@@ -17,9 +17,9 @@
 //
 // Convergence (see `run()`): a round is a fixpoint only when the PEA transform
 // is idle and the complete current canonicalization sequence leaves the exact
-// printed Function IR unchanged. The round cap is configured by
-// `-jeandle-pea-iterations` (hard-capped at HardIterationCap). Each round
-// explicitly abandons PartialEscapeAnalysis before invalidation, so no
+// printed Function IR unchanged. The round cap is MaxRounds when non-zero,
+// otherwise `-jeandle-pea-iterations` (hard-capped at HardIterationCap). Each
+// round explicitly abandons PartialEscapeAnalysis before invalidation, so no
 // PEAResult crosses rounds.
 //
 //===----------------------------------------------------------------------===//
@@ -140,7 +140,12 @@ static bool commonSubIntWidenings(DominatorTree &DT) {
 }
 
 PreservedAnalyses PartialEscapeIterative::run(Function &F,
-                                              FunctionAnalysisManager &FAM) {
+                                              FunctionAnalysisManager &FAM,
+                                              bool *TransformChanged) {
+  // Must precede the early returns so the caller always observes a value.
+  if (TransformChanged)
+    *TransformChanged = false;
+
   // Gate on jeandle.java_method_compilation. Mirrors the gating in
   // PartialEscapeAnalysis::run and PartialEscapeTransform::run so non-Java
   // functions skip the loop entirely.
@@ -148,7 +153,7 @@ PreservedAnalyses PartialEscapeIterative::run(Function &F,
   if (!M || !M->getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
 
-  const unsigned Requested = JeandlePEAIterations;
+  const unsigned Requested = MaxRounds ? MaxRounds : JeandlePEAIterations;
   if (Requested == 0)
     return PreservedAnalyses::all();
   const unsigned IterCap = std::min(Requested, HardIterationCap);
@@ -198,6 +203,8 @@ PreservedAnalyses PartialEscapeIterative::run(Function &F,
     TransformPA.abandon<PartialEscapeAnalysis>();
     FAM.invalidate(F, TransformPA);
     AnyChanged |= !TransformIdle;
+    if (TransformChanged && !TransformIdle)
+      *TransformChanged = true;
     ExecutedRounds = Iter + 1;
 
     // Canonicalization is part of every executed round, including the last

@@ -20,6 +20,11 @@ attributes #1 = { "java-method"="102" }
 attributes #2 = { "monomorphic-target" }
 
 !java-method-compilation = !{}
+!static-call-patch-size = !{!0}
+!dynamic-call-patch-size = !{!1}
+
+!0 = !{i32 5}
+!1 = !{i32 15}
 
 ; CHECK: @inline.alias = alias ptr, inttoptr (i64 4096 to ptr)
 ; CHECK-LABEL: define hotspotcc i64 @root(

@@ -464,7 +464,6 @@ InlineRoundResult JeandleInliner::runInlineRound(
             jeandle::JeandleInlineReason::GetInlineCalleeIRFailed);
         continue;
       }
-      Changed = true;
       if (Callee->isDeclaration()) {
         logInlineEvent("missing-def", ScopeCaller, BCI, Callee, InlineScopeID,
                        ThreadID, InlineScopes);
@@ -473,6 +472,9 @@ InlineRoundResult JeandleInliner::runInlineRound(
             jeandle::JeandleInlineReason::MissingInlineCalleeDefinition);
         continue;
       }
+      // A materialization that leaves the callee a declaration did not change
+      // the module, and must not make the round look productive.
+      Changed = true;
     }
 
     auto inlineResult = isInlineViable(*Callee);

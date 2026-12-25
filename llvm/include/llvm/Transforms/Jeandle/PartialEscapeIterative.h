@@ -26,8 +26,19 @@ namespace llvm {
 // header for the convergence condition).
 class PartialEscapeIterative : public PassInfoMixin<PartialEscapeIterative> {
 public:
-  PartialEscapeIterative() = default;
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+  // MaxRounds caps the rounds of one run; 0 selects -jeandle-pea-iterations.
+  explicit PartialEscapeIterative(unsigned MaxRounds = 0)
+      : MaxRounds(MaxRounds) {}
+
+  // When TransformChanged is non-null it is always assigned: true when the
+  // PEA transform changed IR in at least one executed round, false otherwise
+  // (no round executes when the metadata gate or a zero round cap applies).
+  // It excludes canonicalization changes; the return value covers both.
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM,
+                        bool *TransformChanged = nullptr);
+
+private:
+  unsigned MaxRounds;
 };
 
 } // namespace llvm

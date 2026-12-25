@@ -1,0 +1,41 @@
+# Root: Helper.log() is declined every round; Holder.run is inlined from the
+# root scope (-1, bci 14).
+IsOkToInline -1 9 104 = false
+IsOkToInline -1 14 101 = true
+GetInlineCalleeIR 101 = true
+RecordInlineResult -1 14 101 0 = true
+
+# Devirtualization before PEA: the receiver is a field load typed as the
+# interface Op (550), so neither CHA nor the profile resolves the call site.
+GetCHAOptInfo 101 102 550 550 false 3 -1 = (0, 0, 0, "")
+GetProfileDevirtualizationInfo 101 102 550 5 3 = ((0, 0, 0, ""), 0, 0, 0, (0, 0, 0, ""))
+
+# PEA refinement round 1: the Holder (500) is virtualized; the Add (600)
+# still escapes as the receiver of the still-virtual Op.apply call.
+RequiresStrictLockOrder = 0
+HasFinalizer 500 = false
+CanVirtualize 500 = true
+IsBoxed 500 = 9
+HasFinalizer 600 = false
+CanVirtualize 600 = true
+IsBoxed 600 = 9
+IsInterface 500 = false
+GetSecondarySupers 500 = []
+IsInterface 550 = true
+GetSecondarySupers 550 = []
+IsInterface 600 = false
+GetSecondarySupers 600 = []
+IsObjectKlass 600 = false
+IsSubtype 600 600 = true
+IsSubtype 600 550 = true
+
+# CHA after PEA: the receiver is now the exact Add allocation.
+# TargetInfo 4 = instance method, non-accessor, deopt reason 1.
+GetCHAOptInfo 101 102 550 600 true 3 -1 = (600, 103, 4, "Add_apply")
+UpdateCallSite 1 2 false 103 = true
+
+# Inline Add.apply from the Holder.run inline scope (scope 0, bci 5).
+IsOkToInline 0 5 103 = true
+GetInlineCalleeIR 103 = true
+RecordInlineResult 0 5 103 0 = true
+RecordInliningComplete = true

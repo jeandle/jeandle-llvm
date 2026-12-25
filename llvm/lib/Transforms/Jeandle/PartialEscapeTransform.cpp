@@ -1576,6 +1576,11 @@ void jeandle::RewriteDeoptPoolEffect::apply(jeandle::TransformContext &Ctx) {
   CallBase *NewCB = CallBase::Create(
       CB, OperandBundleDef("deopt", *Serialized.Inputs), CB->getIterator());
   NewCB->takeName(CB);
+  // CallBase::Create copies attributes, calling convention and debug location,
+  // but not instruction metadata. This is the same safepoint with a new bundle,
+  // so its metadata must travel; the rewrite may target any safepoint, and the
+  // inliner reads inline-scope-id from the Java invokes that survive PEA.
+  NewCB->copyMetadata(*CB);
   CB->replaceAllUsesWith(NewCB);
   CB->eraseFromParent();
   Ctx.Changed = true;
