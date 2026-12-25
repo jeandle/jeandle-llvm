@@ -43,7 +43,6 @@
 #include "llvm/Transforms/Jeandle/RepeatedConstantFolding.h"
 #include "llvm/Transforms/Jeandle/SafepointBudgetStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointPollElimination.h"
-#include "llvm/Transforms/Jeandle/SafepointPollNormalization.h"
 #include "llvm/Transforms/Jeandle/SafepointStripMining.h"
 #include "llvm/Transforms/Jeandle/SafepointUtils.h"
 #include "llvm/Transforms/Jeandle/StringIntrinsicSpecialization.h"
@@ -252,7 +251,6 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   if (CanInline)
     PM.addPass(JavaOperationDeletion(JavaOperationDeletion::AfterInline));
   FunctionPassManager PostInlineCleanup;
-  PostInlineCleanup.addPass(SafepointPollNormalization());
   // Release dead check frame states before length folding decides whether
   // newly inlined nonnull allocations have any remaining object uses.
   PostInlineCleanup.addPass(InstCombinePass());
