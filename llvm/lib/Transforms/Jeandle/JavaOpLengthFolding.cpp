@@ -45,6 +45,7 @@
 
 #include "llvm/Transforms/Jeandle/JavaOpLengthFolding.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -60,6 +61,8 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include <algorithm>
+#include <cstdint>
 
 #define DEBUG_TYPE "jeandle-java-op-length-folding"
 
@@ -68,7 +71,7 @@ using namespace llvm;
 namespace {
 
 // Outcome of resolving one pointer expression to a unique array length.
-enum class ResolveKind {
+enum class ResolveKind : uint8_t {
   Resolved, // Provably refers only to new_array allocations sharing Length.
   NoInfo,   // Contributes no new values (a cycle back-edge into an
             // in-progress PHI/select).
@@ -77,7 +80,19 @@ enum class ResolveKind {
 };
 struct ResolveResult {
   ResolveKind Kind;
-  Value *Length; // valid only when Kind == Resolved
+  bool SawCycle = false;
+  unsigned Height = 0; // Longest path to a leaf, in PHI/select edges.
+  Value *Length;       // valid only when Kind == Resolved
+
+  ResolveResult(ResolveKind Kind, Value *Length) : Kind(Kind), Length(Length) {}
+};
+
+// One read-only arraylength query. Allocations only grows, so a hit already
+// has all its cleanup candidates recorded by the original traversal.
+struct ResolveState {
+  SmallPtrSet<Value *, 8> Active;
+  SmallPtrSet<Value *, 8> Allocations;
+  SmallDenseMap<Value *, ResolveResult, 4> Cache;
 };
 
 // Bound on the recursion depth over PHI/select chains. Pathological merge
@@ -85,9 +100,7 @@ struct ResolveResult {
 static constexpr unsigned MaxResolveDepth = 16;
 
 static ResolveResult resolveArrayLength(Value *V, const DataLayout &DL,
-                                        unsigned Depth,
-                                        SmallPtrSetImpl<Value *> &Active,
-                                        SmallPtrSetImpl<Value *> &Allocations) {
+                                        unsigned Depth, ResolveState &State) {
   if (Depth > MaxResolveDepth)
     return {ResolveKind::Conflict, nullptr};
 
@@ -105,51 +118,68 @@ static ResolveResult resolveArrayLength(Value *V, const DataLayout &DL,
 
   if (auto *CB = dyn_cast<CallBase>(Root)) {
     if (Value *Length = jeandle::pea::getJeandleNewArrayLength(CB)) {
-      Allocations.insert(CB);
+      State.Allocations.insert(CB);
       return {ResolveKind::Resolved, Length};
     }
     return {ResolveKind::Conflict, nullptr};
   }
+
+  if (!isa<PHINode, SelectInst>(Root))
+    return {ResolveKind::Conflict, nullptr};
+
+  // A single-use merge can still be shared through a pointer wrapper.
+  // Only complete acyclic subgraphs are cached, so they cannot reach an
+  // active ancestor. Reuse at another depth must fit the original limit.
+  bool MayShare = Depth != 0 && (V != Root || !Root->hasOneUse());
+  if (MayShare) {
+    auto It = State.Cache.find(Root);
+    if (It != State.Cache.end() && It->second.Height <= MaxResolveDepth - Depth)
+      return It->second;
+  }
+
+  if (!State.Active.insert(Root).second)
+    return {ResolveKind::NoInfo, nullptr};
 
   // PHI and select merge several candidate arrays. All non-cycle incomings
   // must resolve to the SAME length Value (pointer equality; constants are
   // context-uniqued, so equal constants compare equal).
   SmallVector<Value *, 4> Incomings;
   if (auto *PN = dyn_cast<PHINode>(Root)) {
-    if (!Active.insert(PN).second)
-      return {ResolveKind::NoInfo, nullptr}; // cycle back-edge
     for (Value *Inc : PN->incoming_values())
       Incomings.push_back(Inc);
-  } else if (auto *SI = dyn_cast<SelectInst>(Root)) {
-    if (!Active.insert(SI).second)
-      return {ResolveKind::NoInfo, nullptr};
+  } else {
+    auto *SI = cast<SelectInst>(Root);
     Incomings.push_back(SI->getTrueValue());
     Incomings.push_back(SI->getFalseValue());
-  } else {
-    // Function arguments, loads, other calls, undef/poison, ... — opaque.
-    return {ResolveKind::Conflict, nullptr};
   }
 
   ResolveResult Acc{ResolveKind::NoInfo, nullptr};
   for (Value *Inc : Incomings) {
-    if (Inc == Root)
-      continue; // self-edge adds no new value
-    ResolveResult R =
-        resolveArrayLength(Inc, DL, Depth + 1, Active, Allocations);
+    if (Inc == Root) {
+      Acc.SawCycle = true;
+      continue;
+    }
+    ResolveResult R = resolveArrayLength(Inc, DL, Depth + 1, State);
     if (R.Kind == ResolveKind::Conflict) {
       Acc = R;
       break;
     }
+    // Even a resolved incoming can depend on a skipped back-edge.
+    Acc.SawCycle |= R.SawCycle || R.Kind == ResolveKind::NoInfo;
     if (R.Kind == ResolveKind::NoInfo)
       continue;
-    if (Acc.Kind == ResolveKind::NoInfo)
-      Acc = R;
-    else if (Acc.Length != R.Length) {
+    Acc.Height = std::max(Acc.Height, R.Height + 1);
+    if (Acc.Kind == ResolveKind::NoInfo) {
+      Acc.Kind = R.Kind;
+      Acc.Length = R.Length;
+    } else if (Acc.Length != R.Length) {
       Acc = {ResolveKind::Conflict, nullptr};
       break;
     }
   }
-  Active.erase(Root);
+  State.Active.erase(Root);
+  if (MayShare && Acc.Kind == ResolveKind::Resolved && !Acc.SawCycle)
+    State.Cache.try_emplace(Root, Acc);
   return Acc;
 }
 
@@ -269,10 +299,9 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
       if (!isa<CallInst>(CB) && !isa<InvokeInst>(CB))
         continue;
 
-      SmallPtrSet<Value *, 8> Active;
-      SmallPtrSet<Value *, 8> Allocations;
-      ResolveResult R = resolveArrayLength(CB->getArgOperand(0), DL,
-                                           /*Depth=*/0, Active, Allocations);
+      ResolveState State;
+      ResolveResult R =
+          resolveArrayLength(CB->getArgOperand(0), DL, /*Depth=*/0, State);
       if (R.Kind != ResolveKind::Resolved)
         continue;
 
@@ -289,7 +318,7 @@ PreservedAnalyses JavaOpLengthFolding::run(Function &F,
           continue;
 
       Folds.push_back({CB, Len});
-      for (Value *Allocation : Allocations)
+      for (Value *Allocation : State.Allocations)
         if (CandidateSet.insert(Allocation).second)
           Candidates.push_back(Allocation);
     }
