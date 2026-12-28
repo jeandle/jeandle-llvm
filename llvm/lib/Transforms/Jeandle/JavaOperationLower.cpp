@@ -22,6 +22,7 @@
 #include "llvm/IR/Jeandle/HashCodeIntrinsics.h"
 #include "llvm/IR/Jeandle/MemoryBarrier.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
 using namespace llvm;
@@ -166,17 +167,19 @@ runImpl(Module &M, int Phase, std::string *Diagnostic,
         F.getName() == jeandle::ReplayPublicationBarrierName ||
         !F.hasFnAttribute(jeandle::Attribute::LowerPhase))
       return false;
+
+    StringRef LowerPhase =
+        F.getFnAttribute(jeandle::Attribute::LowerPhase).getValueAsString();
+    int V;
+    if (LowerPhase.getAsInteger(10, V))
+      report_fatal_error(Twine("invalid \"lower-phase\" attribute value '") +
+                         LowerPhase + "' on function '@" + F.getName() + "'");
+
     // Ordinary oop conversions and the narrow SATB helper belong after GC
     // relocation. Let the checked expansion boundary diagnose an incompatible
     // conversion in a replay, even when the template requests earlier lowering.
     if (isLateOopHelper(F))
-      return Phase == 9 && F.getFnAttribute(jeandle::Attribute::LowerPhase)
-                                   .getValueAsString() == "9";
-    int V = 0;
-    bool Failed = F.getFnAttribute(jeandle::Attribute::LowerPhase)
-                      .getValueAsString()
-                      .getAsInteger(10, V);
-    assert(!Failed && "wrong value of LowerPhase attribute");
+      return Phase == 9 && LowerPhase == "9";
     return V == Phase;
   };
 
