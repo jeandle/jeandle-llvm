@@ -645,12 +645,46 @@ void llvm::collectJavaCheckConditions(Function &F,
   }
 }
 
+namespace {
+
+// The producer marks the deoptimization of a null check that may trap, and a
+// failure that only deoptimizes stays on the null edge of every branch that
+// tests the pointer.
+bool deoptAllowsImplicitNullCheck(const BranchInst &BI) {
+  if (!BI.isConditional())
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(BI.getCondition());
+  if (!Cmp || !Cmp->isEquality() ||
+      !Cmp->getOperand(0)->getType()->isPointerTy())
+    return false;
+  if (!isa<ConstantPointerNull>(Cmp->getOperand(0)) &&
+      !isa<ConstantPointerNull>(Cmp->getOperand(1)))
+    return false;
+  unsigned NullSuccessor = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
+  auto *Deopt = BI.getSuccessor(NullSuccessor)->getTerminatingDeoptimizeCall();
+  return Deopt && Deopt->hasFnAttr(jeandle::Metadata::ImplicitNullCheck);
+}
+
+} // namespace
+
 PreservedAnalyses NullCheckElimination::run(Function &F,
                                             FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || F.isDeclaration() ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
+  // Widening and CFG simplification copy a null test without its metadata,
+  // and O3 can keep only such a copy. Only the code generator reads the
+  // metadata, so it is derived from the permission again here, ahead of a
+  // budget that limits code growth only.
+  for (BasicBlock &BB : F) {
+    auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
+    if (!BI || BI->getMetadata(LLVMContext::MD_make_implicit) ||
+        !deoptAllowsImplicitNullCheck(*BI))
+      continue;
+    BI->setMetadata(LLVMContext::MD_make_implicit,
+                    MDNode::get(F.getContext(), {}));
+  }
   jeandle::CheckGrowthBudget Growth(F);
   if (!Growth.fits(0, 0))
     return PreservedAnalyses::all();
@@ -1837,9 +1871,14 @@ PreservedAnalyses CheckOptimization::run(Function &F,
         PM.addPass(ArrayLengthOptimization());
       }
     }
-    if (WithinBudget && (HasAnchors || Guards))
+    if (WithinBudget && (HasAnchors || Guards)) {
       PM.addPass(createFunctionToLoopPassAdaptor(RotateCheckedLoop()));
-    else {
+      // Rotation copies a length that is still read in the loop into the
+      // entry guard. Reuse it there, so that range check elimination sees
+      // the loop limit it needs.
+      if (HasArrayLength)
+        PM.addPass(ArrayLengthOptimization());
+    } else {
       PM.addPass(LoopSimplifyPass());
       PM.addPass(LCSSAPass());
     }
@@ -1882,13 +1921,10 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     if (!isa<ConstantPointerNull>(Cmp->getOperand(0)) &&
         !isa<ConstantPointerNull>(Cmp->getOperand(1)))
       continue;
-    unsigned NullSucc = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
     // Rebuilding a null branch must not grant a permission withheld by the
     // producer. The deopt carries positive permission across guard widening;
     // hot handlers and failures without feedback retain explicit branches.
-    auto *Deopt = BI->getSuccessor(NullSucc)->getTerminatingDeoptimizeCall();
-    if (WasImplicit ||
-        (Deopt && Deopt->hasFnAttr(jeandle::Metadata::ImplicitNullCheck)))
+    if (WasImplicit || deoptAllowsImplicitNullCheck(*BI))
       BI->setMetadata(LLVMContext::MD_make_implicit,
                       MDNode::get(F.getContext(), {}));
   }

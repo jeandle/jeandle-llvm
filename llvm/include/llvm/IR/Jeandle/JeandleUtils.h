@@ -250,6 +250,17 @@ getJavaTypeCheckKind(const CallBase *CB) {
   return Kind;
 }
 
+/// Returns true if \p I calls the runtime entry that polls for a safepoint.
+inline bool isSafepointPoll(const Instruction &I) {
+  if (I.getOpcode() != Instruction::Call)
+    return false;
+  const auto &Call = cast<CallBase>(I);
+  if (Call.isIndirectCall())
+    return false;
+  const Function *Callee = Call.getCalledFunction();
+  return Callee && Callee->getName() == "jeandle.safepoint_poll";
+}
+
 /// Constant oop handle naming convention.
 ///
 /// The frontend (and ConstantFieldFolding) represent a compile-time-known

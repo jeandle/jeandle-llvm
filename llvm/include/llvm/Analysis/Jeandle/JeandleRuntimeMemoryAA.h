@@ -15,13 +15,20 @@
 
 namespace llvm {
 
-/// Refine only the writes of explicitly contracted leaf runtime operations
-/// against proven Java heap locations. Native effects and heap reads remain.
+class DataLayout;
+
+/// Refine only the writes of safepoint polls and of explicitly contracted
+/// leaf runtime operations against proven Java heap locations. Native effects
+/// and heap reads remain.
 class JeandleRuntimeMemoryAAResult : public AAResultBase {
+  const DataLayout &DL;
+
 public:
+  JeandleRuntimeMemoryAAResult(const DataLayout &DL) : DL(DL) {}
   using AAResultBase::getModRefInfo;
 
-  // All facts are inspected at the query; no IR or VM state is cached.
+  // Only the data layout of the module is kept. Every location fact is
+  // inspected at the query; no IR or VM state is cached.
   bool invalidate(Function &, const PreservedAnalyses &,
                   FunctionAnalysisManager::Invalidator &) {
     return false;
@@ -39,7 +46,9 @@ class JeandleRuntimeMemoryAA
 
 public:
   using Result = JeandleRuntimeMemoryAAResult;
-  Result run(Function &, FunctionAnalysisManager &) { return Result(); }
+  Result run(Function &F, FunctionAnalysisManager &) {
+    return Result(F.getDataLayout());
+  }
 };
 
 } // namespace llvm

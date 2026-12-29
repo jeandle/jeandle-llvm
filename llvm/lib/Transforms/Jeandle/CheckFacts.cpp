@@ -552,6 +552,12 @@ static bool isCorrectedRemainder(Value *Index, Value *Divisor) {
          TestsSign(Sign, cast<BinaryOperator>(Rem)->getOperand(0));
 }
 
+// A nonnegative stride preserves a signed induction interval if even the
+// greatest possible last update fits in the native width.
+static bool isBoundedInduction(Value *Counter, Value *Offset, Value *Length,
+                               Instruction *Check, ScalarEvolution &SE,
+                               DominatorTree &DT, AssumptionCache &AC);
+
 class RangeProof {
   Instruction *Point;
   DominatorTree &DT;
@@ -1012,6 +1018,13 @@ public:
     return true;
   }
 
+  // True when a dominating condition establishes LHS Pred RHS here.
+  bool holds(Value *LHS, ICmpInst::Predicate Pred, Value *RHS) const {
+    return llvm::any_of(Relations, [&](const Relation &R) {
+      return R.Pred == Pred && R.LHS == LHS && R.RHS == RHS;
+    });
+  }
+
   bool less(Value *A, Value *B, bool Strict, unsigned Depth = 0) {
     if (!spend() || Depth == 8)
       return false;
@@ -1073,6 +1086,13 @@ public:
         SE->isKnownPredicateAt(Strict ? ICmpInst::ICMP_ULT : ICmpInst::ICMP_ULE,
                                SE->getSCEV(A), SE->getSCEV(B), Point))
       return true;
+    // The latch test and the entry guard bound a header PHI below an
+    // invariant limit. isBoundedInduction also rules out the signed wrap
+    // that would turn that signed interval into an unsigned violation.
+    if (auto *PN = dyn_cast<PHINode>(A))
+      if (SE && A->getType() == B->getType() && spend() &&
+          isBoundedInduction(PN, nullptr, B, Point, *SE, DT, AC))
+        return true;
     for (const Relation &R : Relations) {
       if (!spend())
         return false;
@@ -1150,6 +1170,13 @@ public:
       for (Value *Operand : AB->operands())
         if (less(Operand, B, Strict, Depth + 1))
           return true;
+    // X >>u K <=u X for every K below the bit width. defined() has already
+    // rejected a poison shift amount.
+    if (AB && AB->getOpcode() == Instruction::LShr)
+      if (auto *K = dyn_cast<ConstantInt>(AB->getOperand(1));
+          K && K->getValue().ult(K->getBitWidth()) &&
+          less(AB->getOperand(0), B, Strict, Depth + 1))
+        return true;
     if (!AB || !BB || AB->getOpcode() != BB->getOpcode() ||
         (AB->getOpcode() != Instruction::Mul &&
          AB->getOpcode() != Instruction::Add) ||
@@ -1174,8 +1201,8 @@ public:
   }
 };
 
-// A nonnegative variable stride preserves a signed induction interval if even
-// the greatest possible last update fits in the native width.
+// A nonnegative stride preserves a signed induction interval if even the
+// greatest possible last update fits in the native width.
 static bool isBoundedInduction(Value *Counter, Value *Offset, Value *Length,
                                Instruction *Check, ScalarEvolution &SE,
                                DominatorTree &DT, AssumptionCache &AC) {
@@ -1196,7 +1223,7 @@ static bool isBoundedInduction(Value *Counter, Value *Offset, Value *Length,
     return false;
   Value *Step =
       Add->getOperand(0) == Phi ? Add->getOperand(1) : Add->getOperand(0);
-  if ((!Offset && isa<Constant>(Step)) || !L->isLoopInvariant(Step) ||
+  if (!L->isLoopInvariant(Step) ||
       (Add->getOperand(0) != Phi && Add->getOperand(1) != Phi))
     return false;
   bool ExitOnTrue = Br->getSuccessor(1) == Phi->getParent();
@@ -1241,11 +1268,16 @@ static bool isBoundedInduction(Value *Counter, Value *Offset, Value *Length,
   };
   ConstantRange Starts = EntryRange(Start), Steps = EntryRange(Step),
                 Limits = EntryRange(Limit);
+  // A nonnegative limit lets an unsigned entry test order a nonnegative
+  // start below it.
+  bool EntersBelow =
+      Starts.getSignedMax().slt(Limits.getSignedMin()) ||
+      SE.isKnownPredicate(ICmpInst::ICMP_SLT, AtEntry(Start), AtEntry(Limit)) ||
+      Entry.holds(Start, ICmpInst::ICMP_SLT, Limit) ||
+      (Limits.isAllNonNegative() &&
+       Entry.holds(Start, ICmpInst::ICMP_ULT, Limit));
   if (Steps.isEmptySet() || Starts.isEmptySet() || Limits.isEmptySet() ||
-      !Steps.isAllNonNegative() || !Starts.isAllNonNegative() ||
-      !(Starts.getSignedMax().slt(Limits.getSignedMin()) ||
-        SE.isKnownPredicate(ICmpInst::ICMP_SLT, AtEntry(Start),
-                            AtEntry(Limit))))
+      !Steps.isAllNonNegative() || !Starts.isAllNonNegative() || !EntersBelow)
     return false;
 
   const SCEV *Remaining = SE.getSCEV(Length);

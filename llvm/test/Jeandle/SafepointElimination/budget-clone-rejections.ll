@@ -190,7 +190,42 @@ header:
   %x127 = add i32 %x126, 1
   %x128 = add i32 %x127, 1
   %x129 = add i32 %x128, 1
-  store volatile i32 %x129, ptr %out
+  %x130 = add i32 %x129, 1
+  %x131 = add i32 %x130, 1
+  %x132 = add i32 %x131, 1
+  %x133 = add i32 %x132, 1
+  %x134 = add i32 %x133, 1
+  %x135 = add i32 %x134, 1
+  %x136 = add i32 %x135, 1
+  %x137 = add i32 %x136, 1
+  %x138 = add i32 %x137, 1
+  %x139 = add i32 %x138, 1
+  %x140 = add i32 %x139, 1
+  %x141 = add i32 %x140, 1
+  %x142 = add i32 %x141, 1
+  %x143 = add i32 %x142, 1
+  %x144 = add i32 %x143, 1
+  %x145 = add i32 %x144, 1
+  %x146 = add i32 %x145, 1
+  %x147 = add i32 %x146, 1
+  %x148 = add i32 %x147, 1
+  %x149 = add i32 %x148, 1
+  %x150 = add i32 %x149, 1
+  %x151 = add i32 %x150, 1
+  %x152 = add i32 %x151, 1
+  %x153 = add i32 %x152, 1
+  %x154 = add i32 %x153, 1
+  %x155 = add i32 %x154, 1
+  %x156 = add i32 %x155, 1
+  %x157 = add i32 %x156, 1
+  %x158 = add i32 %x157, 1
+  %x159 = add i32 %x158, 1
+  %x160 = add i32 %x159, 1
+  %x161 = add i32 %x160, 1
+  %x162 = add i32 %x161, 1
+  %x163 = add i32 %x162, 1
+  %x164 = add i32 %x163, 1
+  store volatile i32 %x164, ptr %out
   %more = load volatile i1, ptr %flag
   br i1 %more, label %header, label %exit
 exit: ret void

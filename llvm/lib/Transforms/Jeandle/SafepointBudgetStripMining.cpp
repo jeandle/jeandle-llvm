@@ -40,8 +40,13 @@ namespace {
 constexpr StringLiteral CloneCostMetadata =
     "jeandle.safepoint.clone.instructions";
 
+// The clone cost charges every PHI in the loop and in a repaired exit block
+// one unit per incoming value. A reference that leaves the loop body as a
+// loop-carried value therefore adds its header PHI, any merge PHI and a longer
+// exit PHI. The limit leaves room for a few of them in a loop whose body alone
+// would be well below it.
 cl::opt<unsigned> MaxLoopCloneInstructions(
-    "jeandle-safepoint-max-loop-clone-instructions", cl::Hidden, cl::init(128),
+    "jeandle-safepoint-max-loop-clone-instructions", cl::Hidden, cl::init(160),
     cl::desc(
         "Maximum clone cost including control flow, PHIs and call operands."));
 cl::opt<unsigned> MaxFunctionCloneInstructions(

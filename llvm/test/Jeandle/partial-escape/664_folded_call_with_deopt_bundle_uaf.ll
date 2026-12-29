@@ -5,9 +5,9 @@
 ; (%a). The fold records a ReplaceCallEffect and the bundle scan records a
 ; RewriteDeoptPoolEffect on the SAME call. The ordinary replacement erases the
 ; call first; the later pool rewrite must observe its nulled WeakTrackingVH and
-; no-op instead of dereferencing freed memory. Not reachable from the current
-; frontend (foldable JavaOps carry no deopt bundle), but legal IR that the
-; transform must survive.
+; no-op instead of dereferencing freed memory. The bundle names an object
+; other than the receiver, so its monitor entry does not describe the lock
+; being folded.
 
 declare hotspotcc ptr addrspace(1) @jeandle.new_instance(ptr, i32, i1)
 declare hotspotcc void @jeandle.monitorenter_with_lightweight_lock(ptr addrspace(1), ptr) nounwind

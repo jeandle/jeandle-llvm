@@ -140,5 +140,80 @@ define hotspotcc i64 @narrow_reference_load(ptr addrspace(1) "java-klass"="1" %h
   ret i64 %sum
 }
 
+; The same guarantee covers the fields of a reference that was read from a
+; proven location, decoded from a narrow reference or frozen by unswitching.
+; A reference read from a proven location.
+; CHECK-LABEL: @loaded_root(
+; CHECK: %before = load atomic i32
+; CHECK: call hotspotcc void @pre
+; CHECK-NOT: load atomic i32
+; CHECK: %sum = add i32 %before, %before
+define hotspotcc i32 @loaded_root(ptr addrspace(1) "java-klass"="1" %holder) #1 {
+  %link = getelementptr inbounds i8, ptr addrspace(1) %holder, i64 16
+  %object = load atomic ptr addrspace(1), ptr addrspace(1) %link unordered, align 8
+  %count = getelementptr inbounds i8, ptr addrspace(1) %object, i64 12
+  %before = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  call hotspotcc void @pre(ptr addrspace(1) %count)
+  %after = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  %sum = add i32 %before, %after
+  ret i32 %sum
+}
+
+; A reference decoded from a narrow one.
+; CHECK-LABEL: @decoded_root(
+; CHECK: %before = load atomic i32
+; CHECK: call hotspotcc void @pre
+; CHECK-NOT: load atomic i32
+; CHECK: %sum = add i32 %before, %before
+define hotspotcc i32 @decoded_root(ptr addrspace(1) "java-klass"="1" %holder) #1 {
+  %link = getelementptr inbounds i8, ptr addrspace(1) %holder, i64 16
+  %narrow = load atomic ptr addrspace(3), ptr addrspace(1) %link unordered, align 4
+  %object = addrspacecast ptr addrspace(3) %narrow to ptr addrspace(1)
+  %count = getelementptr inbounds i8, ptr addrspace(1) %object, i64 12
+  %before = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  call hotspotcc void @pre(ptr addrspace(1) %count)
+  %after = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  %sum = add i32 %before, %after
+  ret i32 %sum
+}
+
+; A reference frozen by unswitching.
+; CHECK-LABEL: @frozen_root(
+; CHECK: %before = load atomic i32
+; CHECK: call hotspotcc void @pre
+; CHECK-NOT: load atomic i32
+; CHECK: %sum = add i32 %before, %before
+define hotspotcc i32 @frozen_root(ptr addrspace(1) "java-klass"="1" %holder) #1 {
+  %link = getelementptr inbounds i8, ptr addrspace(1) %holder, i64 16
+  %loaded = load atomic ptr addrspace(1), ptr addrspace(1) %link unordered, align 8
+  %object = freeze ptr addrspace(1) %loaded
+  %count = getelementptr inbounds i8, ptr addrspace(1) %object, i64 12
+  %before = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  call hotspotcc void @pre(ptr addrspace(1) %count)
+  %after = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  %sum = add i32 %before, %after
+  ret i32 %sum
+}
+
+; A narrow reference frozen by unswitching before it is decoded.
+; CHECK-LABEL: @frozen_narrow_root(
+; CHECK: %before = load atomic i32
+; CHECK: call hotspotcc void @pre
+; CHECK-NOT: load atomic i32
+; CHECK: %sum = add i32 %before, %before
+define hotspotcc i32 @frozen_narrow_root(ptr addrspace(1) "java-klass"="1" %holder) #1 {
+  %link = getelementptr inbounds i8, ptr addrspace(1) %holder, i64 16
+  %narrow = load atomic ptr addrspace(3), ptr addrspace(1) %link unordered, align 4
+  %frozen = freeze ptr addrspace(3) %narrow
+  %object = addrspacecast ptr addrspace(3) %frozen to ptr addrspace(1)
+  %count = getelementptr inbounds i8, ptr addrspace(1) %object, i64 12
+  %before = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  call hotspotcc void @pre(ptr addrspace(1) %count)
+  %after = load atomic i32, ptr addrspace(1) %count unordered, align 4
+  %sum = add i32 %before, %after
+  ret i32 %sum
+}
+
+
 attributes #0 = { nounwind "gc-leaf-function" "jeandle-java-heap-write"="none" }
 attributes #1 = { "java-method"="1" }

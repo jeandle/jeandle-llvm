@@ -144,14 +144,6 @@ bool llvm::jeandle::isInclusiveLoopVersioningEnabled() {
   return EnableInclusiveLoopVersioning;
 }
 
-bool llvm::jeandle::isSafepointPoll(const Instruction &I) {
-  const auto *CI = dyn_cast<CallInst>(&I);
-  if (!CI || CI->isIndirectCall())
-    return false;
-  const Function *Callee = CI->getCalledFunction();
-  return Callee && Callee->getName() == "jeandle.safepoint_poll";
-}
-
 bool llvm::jeandle::isSafepoint(const Instruction &I) {
   return isSafepointPoll(I) || isGuaranteedSafepointCall(I);
 }

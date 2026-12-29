@@ -5,7 +5,16 @@
 ; RUN: opt -jeandle-loop-strip-mining-iter=0 -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning' -S %s -o %t.once
 ; RUN: opt -jeandle-loop-strip-mining-iter=0 -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning,safepoint-loop-limit-versioning' -S %s -o %t.twice
 ; RUN: diff %t.once %t.twice
-; RUN: opt -jeandle-loop-strip-mining-iter=8 -verify-each -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning' -S %s | FileCheck %s --check-prefix=POSITIVE --implicit-check-not=loop_limit.no_wrap
+; A positive interval has its own versioning mode for inclusive loops. The
+; miner strips unit steps without a guard and refuses a runtime stride, so
+; only a strict loop of a wider constant stride is versioned here. The
+; POSITIVE run checks for each loop whether that guard exists.
+; RUN: opt -jeandle-loop-strip-mining-iter=8 -verify-each -passes='loop-simplify,lcssa,safepoint-loop-limit-versioning' -S %s | FileCheck %s --check-prefix=POSITIVE
+; The induction miner then batches the fast clone of exclusive_down and
+; moves its poll to the outer latch.
+; RUN: opt -jeandle-loop-strip-mining-iter=8 -verify-each -passes='loop-simplify,lcssa,loop-rotate,safepoint-loop-limit-versioning,safepoint-poll-elimination<early>,safepoint-strip-mining<inclusive-loop-versioning>,safepoint-strip-mining<strip-mining>,safepoint-budget-strip-mining,safepoint-poll-elimination<after-strip-mining>' -S %s -o %t.mined
+; RUN: FileCheck %s --check-prefix=MINED < %t.mined
+; RUN: lli --entry-function=versioned_loops %t.mined
 
 @visits = global i32 0
 @polls = global i32 0
@@ -29,6 +38,7 @@ define i32 @inclusive_up(i32 noundef %start, i32 noundef %limit, i32 %stop) "jav
 ; CHECK-NOT: call void @jeandle.safepoint_poll()
 ; CHECK: ret i32
 ; POSITIVE-LABEL: @inclusive_up(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; POSITIVE: call void @jeandle.safepoint_poll() [ "deopt"(i32 %next) ]
 entry:
   br label %head
@@ -56,6 +66,8 @@ exit:
 }
 
 define i32 @inclusive_down(i32 noundef %start, i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @inclusive_down(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; CHECK-LABEL: @inclusive_down(
 ; CHECK: %loop_limit.no_wrap = icmp sge i32 %limit, -2147483647
 ; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, -1
@@ -77,6 +89,8 @@ exit:
 }
 
 define i32 @exclusive_up(i32 noundef %start, i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @exclusive_up(
+; POSITIVE: %loop_limit.no_wrap = icmp sle i32 %limit, 2147483645
 ; CHECK-LABEL: @exclusive_up(
 ; CHECK: %loop_limit.no_wrap = icmp sle i32 %limit, 2147483645
 ; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, 3
@@ -109,6 +123,7 @@ define i32 @dynamic_up(i32 noundef %start, i32 noundef %limit, i32 noundef %s) "
 ; CHECK-NOT: call void @jeandle.safepoint_poll()
 ; CHECK: ret i32
 ; POSITIVE-LABEL: @dynamic_up(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; POSITIVE: call void @jeandle.safepoint_poll() [ "deopt"(i32 %next, i32 %step) ]
 entry:
   %low = and i32 %s, 3
@@ -133,6 +148,8 @@ exit:
 }
 
 define i32 @exclusive_down(i32 noundef %start, i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @exclusive_down(
+; POSITIVE: %loop_limit.no_wrap = icmp sge i32 %limit, -2147483646
 ; CHECK-LABEL: @exclusive_down(
 ; CHECK: %loop_limit.no_wrap = icmp sge i32 %limit, -2147483646
 ; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, -3
@@ -140,6 +157,22 @@ define i32 @exclusive_down(i32 noundef %start, i32 noundef %limit) "java-method"
 ; CHECK: %next = add nsw i32 %iv, -3
 ; CHECK-NOT: call void @jeandle.safepoint_poll()
 ; CHECK: ret i32
+; MINED-LABEL: @exclusive_down(
+; MINED-NOT: call void @jeandle.safepoint_poll()
+; MINED: %loop_limit.first_iteration = icmp sgt i32 %start, %limit
+; MINED-NEXT: br i1 %loop_limit.first_iteration, label %loop.loop_limit.no_wrap.check, label %loop.loop_limit.fast.ph.loop_limit.slow
+; MINED: %loop_limit.no_wrap = icmp sge i32 %limit, -2147483646
+; MINED: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, -3
+; MINED-NOT: call void @jeandle.safepoint_poll()
+; MINED: %next = add nsw i32 %iv, -3
+; MINED-NOT: call void @jeandle.safepoint_poll()
+; MINED: loop.outer.latch:
+; MINED-NEXT: %outer.iv.next = phi i32 [ %next, %loop ]
+; MINED-NEXT: call void @jeandle.safepoint_poll() #[[POLL:[0-9]+]] [ "deopt"(i32 %outer.iv.next) ]
+; MINED: call void @jeandle.safepoint_poll() #[[POLL]] [ "deopt"(i32 %next.loop_limit.slow.batch.state) ]
+; MINED-NOT: call void @jeandle.safepoint_poll()
+; MINED: define i32 @ne_up(
+; MINED-DAG: attributes #[[POLL]] = { "jeandle.strip-mined-poll" }
 entry:
   br label %loop
 loop:
@@ -154,6 +187,8 @@ exit:
 }
 
 define i32 @ne_up(i32 noundef %start, i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @ne_up(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; CHECK-LABEL: @ne_up(
 ; CHECK: %loop_limit.first_iteration = icmp slt i32 %start, %limit
 ; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, 1
@@ -175,6 +210,8 @@ exit:
 }
 
 define i32 @ne_down(i32 noundef %start, i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @ne_down(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; CHECK-LABEL: @ne_down(
 ; CHECK: %loop_limit.first_iteration = icmp sgt i32 %start, %limit
 ; CHECK: %next.loop_limit.slow = add i32 %iv.loop_limit.slow, -1
@@ -246,9 +283,48 @@ define i32 @main() {
   ret i32 %rc
 }
 
+; The miners get the versioned loops: a range of more than one batch with a
+; partial last batch, the last safe limit, the first unsafe limit and an
+; empty range. In exclusive_down the induction miner batches the fast clone;
+; an empty range fails the first-iteration guard and leaves through the slow
+; clone. exclusive_up keeps its latch compare in the deopt state, so the
+; budget miner wraps both of its clones. A positive interval keeps polling,
+; so the poll counts of main do not hold here.
+define i32 @versioned_loops() {
+  %up = call i32 @exclusive_up(i32 0, i32 3002)
+  store volatile i32 0, ptr @polls
+  %down = call i32 @exclusive_down(i32 3002, i32 0)
+  ; The fast clone polls once per completed batch.
+  %batch.polls = load volatile i32, ptr @polls
+  %safe.up = call i32 @exclusive_up(i32 2147483644, i32 2147483645)
+  %safe.down = call i32 @exclusive_down(i32 -2147483645, i32 -2147483646)
+  %empty = call i32 @exclusive_down(i32 5, i32 5)
+  %wrap.up = call i32 @exclusive_up(i32 2147483644, i32 2147483646)
+  %wrap.down = call i32 @exclusive_down(i32 -2147483645, i32 -2147483647)
+  %up.ok = icmp eq i32 %up, 3003
+  %down.ok = icmp eq i32 %down, -1
+  %batched = icmp ugt i32 %batch.polls, 1
+  %safe.up.ok = icmp eq i32 %safe.up, 2147483647
+  %safe.down.ok = icmp eq i32 %safe.down, -2147483648
+  %empty.ok = icmp eq i32 %empty, 2
+  %wrap.up.ok = icmp eq i32 %wrap.up, 2147483647
+  %wrap.down.ok = icmp eq i32 %wrap.down, -2147483648
+  %ok = and i1 %up.ok, %down.ok
+  %ok.1 = and i1 %ok, %batched
+  %ok.2 = and i1 %ok.1, %safe.up.ok
+  %ok.3 = and i1 %ok.2, %safe.down.ok
+  %ok.4 = and i1 %ok.3, %empty.ok
+  %ok.5 = and i1 %ok.4, %wrap.up.ok
+  %ok.6 = and i1 %ok.5, %wrap.down.ok
+  %rc = select i1 %ok.6, i32 0, i32 1
+  ret i32 %rc
+}
+
 ; The literal limit always fails the guard, and the original can wrap
 ; indefinitely. Leave just the original polling loop.
 define void @always_wrap(i32 %start) "java-method" {
+; POSITIVE-LABEL: @always_wrap(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; CHECK-LABEL: @always_wrap(
 ; CHECK-NOT: loop_limit
 ; CHECK: call void @jeandle.safepoint_poll()
@@ -268,6 +344,8 @@ exit:
 
 ; Unit-stride strict comparisons do not need a version to prove finiteness.
 define void @plain_strict(i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @plain_strict(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; CHECK-LABEL: @plain_strict(
 ; CHECK-NOT: loop_limit
 ; CHECK: ret void
@@ -289,6 +367,8 @@ define void @pinned_event() noduplicate {
 }
 
 define void @nonduplicable(i32 noundef %start, i32 noundef %limit) "java-method" {
+; POSITIVE-LABEL: @nonduplicable(
+; POSITIVE-NOT: loop_limit.no_wrap
 ; CHECK-LABEL: @nonduplicable(
 ; CHECK-NOT: loop_limit
 ; CHECK: call void @pinned_event()

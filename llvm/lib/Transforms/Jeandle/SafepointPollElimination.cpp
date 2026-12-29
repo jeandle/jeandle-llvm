@@ -439,11 +439,12 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
   }
 
   RequiredPolls Retained;
-  // Empty-loop deletion is a separate atomic transaction. Until it succeeds,
-  // keep its polls available to the ancestor coverage plan.
-  for (Loop *L : DeferredEmptyLoops)
-    for (BasicBlock *BB : L->blocks()) {
-      if (LI.getLoopFor(BB) != L)
+  // Retain the polls of the blocks a loop owns directly, or with Nested also
+  // those of the loops it contains. The set only grows, so ancestors, which
+  // are planned later, can rely on these polls.
+  auto RetainPolls = [&](Loop &L, bool Nested) {
+    for (BasicBlock *BB : L.blocks()) {
+      if (!Nested && LI.getLoopFor(BB) != &L)
         continue;
       if (!Work.spend(BB->size()))
         return false;
@@ -451,9 +452,28 @@ static bool completeLoopPollDeletion(LoopInfo &LI, DominatorTree &DT,
         if (isSafepointPoll(I))
           Retained.insert(cast<CallInst>(&I));
     }
-  for (Loop *L : llvm::reverse(Loops))
-    if (!DeferredEmptyLoops.contains(L) && !A.retainPolls(*L, Retained))
+    return true;
+  };
+  // Empty-loop deletion is a separate atomic transaction. Until it succeeds,
+  // keep its polls available to the ancestor coverage plan.
+  for (Loop *L : DeferredEmptyLoops)
+    if (!RetainPolls(*L, false))
       return false;
+  for (Loop *L : llvm::reverse(Loops)) {
+    if (DeferredEmptyLoops.contains(L))
+      continue;
+    if (A.retainPolls(*L, Retained))
+      continue;
+    // A budget spent here cannot back any later proof either.
+    if (Work.exhausted())
+      return false;
+    // A backedge path of this loop has neither a poll nor a call. The loop
+    // is as uncovered before the plan as after it, so it keeps every poll in
+    // its blocks, those of the nested loops included, and the other loops
+    // keep their plans.
+    if (!RetainPolls(*L, true))
+      return false;
+  }
   if (Work.exhausted())
     return false;
 
