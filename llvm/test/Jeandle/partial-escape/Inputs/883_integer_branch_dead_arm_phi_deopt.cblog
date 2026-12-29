@@ -1,0 +1,5 @@
+# 883: two virtual instances (klass 5555). processAllocation queries
+# HasFinalizer / CanVirtualize for each.
+RequiresStrictLockOrder = 1
+HasFinalizer 5555 = false
+CanVirtualize 5555 = true

@@ -206,6 +206,21 @@ bool isJeandleGetClass(const CallBase *CB) {
   return isJeandleCallNamed(CB, "jeandle.get_class");
 }
 
+bool isJeandleMemcmp(const CallBase *CB) {
+  return isa<CallInst>(CB) && CB->arg_size() == 3 &&
+         isJeandleCallNamed(CB, "jeandle.memcmp");
+}
+
+bool isJeandleJavaTypeAssume(const Value *V) {
+  auto *CB = dyn_cast<CallInst>(V);
+  if (!CB || CB->arg_size() != 1 || CB->hasOperandBundles() ||
+      CB->getCallingConv() != CallingConv::Hotspot_JIT)
+    return false;
+  Type *Ty = CB->getType();
+  return Ty->isPointerTy() && Ty == CB->getArgOperand(0)->getType() &&
+         isJeandleCallNamed(CB, "jeandle.assume_java_type");
+}
+
 bool isJeandleCheckInstanceOf(const CallBase *CB) {
   return getJavaTypeCheckKind(CB) == JavaTypeCheckKind::NonNullObject;
 }
@@ -576,6 +591,12 @@ Value *stripPointerCastsAndOffsets(Value *Ptr, const DataLayout &DL,
         continue;
       }
     }
+    // jeandle.assume_java_type is pointer-identity-preserving as well (its
+    // body is `ret %oop`); the identity path peels it, so offsets must too.
+    if (isJeandleJavaTypeAssume(V)) {
+      V = cast<CallInst>(V)->getArgOperand(0);
+      continue;
+    }
     // inttoptr(ptrtoint(x)) same-width round-trip (legal laundering): peel to
     // x so any GEP inside the round-trip contributes its offset. A non-round-
     // trip inttoptr is opaque — stop here. (resolveVirtualRef would not have
@@ -800,7 +821,15 @@ resolveVirtualIdentityImpl(Value *V, const PEABlockState &State,
     return VirtualIdentityResult::unknown();
   }
 
-  // (10) Call, Argument, ... — opaque to alias analysis. Fall through.
+  // (10) jeandle.assume_java_type returns its argument unchanged (its body is
+  // `ret %oop`; only the static type narrows), so the wrapped object's
+  // identity carries through at the same offset in either mode.
+  if (isJeandleJavaTypeAssume(V))
+    return resolveVirtualIdentityImpl(cast<CallInst>(V)->getArgOperand(0),
+                                      State, Aliases, DL, Mode, Visited,
+                                      Depth + 1);
+
+  // (11) Call, Argument, ... — opaque to alias analysis. Fall through.
   return VirtualIdentityResult::unknown();
 }
 
@@ -948,6 +977,13 @@ static bool isProvablyDistinctFromVirtualImpl(
                         Inner, TargetID, State, Aliases, DL, Visited,
                         IdentityScratch, Depth + 1);
   }
+
+  // Carrier peeling stays symmetric with identity resolution: the type
+  // assume wrapper returns its argument's address unchanged.
+  if (isJeandleJavaTypeAssume(V))
+    return isProvablyDistinctFromVirtualImpl(
+        cast<CallInst>(V)->getArgOperand(0), TargetID, State, Aliases, DL,
+        Visited, IdentityScratch, Depth + 1);
 
   if (auto *II = dyn_cast<IntrinsicInst>(V)) {
     switch (II->getIntrinsicID()) {

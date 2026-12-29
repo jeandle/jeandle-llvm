@@ -1,0 +1,4 @@
+RequiresStrictLockOrder = 1
+HasFinalizer 5555 = false
+CanVirtualize 5555 = true
+IsBoxed 5555 = 9

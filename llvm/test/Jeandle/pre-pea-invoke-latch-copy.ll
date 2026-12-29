@@ -4,8 +4,9 @@
 ; RUN: opt -S -passes='java-op-length-folding,loop-simplify,loop(loop-rotate,indvars,loop-deletion),loop-unroll<O3;no-partial;no-runtime;no-upperbound;full-unroll-max=128>,instcombine,simplifycfg,partial-escape-iterative' -jeandle-vm-callback-log=%S/partial-escape/Inputs/773_copy_fold_concrete_src.cblog -verify-each %s | FileCheck %s --check-prefix=UNSPLIT
 
 ; An invoke-shaped poll can leave the loop latch ending in an invoke.
-; Critical-edge splitting also supports this noncanonical standalone input;
-; the production pipeline normalizes nonthrowing polls before loop work.
+; The frontend emits plain calls to the nounwind jeandle.safepoint_poll and
+; the inliner keeps them as calls, so production IR never has this shape;
+; critical-edge splitting still supports it as a noncanonical standalone input.
 ; PIPELINE: java-op-length-folding
 ; PIPELINE-SAME: break-crit-edges
 ; PIPELINE-SAME: loop-rotate

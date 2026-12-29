@@ -1,0 +1,11 @@
+RequiresStrictLockOrder = 1
+ElementBasicTypeOfArrayKlass 8888 = 8
+ArrayElementKlass 8888 = 4444
+IsInterface 5555 = false
+GetSecondarySupers 5555 = []
+IsUnverifiedInterface 5555 = false
+IsSubtype 5555 4444 = true
+IsObjectKlass 4444 = false
+IsInterface 4444 = false
+GetSecondarySupers 4444 = []
+IsEffectivelyFinal 5555 = false
