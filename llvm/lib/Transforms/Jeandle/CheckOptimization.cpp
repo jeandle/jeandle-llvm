@@ -1169,9 +1169,9 @@ static bool startsWithFieldAccess(
   return false;
 }
 
-// Speculating on a cold field read can replace an implicit check
-// with a separate explicit branch. Keep the original check and its state
-// when no other program use can benefit from the non-null fact.
+// Speculating on a cold field access (load or store) can replace an implicit
+// check with a separate explicit branch. Keep the original check and its
+// state when no other program use can benefit from the non-null fact.
 static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
                                   unsigned &Budget) {
   Value *Arg = Marker.getArgOperand(0);

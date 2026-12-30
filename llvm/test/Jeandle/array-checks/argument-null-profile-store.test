@@ -72,3 +72,39 @@ emit("store_dynamic", offset="%index")
 # CHECK-LABEL: @store_early_call(
 # CHECK: br i1 %{{.*}}, label %check, label %speculate
 emit("store_early_call", before="call void @opaque(ptr addrspace(1) %arg)")
+
+# Multi-access ordering: the first access absorbs the check and must dominate
+# the later one. Both orders drop the redundant guard.
+def emit_multi(name, body, result="0", sig="ptr addrspace(1) %arg"):
+    print(f'''
+define i32 @{name}({sig}) {{
+entry:
+  %ok = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 true)
+  br i1 %ok, label %check, label %speculate
+speculate:
+  %s = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -164) ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %s
+check:
+{check}
+pass:
+  %addr = getelementptr i8, ptr addrspace(1) %arg, i64 12
+{body}
+  ret i32 {result}
+}}''')
+
+# CHECK-LABEL: @store_then_load(
+# CHECK: br i1 true, label %check, label %speculate
+emit_multi("store_then_load",
+           "  store atomic i32 1, ptr addrspace(1) %addr unordered, align 4\n"
+           "  %v = load atomic i32, ptr addrspace(1) %addr unordered, align 4", result="%v")
+# CHECK-LABEL: @load_then_store(
+# CHECK: br i1 true, label %check, label %speculate
+emit_multi("load_then_store",
+           "  %v = load atomic i32, ptr addrspace(1) %addr unordered, align 4\n"
+           "  store atomic i32 %v, ptr addrspace(1) %addr unordered, align 4", result="%v")
+# Storing the oop itself elsewhere escapes it; the guard must stay.
+# CHECK-LABEL: @store_oop_escape(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit_multi("store_oop_escape",
+           "  store atomic i32 1, ptr addrspace(1) %addr unordered, align 4\n"
+           "  store ptr addrspace(1) %arg, ptr %other", sig="ptr addrspace(1) %arg, ptr %other")
