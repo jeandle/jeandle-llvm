@@ -1931,6 +1931,10 @@ SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
   if (!jeandle::isSafepointEliminationEnabled() ||
       !jeandle::isRootJavaMethodFunction(F))
     return PreservedAnalyses::all();
+  // Interval 1 is degenerate: the miner refuses a batch below 2 iterations,
+  // so versioning would only clone a slow path that is never strip-mined.
+  if (jeandle::getLoopStripMiningIter() == 1)
+    return PreservedAnalyses::all();
   LLVM_DEBUG(dbgs() << "loop-limit-versioning running on " << F.getName()
                     << "\n");
 
