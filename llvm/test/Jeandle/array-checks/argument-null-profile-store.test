@@ -1,0 +1,74 @@
+# RUN: %python %s > %t.ll
+# RUN: opt -passes=jeandle-check-preparation -verify-each -S %t.ll | FileCheck %s
+# RUN: opt -passes='jeandle-check-preparation,simplifycfg,instcombine' -verify-each -S %t.ll | FileCheck %s --check-prefix=CLEAN
+
+print('''
+declare i1 @jeandle.argument.null.profile(ptr addrspace(1), i1)
+declare i1 @llvm.experimental.widenable.condition()
+declare i32 @llvm.experimental.deoptimize.i32(...)
+declare void @opaque(ptr addrspace(1))
+attributes #0 = { "jeandle-implicit-null-check" }
+!java-method-compilation = !{}
+!0 = !{i32 1}
+!1 = !{!"branch_weights", i32 1048575, i32 1}
+''')
+
+check = '''
+  %test = icmp ne ptr addrspace(1) %arg, null, !jeandle.null.check !0
+  %wc = call i1 @llvm.experimental.widenable.condition()
+  %condition = and i1 %test, %wc
+  br i1 %condition, label %pass, label %fail, !prof !1, !jeandle.null.check !0
+fail:
+  %request = select i1 %test, i32 -139, i32 -10
+  %r = call i32 (...) @llvm.experimental.deoptimize.i32(i32 %request) #0 ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %r
+'''
+
+def emit(name, *, offset=12, before="", store="atomic i32 1, ptr addrspace(1) %addr unordered, align 4"):
+    print(f'''
+define i32 @{name}(ptr addrspace(1) %arg, i64 %index) {{
+entry:
+  %ok = call i1 @jeandle.argument.null.profile(ptr addrspace(1) %arg, i1 true)
+  br i1 %ok, label %check, label %speculate
+speculate:
+  %s = call i32 (...) @llvm.experimental.deoptimize.i32(i32 -164) ["deopt"(ptr addrspace(1) %arg)]
+  ret i32 %s
+check:
+{check}
+pass:
+  {before}
+  %addr = getelementptr i8, ptr addrspace(1) %arg, i64 {offset}
+  store {store}
+  ret i32 0
+}}''')
+
+# A cold field store as the first use absorbs the check: the redundant
+# speculative guard is dropped and the callee null check stays implicit.
+# CHECK-LABEL: @store_field(
+# CHECK: br i1 true, label %check, label %speculate
+# CHECK: %test = icmp ne ptr addrspace(1) %arg, null
+# CHECK: store atomic i32 1
+# CLEAN-LABEL: @store_field(
+# CLEAN: %test = icmp ne ptr addrspace(1) %arg, null
+# CLEAN: store atomic i32 1
+emit("store_field")
+# A volatile store cannot absorb an implicit null check.
+# CHECK-LABEL: @store_volatile(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("store_volatile", store="volatile i32 1, ptr addrspace(1) %addr")
+# An ordered (release) store is not unordered.
+# CHECK-LABEL: @store_ordered(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("store_ordered", store="atomic i32 1, ptr addrspace(1) %addr release, align 4")
+# A cross-page offset cannot fault in the protected zero page.
+# CHECK-LABEL: @store_cross_page(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("store_cross_page", offset=4093)
+# A dynamic offset is not a constant in-page displacement.
+# CHECK-LABEL: @store_dynamic(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("store_dynamic", offset="%index")
+# An opaque call before the store can observe a null argument.
+# CHECK-LABEL: @store_early_call(
+# CHECK: br i1 %{{.*}}, label %check, label %speculate
+emit("store_early_call", before="call void @opaque(ptr addrspace(1) %arg)")

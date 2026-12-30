@@ -1123,34 +1123,41 @@ static bool isColdNullGuard(BranchInst &BI, ICmpInst *Cmp,
 }
 
 // The first memory access must be able to absorb the check. A later
-// field read can use the same non-null fact even at a larger offset.
-static bool startsWithFieldRead(BasicBlock *BB,
-                                const SmallPtrSetImpl<LoadInst *> &Reads,
-                                ArrayRef<CallBase *> Forwarded,
-                                DominatorTree &DT, unsigned &Budget) {
+// field access can use the same non-null fact even at a larger offset.
+// Both loads and stores through the field address can carry the implicit
+// null check, so the absorbing access may be either.
+static bool startsWithFieldAccess(
+    BasicBlock *BB, const SmallPtrSetImpl<Instruction *> &Accesses,
+    ArrayRef<CallBase *> Forwarded, DominatorTree &DT, unsigned &Budget) {
   while (BB && BB->getSinglePredecessor()) {
     for (Instruction &I : *BB) {
       if (!Budget)
         return false;
       --Budget;
-      auto *Load = dyn_cast<LoadInst>(&I);
-      if (Load && Reads.contains(Load)) {
-        auto *Addr = cast<GetElementPtrInst>(Load->getPointerOperand());
+      if (Accesses.contains(&I)) {
+        Value *Ptr = isa<LoadInst>(&I)
+                         ? cast<LoadInst>(&I)->getPointerOperand()
+                         : cast<StoreInst>(&I)->getPointerOperand();
+        auto *Addr = cast<GetElementPtrInst>(Ptr);
         const DataLayout &DL = Addr->getDataLayout();
         APInt Offset(DL.getIndexTypeSizeInBits(Addr->getType()), 0);
         const uint64_t PageSize = getNullCheckPageSize(*Addr->getModule());
+        Type *AccessTy =
+            isa<LoadInst>(&I)
+                ? I.getType()
+                : cast<StoreInst>(&I)->getValueOperand()->getType();
         if (!Addr->accumulateConstantOffset(DL, Offset) ||
             Offset.isNegative() || Offset.uge(PageSize) ||
-            DL.getTypeStoreSize(Load->getType()).getFixedValue() >
+            DL.getTypeStoreSize(AccessTy).getFixedValue() >
                 PageSize - Offset.getZExtValue())
           return false;
-        // An opaque call after a successful read cannot benefit from a
+        // An opaque call after a successful access cannot benefit from a
         // separate speculative guard on the same argument.
         if (!all_of(Forwarded,
-                    [&](CallBase *CB) { return DT.dominates(Load, CB); }))
+                    [&](CallBase *CB) { return DT.dominates(&I, CB); }))
           return false;
-        return all_of(Reads, [&](LoadInst *Other) {
-          return Other == Load || DT.dominates(Load, Other);
+        return all_of(Accesses, [&](Instruction *Other) {
+          return Other == &I || DT.dominates(&I, Other);
         });
       }
       if (isa<CallBase>(I) || I.mayReadOrWriteMemory() ||
@@ -1169,7 +1176,7 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
                                   unsigned &Budget) {
   Value *Arg = Marker.getArgOperand(0);
   ICmpInst *Cmp = nullptr;
-  SmallPtrSet<LoadInst *, 4> Reads;
+  SmallPtrSet<Instruction *, 4> Accesses;
   SmallVector<CallInst *, 4> LaterProfiles;
   SmallVector<CallBase *, 4> Forwarded;
   for (Use &U : Arg->uses()) {
@@ -1202,16 +1209,30 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
       if (!Budget)
         return false;
       --Budget;
-      auto *Load = dyn_cast<LoadInst>(User);
-      if (!Load || !Load->isUnordered())
+      if (auto *Load = dyn_cast<LoadInst>(User)) {
+        if (!Load->isUnordered())
+          return false;
+        Type *Ty = Load->getType();
+        if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() &&
+            !Ty->isPointerTy())
+          return false;
+        Accesses.insert(Load);
+      } else if (auto *Store = dyn_cast<StoreInst>(User)) {
+        // Only a store through the field address absorbs the check; storing
+        // the oop itself elsewhere escapes it.
+        if (Store->getPointerOperand() != Addr || !Store->isUnordered())
+          return false;
+        Type *Ty = Store->getValueOperand()->getType();
+        if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() &&
+            !Ty->isPointerTy())
+          return false;
+        Accesses.insert(Store);
+      } else {
         return false;
-      Type *Ty = Load->getType();
-      if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
-        return false;
-      Reads.insert(Load);
+      }
     }
   }
-  if (!Cmp || Reads.empty() || !Cmp->isEquality() ||
+  if (!Cmp || Accesses.empty() || !Cmp->isEquality() ||
       !isa<ConstantPointerNull>(Cmp->getOperand(1)) ||
       !DT.dominates(&Marker, Cmp))
     return false;
@@ -1259,7 +1280,7 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
     if (U.getUser() != Guard && U.getUser() != Request && !isDeoptStateUse(U))
       return false;
   }
-  return startsWithFieldRead(Pass, Reads, Forwarded, DT, Budget);
+  return startsWithFieldAccess(Pass, Accesses, Forwarded, DT, Budget);
 }
 
 // A profile guard may only specialize checks exposed by the caller or an
