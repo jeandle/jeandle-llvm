@@ -1454,6 +1454,19 @@ void jeandle::EliminateStoreEffect::apply(jeandle::TransformContext &Ctx) {
     return;
   if (Ctx.PreservedReplayInstructions.count(Target))
     return;
+  // A seq_cst store is lowered as a release store immediately followed by a
+  // seq_cst fence. The pair is semantically the single seq_cst store it
+  // replaces; when that store is virtualized away, its paired fence orders
+  // nothing real and is removed with it, restoring the single-instruction
+  // elimination shape. Each volatile store carries its own immediately
+  // following fence, so this never strips ordering owed to another store.
+  Instruction *PairedFence = nullptr;
+  if (auto *SI = dyn_cast<StoreInst>(Target))
+    if (SI->getOrdering() == AtomicOrdering::Release)
+      if (auto *F = dyn_cast_or_null<FenceInst>(SI->getNextNode()))
+        if (F->getOrdering() == AtomicOrdering::SequentiallyConsistent &&
+            !Ctx.PreservedReplayInstructions.count(F))
+          PairedFence = F;
   // Eager-update (defensive): EliminateStore and Materialize-
   // at-store are mutually exclusive by the processStore dispatch, so this never
   // fires, but a store CAN be a Materialize IP (value-side fall-through),
@@ -1461,6 +1474,8 @@ void jeandle::EliminateStoreEffect::apply(jeandle::TransformContext &Ctx) {
   relocateDependentMaterializes(Ctx.InsertBeforeDependents, Target,
                                 Target->getNextNode());
   Target->eraseFromParent();
+  if (PairedFence)
+    PairedFence->eraseFromParent();
   Ctx.Changed = true;
 }
 
