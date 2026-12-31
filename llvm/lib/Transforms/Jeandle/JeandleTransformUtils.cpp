@@ -10,6 +10,7 @@
 
 #include "llvm/Transforms/Jeandle/JeandleTransformUtils.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -117,13 +118,138 @@ bool addressesOopReference(const Value *Pointer, const Value *Ref,
          Offset.ult(getNullCheckPageSize(*GEP->getModule()));
 }
 
+namespace {
+
+// The address an expression computes while a reference oop is null. HotSpot
+// turns a fault into a NullPointerException only inside the first page, so
+// this address decides whether an access through the oop may replace an
+// explicit null branch. The expression is folded through the pointer casts
+// and integer arithmetic that decode a narrow oop. Anything else is unknown,
+// and an unknown address leaves the branch as it is.
+class NullReferenceAddress {
+  const Value &Ref;
+  const Module &M;
+  const DataLayout &DL;
+  DenseMap<const Value *, std::optional<APInt>> Cache;
+
+  // The value of V with the bit width of its type.
+  std::optional<APInt> fold(const Value *V, unsigned Depth) {
+    if (Depth > 32)
+      return std::nullopt;
+    auto Cached = Cache.find(V);
+    if (Cached == Cache.end())
+      Cached = Cache.try_emplace(V, foldOperands(V, Depth)).first;
+    return Cached->second;
+  }
+
+  std::optional<APInt> foldOperands(const Value *V, unsigned Depth) {
+    Type *Ty = V->getType();
+    if (Ty->isVectorTy() || !Ty->isIntOrPtrTy())
+      return std::nullopt;
+    unsigned Bits = Ty->isPointerTy() ? DL.getPointerTypeSizeInBits(Ty)
+                                      : Ty->getIntegerBitWidth();
+    if (V == &Ref || isa<ConstantPointerNull>(V))
+      return APInt(Bits, 0);
+    if (auto *C = dyn_cast<ConstantInt>(V))
+      return C->getValue();
+    const auto *Op = dyn_cast<Operator>(V);
+    if (!Op)
+      return std::nullopt;
+    auto Operand = [&](unsigned I) {
+      return fold(Op->getOperand(I), Depth + 1);
+    };
+    switch (Op->getOpcode()) {
+    // The casts keep the bit pattern of a null reference.
+    case Instruction::PtrToInt:
+    case Instruction::IntToPtr:
+    case Instruction::BitCast:
+    case Instruction::AddrSpaceCast:
+      if (auto Casted = Operand(0))
+        return Casted->zextOrTrunc(Bits);
+      return std::nullopt;
+    case Instruction::Freeze:
+      return Operand(0);
+    case Instruction::ZExt:
+      if (auto Extended = Operand(0))
+        return Extended->zext(Bits);
+      return std::nullopt;
+    case Instruction::Shl: {
+      auto Shifted = Operand(0);
+      auto Amount = Operand(1);
+      if (!Shifted || !Amount || Amount->uge(Bits))
+        return std::nullopt;
+      // The machine keeps the low Bits of the two's complement product.
+      return Shifted->shl(static_cast<unsigned>(Amount->getZExtValue()));
+    }
+    case Instruction::Select: {
+      // The arms count only when they agree, as they do in the null-preserving
+      // decode of a heap-based narrow oop.
+      auto TrueArm = Operand(1);
+      auto FalseArm = Operand(2);
+      if (!TrueArm || !FalseArm || *TrueArm != *FalseArm)
+        return std::nullopt;
+      return TrueArm;
+    }
+    case Instruction::Add: {
+      auto L = Operand(0);
+      auto R = Operand(1);
+      if (!L || !R)
+        return std::nullopt;
+      return *L + *R;
+    }
+    case Instruction::GetElementPtr: {
+      auto Pointer = Operand(0);
+      APInt Offset(DL.getIndexTypeSizeInBits(Ty), 0);
+      if (!Pointer ||
+          !cast<GEPOperator>(V)->accumulateConstantOffset(DL, Offset))
+        return std::nullopt;
+      return *Pointer + Offset.sextOrTrunc(Bits);
+    }
+    case Instruction::Call: {
+      // A null narrow oop decodes to null without the heap base.
+      auto *CB = cast<CallBase>(V);
+      if (CB->getIntrinsicID() != Intrinsic::read_register ||
+          CB->arg_size() != 1)
+        return std::nullopt;
+      auto *Register = dyn_cast<MetadataAsValue>(CB->getArgOperand(0));
+      auto *HeapBase = M.getNamedMetadata(jeandle::Metadata::HeapBase);
+      if (Register && HeapBase && HeapBase->getNumOperands() &&
+          Register->getMetadata() == HeapBase->getOperand(0))
+        return APInt(Bits, 0);
+      return std::nullopt;
+    }
+    default:
+      return std::nullopt;
+    }
+  }
+
+public:
+  NullReferenceAddress(const Value &Ref, const Module &M)
+      : Ref(Ref), M(M), DL(M.getDataLayout()) {}
+
+  // Whether Ptr addresses memory below a null reference. The displacement
+  // query covers addresses that stay in pointer form; the fold adds those
+  // that pass through the integer decode of a narrow reference.
+  bool isNegative(const Value *Ptr) {
+    auto Offset = Ptr->getPointerOffsetFrom(&Ref, DL);
+    if (Offset)
+      return *Offset < 0;
+    auto Address = fold(Ptr, 0);
+    return Address && Address->isNegative();
+  }
+};
+
+} // namespace
+
 void restrictImplicitNullChecks(Module &M) {
   if (!M.getNamedMetadata(jeandle::Metadata::JavaMethodCompilation))
     return;
 
   // LLVM also accepts displacements into the page below zero. A branch
   // grants permission for the entire non-null successor, so any such
-  // access through the tested oop requires an explicit branch.
+  // access through the tested oop requires an explicit branch. The tested
+  // value may be the narrow form of the oop, which the access decodes with
+  // integer arithmetic before it adds the displacement.
   for (Function &F : M) {
     for (BasicBlock &BB : F) {
       auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
@@ -143,9 +269,9 @@ void restrictImplicitNullChecks(Module &M) {
       // The machine pass only considers single-predecessor successors.
       if (!NonNull->getSinglePredecessor())
         continue;
+      NullReferenceAddress Address(*Base, M);
       auto IsNegative = [&](const Value *Ptr) {
-        auto Offset = Ptr->getPointerOffsetFrom(Base, M.getDataLayout());
-        return Offset && *Offset < 0;
+        return Address.isNegative(Ptr);
       };
       if (any_of(*NonNull, [&](Instruction &I) {
             if (auto Access = MemoryLocation::getOrNone(&I))

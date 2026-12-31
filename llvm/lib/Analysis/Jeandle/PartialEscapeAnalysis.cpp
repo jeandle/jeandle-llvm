@@ -5715,13 +5715,13 @@ void Analyzer::processInstruction(Instruction *I) {
   // this real lock on the lightweight-locking thread lock stack (preserving
   // lexical nesting).
   //
-  // Placement: a Jeandle monitorenter carries no deopt frame state
-  // referencing its receiver (deopt is deferred), so a non-virtual receiver
-  // has NO virtual input and never enters the hasVirtualInputs gate below —
-  // the cascade is therefore checked here, outside the gate. A
-  // virtual-receiver monitorenter is handled by foldMonitorEnter inside the
-  // gate (elision + its own elide-path pre-cascade), so this fires only when
-  // the receiver does NOT resolve to a virtual.
+  // Placement: the cascade must also fire for a monitorenter whose receiver
+  // is not virtual. Such a call enters the hasVirtualInputs gate below only
+  // when its deopt bundle describes a virtual object, and the generic path
+  // there knows nothing about locks, so the cascade is checked here, outside
+  // the gate. A virtual-receiver monitorenter is handled by foldMonitorEnter
+  // inside the gate (elision + its own elide-path pre-cascade), so this fires
+  // only when the receiver does NOT resolve to a virtual.
   if (StrictLockOrder && MonitorDepth.Valid) {
     if (auto *CB = dyn_cast<CallBase>(I)) {
       if (jeandle::pea::isJeandleMonitorEnter(CB) && CB->arg_size() >= 1) {
@@ -5848,8 +5848,8 @@ void Analyzer::processInstruction(Instruction *I) {
         // recorded: VOs describable here stay virtual; the rest are handled
         // by the generic escape path when their effects survive. When the
         // fold survives, the rewrite no-ops at apply (the bundle died with
-        // the call). No foldable JavaOp carries a deopt bundle, so this path
-        // is latent.
+        // the call). A monitorenter is a foldable JavaOp that carries a
+        // deopt bundle: it describes the state at the enter bytecode.
         recordDeoptBundleMappings(CB);
         return;
       }

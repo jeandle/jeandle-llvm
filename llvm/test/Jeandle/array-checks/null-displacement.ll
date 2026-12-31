@@ -60,6 +60,28 @@ fail:
   ret i8 0
 }
 
+; A positive in-page load followed by a negative access through the SAME oop
+; keeps the explicit branch: instruction selection may fold the positive load
+; into its user, leaving the negative access as the faulting candidate.
+define hotspotcc i32 @mixed_same_oop(ptr addrspace(1) noundef %obj) {
+; CHECK-LABEL: @mixed_same_oop(
+; CHECK: br i1
+; CHECK-NOT: !make.implicit
+; CHECK: getelementptr {{.*}}i8, ptr addrspace(1) %obj, i64 16
+; CHECK: getelementptr {{.*}}i8, ptr addrspace(1) %obj, i64 -8
+  %ok = icmp ne ptr addrspace(1) %obj, null
+  br i1 %ok, label %read, label %fail, !make.implicit !0
+read:
+  %a1 = getelementptr i8, ptr addrspace(1) %obj, i64 16
+  %v1 = load atomic i32, ptr addrspace(1) %a1 unordered, align 4
+  %a2 = getelementptr i8, ptr addrspace(1) %obj, i64 -8
+  %v2 = load atomic i32, ptr addrspace(1) %a2 unordered, align 4
+  %sum = add i32 %v1, %v2
+  ret i32 %sum
+fail:
+  ret i32 0
+}
+
 !java-method-compilation = !{}
 !0 = !{}
 

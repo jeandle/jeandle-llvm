@@ -119,8 +119,14 @@ Pipeline::Pipeline(OptimizationLevel Level, LLVMContext &Ctx, TargetMachine *TM,
 // Prepare strip-mining candidates by exposing array-length exits and scalar
 // comparisons, then hoisting guaranteed invariant header work before rotation
 // applies its duplication budget. The second, speculative LICM cleans up the
-// rotated loop. FunctionToLoopPassAdaptor establishes LoopSimplify and LCSSA
-// form before running the loop pipeline.
+// rotated loop. An array length that is still read in the loop stays in the
+// latch when the loop is rotated, and rotation copies it into the entry guard:
+// the length pass that follows replaces the latch's copy with the guard's, and
+// IndVarSimplify then canonicalizes the IV over an invariant limit and
+// strengthens SCEV no-wrap flags (via SimplifyIndVar's
+// getStrengthenedNoWrapFlagsFromBinOp), so the strip-mining no-wrap proofs can
+// rely on SCEV flags instead of hand-derived bounds. FunctionToLoopPassAdaptor
+// establishes LoopSimplify and LCSSA form before running each loop pipeline.
 static void addPreparationForStripMining(ModulePassManager &PM) {
   PM.addPass(createModuleToFunctionPassAdaptor(EarlyCSEPass()));
   PM.addPass(createModuleToFunctionPassAdaptor(InstCombinePass()));
@@ -131,12 +137,13 @@ static void addPreparationForStripMining(ModulePassManager &PM) {
   LPM.addPass(LICMPass(PreRotateLICMOptions));
   LPM.addPass(LoopRotatePass(true, false));
   LPM.addPass(LICMPass(LICMOptions()));
-  // IndVarSimplify canonicalizes the IV and strengthens SCEV no-wrap flags (via
-  // SimplifyIndVar's getStrengthenedNoWrapFlagsFromBinOp), so the strip-mining
-  // no-wrap proofs can rely on SCEV flags instead of hand-derived bounds.
-  LPM.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
   PM.addPass(createModuleToFunctionPassAdaptor(
       createFunctionToLoopPassAdaptor(std::move(LPM), true)));
+  PM.addPass(createModuleToFunctionPassAdaptor(ArrayLengthOptimization()));
+  LoopPassManager Canonicalize;
+  Canonicalize.addPass(IndVarSimplifyPass(/*WidenIndVars=*/false));
+  PM.addPass(createModuleToFunctionPassAdaptor(
+      createFunctionToLoopPassAdaptor(std::move(Canonicalize), false)));
 }
 
 // Inclusive loop versioning clones runtime-risk inclusive loops behind a
@@ -448,13 +455,12 @@ ModulePassManager Pipeline::buildJeandlePipeline(PassBuilder &PB,
   const bool DeferEmptyLoopDeletion = (Level == OptimizationLevel::O3);
 
   // Canonical latch tests expose the counter, limit and update for both
-  // counted-loop elimination and strip mining.
+  // counted-loop elimination and strip mining. A loop limit that cannot
+  // prove its update wrap-free is cloned behind a guard, for either miner.
   addPreparationForStripMining(PM);
-  if (!StripMiningEnabled) {
-    PM.addPass(
-        createModuleToFunctionPassAdaptor(SafepointLoopLimitVersioning()));
+  PM.addPass(createModuleToFunctionPassAdaptor(SafepointLoopLimitVersioning()));
+  if (!StripMiningEnabled)
     PM.addPass(createModuleToFunctionPassAdaptor(LongCountedLoop()));
-  }
 
   // With strip mining enabled, Early handles only non-loop blocks. Loop polls
   // remain available to strip mining, then AfterStripMining performs the full

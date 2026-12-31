@@ -48,6 +48,8 @@
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
 
+#include <limits>
+
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
@@ -1124,6 +1126,12 @@ void removeProvedConditions(const VersionPlan &Plan) {
 
 constexpr unsigned UnprofiledGuardTrips = 10;
 
+// Iterations of one batch of the loop, which fits the cost model.
+static unsigned batchTripCount(Loop &L) {
+  return std::min<uint64_t>(jeandle::getBatchTripCountLimit(L),
+                            std::numeric_limits<unsigned>::max());
+}
+
 struct GuardProfile {
   const BlockFrequencyInfo *BFI = nullptr;
   uint64_t Entries = 0;
@@ -1133,6 +1141,11 @@ struct GuardProfile {
   unsigned trips(Loop *L, ScalarEvolution &SE, unsigned Fallback) const {
     if (unsigned Exact = SE.getSmallConstantTripCount(L))
       return Exact;
+    // The inner loop of a strip-mined nest runs one batch per entry. Without a
+    // profile a batch has the batch limit, as the trip count of a loop with a
+    // constant batch bound does.
+    if (Fallback && jeandle::isMarkedStripMinedInner(*L))
+      Fallback = std::max(Fallback, batchTripCount(*L));
     unsigned Trips = getLoopEstimatedTripCount(L).value_or(Fallback);
     if (Entries) {
       uint64_t Header = BFI->getBlockFreq(L->getHeader()).getFrequency();

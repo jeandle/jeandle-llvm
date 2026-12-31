@@ -645,12 +645,46 @@ void llvm::collectJavaCheckConditions(Function &F,
   }
 }
 
+namespace {
+
+// The producer marks the deoptimization of a null check that may trap, and a
+// failure that only deoptimizes stays on the null edge of every branch that
+// tests the pointer.
+bool deoptAllowsImplicitNullCheck(const BranchInst &BI) {
+  if (!BI.isConditional())
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(BI.getCondition());
+  if (!Cmp || !Cmp->isEquality() ||
+      !Cmp->getOperand(0)->getType()->isPointerTy())
+    return false;
+  if (!isa<ConstantPointerNull>(Cmp->getOperand(0)) &&
+      !isa<ConstantPointerNull>(Cmp->getOperand(1)))
+    return false;
+  unsigned NullSuccessor = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
+  auto *Deopt = BI.getSuccessor(NullSuccessor)->getTerminatingDeoptimizeCall();
+  return Deopt && Deopt->hasFnAttr(jeandle::Metadata::ImplicitNullCheck);
+}
+
+} // namespace
+
 PreservedAnalyses NullCheckElimination::run(Function &F,
                                             FunctionAnalysisManager &FAM) {
   if (!OptimizeChecks || F.isDeclaration() ||
       !F.getParent()->getNamedMetadata(
           jeandle::Metadata::JavaMethodCompilation))
     return PreservedAnalyses::all();
+  // Widening and CFG simplification copy a null test without its metadata,
+  // and O3 can keep only such a copy. Only the code generator reads the
+  // metadata, so it is derived from the permission again here, ahead of a
+  // budget that limits code growth only.
+  for (BasicBlock &BB : F) {
+    auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
+    if (!BI || BI->getMetadata(LLVMContext::MD_make_implicit) ||
+        !deoptAllowsImplicitNullCheck(*BI))
+      continue;
+    BI->setMetadata(LLVMContext::MD_make_implicit,
+                    MDNode::get(F.getContext(), {}));
+  }
   jeandle::CheckGrowthBudget Growth(F);
   if (!Growth.fits(0, 0))
     return PreservedAnalyses::all();
@@ -1089,34 +1123,41 @@ static bool isColdNullGuard(BranchInst &BI, ICmpInst *Cmp,
 }
 
 // The first memory access must be able to absorb the check. A later
-// field read can use the same non-null fact even at a larger offset.
-static bool startsWithFieldRead(BasicBlock *BB,
-                                const SmallPtrSetImpl<LoadInst *> &Reads,
-                                ArrayRef<CallBase *> Forwarded,
-                                DominatorTree &DT, unsigned &Budget) {
+// field access can use the same non-null fact even at a larger offset.
+// Both loads and stores through the field address can carry the implicit
+// null check, so the absorbing access may be either.
+static bool startsWithFieldAccess(
+    BasicBlock *BB, const SmallPtrSetImpl<Instruction *> &Accesses,
+    ArrayRef<CallBase *> Forwarded, DominatorTree &DT, unsigned &Budget) {
   while (BB && BB->getSinglePredecessor()) {
     for (Instruction &I : *BB) {
       if (!Budget)
         return false;
       --Budget;
-      auto *Load = dyn_cast<LoadInst>(&I);
-      if (Load && Reads.contains(Load)) {
-        auto *Addr = cast<GetElementPtrInst>(Load->getPointerOperand());
+      if (Accesses.contains(&I)) {
+        Value *Ptr = isa<LoadInst>(&I)
+                         ? cast<LoadInst>(&I)->getPointerOperand()
+                         : cast<StoreInst>(&I)->getPointerOperand();
+        auto *Addr = cast<GetElementPtrInst>(Ptr);
         const DataLayout &DL = Addr->getDataLayout();
         APInt Offset(DL.getIndexTypeSizeInBits(Addr->getType()), 0);
         const uint64_t PageSize = getNullCheckPageSize(*Addr->getModule());
+        Type *AccessTy =
+            isa<LoadInst>(&I)
+                ? I.getType()
+                : cast<StoreInst>(&I)->getValueOperand()->getType();
         if (!Addr->accumulateConstantOffset(DL, Offset) ||
             Offset.isNegative() || Offset.uge(PageSize) ||
-            DL.getTypeStoreSize(Load->getType()).getFixedValue() >
+            DL.getTypeStoreSize(AccessTy).getFixedValue() >
                 PageSize - Offset.getZExtValue())
           return false;
-        // An opaque call after a successful read cannot benefit from a
+        // An opaque call after a successful access cannot benefit from a
         // separate speculative guard on the same argument.
         if (!all_of(Forwarded,
-                    [&](CallBase *CB) { return DT.dominates(Load, CB); }))
+                    [&](CallBase *CB) { return DT.dominates(&I, CB); }))
           return false;
-        return all_of(Reads, [&](LoadInst *Other) {
-          return Other == Load || DT.dominates(Load, Other);
+        return all_of(Accesses, [&](Instruction *Other) {
+          return Other == &I || DT.dominates(&I, Other);
         });
       }
       if (isa<CallBase>(I) || I.mayReadOrWriteMemory() ||
@@ -1128,14 +1169,14 @@ static bool startsWithFieldRead(BasicBlock *BB,
   return false;
 }
 
-// Speculating on a cold field read can replace an implicit check
-// with a separate explicit branch. Keep the original check and its state
-// when no other program use can benefit from the non-null fact.
+// Speculating on a cold field access (load or store) can replace an implicit
+// check with a separate explicit branch. Keep the original check and its
+// state when no other program use can benefit from the non-null fact.
 static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
                                   unsigned &Budget) {
   Value *Arg = Marker.getArgOperand(0);
   ICmpInst *Cmp = nullptr;
-  SmallPtrSet<LoadInst *, 4> Reads;
+  SmallPtrSet<Instruction *, 4> Accesses;
   SmallVector<CallInst *, 4> LaterProfiles;
   SmallVector<CallBase *, 4> Forwarded;
   for (Use &U : Arg->uses()) {
@@ -1168,16 +1209,30 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
       if (!Budget)
         return false;
       --Budget;
-      auto *Load = dyn_cast<LoadInst>(User);
-      if (!Load || !Load->isUnordered())
+      if (auto *Load = dyn_cast<LoadInst>(User)) {
+        if (!Load->isUnordered())
+          return false;
+        Type *Ty = Load->getType();
+        if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() &&
+            !Ty->isPointerTy())
+          return false;
+        Accesses.insert(Load);
+      } else if (auto *Store = dyn_cast<StoreInst>(User)) {
+        // Only a store through the field address absorbs the check; storing
+        // the oop itself elsewhere escapes it.
+        if (Store->getPointerOperand() != Addr || !Store->isUnordered())
+          return false;
+        Type *Ty = Store->getValueOperand()->getType();
+        if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() &&
+            !Ty->isPointerTy())
+          return false;
+        Accesses.insert(Store);
+      } else {
         return false;
-      Type *Ty = Load->getType();
-      if (!Ty->isIntegerTy() && !Ty->isFloatingPointTy() && !Ty->isPointerTy())
-        return false;
-      Reads.insert(Load);
+      }
     }
   }
-  if (!Cmp || Reads.empty() || !Cmp->isEquality() ||
+  if (!Cmp || Accesses.empty() || !Cmp->isEquality() ||
       !isa<ConstantPointerNull>(Cmp->getOperand(1)) ||
       !DT.dominates(&Marker, Cmp))
     return false;
@@ -1225,7 +1280,7 @@ static bool hasOnlyColdFieldReads(CallInst &Marker, DominatorTree &DT,
     if (U.getUser() != Guard && U.getUser() != Request && !isDeoptStateUse(U))
       return false;
   }
-  return startsWithFieldRead(Pass, Reads, Forwarded, DT, Budget);
+  return startsWithFieldAccess(Pass, Accesses, Forwarded, DT, Budget);
 }
 
 // A profile guard may only specialize checks exposed by the caller or an
@@ -1837,9 +1892,14 @@ PreservedAnalyses CheckOptimization::run(Function &F,
         PM.addPass(ArrayLengthOptimization());
       }
     }
-    if (WithinBudget && (HasAnchors || Guards))
+    if (WithinBudget && (HasAnchors || Guards)) {
       PM.addPass(createFunctionToLoopPassAdaptor(RotateCheckedLoop()));
-    else {
+      // Rotation copies a length that is still read in the loop into the
+      // entry guard. Reuse it there, so that range check elimination sees
+      // the loop limit it needs.
+      if (HasArrayLength)
+        PM.addPass(ArrayLengthOptimization());
+    } else {
       PM.addPass(LoopSimplifyPass());
       PM.addPass(LCSSAPass());
     }
@@ -1882,13 +1942,10 @@ PreservedAnalyses CheckOptimization::run(Function &F,
     if (!isa<ConstantPointerNull>(Cmp->getOperand(0)) &&
         !isa<ConstantPointerNull>(Cmp->getOperand(1)))
       continue;
-    unsigned NullSucc = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
     // Rebuilding a null branch must not grant a permission withheld by the
     // producer. The deopt carries positive permission across guard widening;
     // hot handlers and failures without feedback retain explicit branches.
-    auto *Deopt = BI->getSuccessor(NullSucc)->getTerminatingDeoptimizeCall();
-    if (WasImplicit ||
-        (Deopt && Deopt->hasFnAttr(jeandle::Metadata::ImplicitNullCheck)))
+    if (WasImplicit || deoptAllowsImplicitNullCheck(*BI))
       BI->setMetadata(LLVMContext::MD_make_implicit,
                       MDNode::get(F.getContext(), {}));
   }

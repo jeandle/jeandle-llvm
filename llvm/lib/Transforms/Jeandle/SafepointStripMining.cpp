@@ -1178,9 +1178,9 @@ void versionLoopWithLimitGuard(Loop *FastLoop, const StripMineShape &Shape,
                     << " (cloned slow path behind no-wrap guard)\n");
 }
 
-// Test the original latch limit before dropping an int backedge poll or
-// batching a long induction. The clone keeps the wrapping Java induction
-// and every original deopt state.
+// Test the latch limit before dropping an int backedge poll, batching a
+// long induction, or batching an int loop of a wider step. The clone keeps
+// the wrapping Java induction and every original deopt state.
 struct LoopLimitPlan {
   Loop *L;
   StripMineShape Shape;
@@ -1214,6 +1214,21 @@ std::optional<LoopLimitPlan> planLoopLimit(Loop &L,
   if (!Shape || (!GuardNE && !Shape->Inclusive && IV->Step.abs().isOne()))
     return std::nullopt;
   auto *Update = cast<BinaryOperator>(Shape->ResumeIV);
+  // With periodic polling the miner's inclusive versioning owns inclusive
+  // loops, and the induction miner needs no guard for a unit step or a loop
+  // tested with "!=": it turns a unit-step "!=" test into a signed test, for
+  // either counter width. A wider "!=" step and a runtime stride stay with
+  // the budget miner, which needs no guard. A long counter is not versioned
+  // either: the induction miner proves the last update of a loop in range
+  // when its limit fits the int range, and leaves one with a limit of unknown
+  // range to the budget miner. Only an int loop of a wider constant step is
+  // versioned.
+  bool ConstantStep = isa<ConstantInt>(
+      Update->getOperand(IV->Phi == Update->getOperand(0) ? 1 : 0));
+  if (jeandle::getLoopStripMiningIter() != 0 &&
+      (Width != 32 || GuardNE || Shape->Inclusive || IV->Step.abs().isOne() ||
+       !ConstantStep))
+    return std::nullopt;
   Value *Limit = Cmp->getOperand(Shape->LimitOperandIdx);
   if (Update->hasNoSignedWrap() || !L.isLoopInvariant(Limit) ||
       (Width == 32 && collectBackEdgePolls(&L, A.LI, A.DT).empty()) ||
@@ -1914,9 +1929,14 @@ void applyStripMinePlan(StripMinePlan &Plan) {
 PreservedAnalyses
 SafepointLoopLimitVersioning::run(Function &F, FunctionAnalysisManager &AM) {
   if (!jeandle::isSafepointEliminationEnabled() ||
-      jeandle::getLoopStripMiningIter() != 0 ||
       !jeandle::isRootJavaMethodFunction(F))
     return PreservedAnalyses::all();
+  // Interval 1 is degenerate: the miner refuses a batch below 2 iterations,
+  // so versioning would only clone a slow path that is never strip-mined.
+  if (jeandle::getLoopStripMiningIter() == 1)
+    return PreservedAnalyses::all();
+  LLVM_DEBUG(dbgs() << "loop-limit-versioning running on " << F.getName()
+                    << "\n");
 
   jeandle::SafepointWorkBudget Work;
   if (!Work.spend(F.getInstructionCount()))

@@ -1,5 +1,6 @@
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-loop-clone-instructions=28 -verify-each -S %s | FileCheck %s --check-prefix=LIMIT
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-loop-clone-instructions=30 -verify-each -S %s | FileCheck %s --check-prefix=FIT
+; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -jeandle-safepoint-max-loop-clone-instructions=143 -verify-each -S %s | FileCheck %s --check-prefix=BAND
 ; RUN: opt -passes='loop-simplify,lcssa,safepoint-budget-strip-mining' -jeandle-loop-strip-mining-iter=4 -verify-each -S %s | FileCheck %s
 
 declare hotspotcc void @jeandle.safepoint_poll()
@@ -57,6 +58,40 @@ head:
   br i1 %again, label %head, label %exit
 exit:
   ret void
+}
+
+; The poll's deopt state is the largest term. This loop costs 144 units: 6 for
+; the skeleton, 9 for the header, 126 for the poll and its 125 operands, and
+; 3 for the loop-carried reference (its header PHI and its exit PHI input).
+; BAND-LABEL: define ptr @carried(
+; BAND-NOT: batch.outer
+; BAND: call hotspotcc void @jeandle.safepoint_poll()
+; BAND: ret ptr
+; CHECK-LABEL: define ptr @carried(
+; CHECK: batch.outer:
+; CHECK: ret ptr
+define ptr @carried(ptr %flag, ptr %object, i32 %v) "java-method" {
+entry:
+  br label %head
+head:
+  %current = phi ptr [ %object, %entry ], [ %next, %head ]
+  call hotspotcc void @jeandle.safepoint_poll() [ "deopt"(i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v, i32 %v,
+      i32 %v, i32 %v, i32 %v, i32 %v, i32 %v) ]
+  %next = load volatile ptr, ptr %flag
+  %again = icmp ne ptr %next, %object
+  br i1 %again, label %head, label %exit
+exit:
+  %result = phi ptr [ %next, %head ]
+  ret ptr %result
 }
 
 !java-method-compilation = !{}

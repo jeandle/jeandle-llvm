@@ -61,7 +61,8 @@ bool addressesOopReference(const Value *Pointer, const Value *Ref,
                            const DataLayout &DL);
 
 /// Withdraw implicit-check permission for negative displacements visible
-/// after Java operation lowering.
+/// after Java operation lowering, also through the decode of a narrow
+/// reference.
 void restrictImplicitNullChecks(Module &M);
 
 /// Return true if widening a check could require encoding a conditional

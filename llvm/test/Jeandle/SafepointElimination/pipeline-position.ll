@@ -17,15 +17,19 @@
 
 ; The four-mode shape with Early repositioned to run AFTER the strip-mining
 ; canonicalization (SimplifyCFG, LoopSimplify/LCSSA, rotate/LICM), so it sees
-; the most canonical loop form and no separate Cleanup pass is needed.
-; InclusiveLoopVersioning and StripMining run after Early. With strip mining
-; off, loop-limit versioning and long counted-loop formation precede Early (so SCEV
-; can bound int counted loops). At O3, LCSSA and atomic empty-loop deletion run
-; after InsertGCBarriers.
+; the most canonical loop form and no separate Cleanup pass is needed. The
+; length of an array read from a field is moved out of the loop again after
+; rotation and before IndVarSimplify, so the miners see one invariant limit.
+; InclusiveLoopVersioning and StripMining run after Early. Loop-limit
+; versioning precedes Early, and with strip mining off so does long
+; counted-loop formation (so SCEV can bound int counted loops). At O3, LCSSA
+; and atomic empty-loop deletion run after InsertGCBarriers.
 
 ; CHECK-NOT:  function(loop-simplify)
 ; CHECK-NOT:  function(lcssa)
-; CHECK:      loop-mssa(licm<no-allowspeculation>,loop-rotate<header-duplication;no-prepare-for-lto>,licm<allowspeculation>,indvars)
+; CHECK:      loop-mssa(licm<no-allowspeculation>,loop-rotate<header-duplication;no-prepare-for-lto>,licm<allowspeculation>))
+; CHECK-SAME: function(jeandle-array-length-optimization),function(loop(indvars))
+; CHECK-SAME: safepoint-loop-limit-versioning
 ; CHECK-SAME: safepoint-poll-elimination<early;defer-empty-loop-deletion>
 ; CHECK-SAME: safepoint-strip-mining<inclusive-loop-versioning;defer-empty-loop-deletion>
 ; CHECK-SAME: safepoint-strip-mining<strip-mining;defer-empty-loop-deletion>
@@ -37,6 +41,7 @@
 ; CHECK-SAME: function(jeandle-check-optimization)
 ; CHECK-SAME: java-operation-lower<phase=1>
 ; CHECK-SAME: expand-narrow-oop-cast
+; CHECK-SAME: function(jeandle-check-readiness)
 ; CHECK-SAME: function(lower-atomic-oops),verify-jeandle-oop-casts,rewrite-statepoints-for-gc
 ; CHECK-SAME: jeandle-narrow-oop-marker
 ; CHECK-SAME: java-operation-lower<phase=9>
@@ -44,7 +49,9 @@
 ; CHECK-SAME: tls-pointer-rewrite
 ; NO-INCLUSIVE-NOT:  function(loop-simplify)
 ; NO-INCLUSIVE-NOT:  function(lcssa)
-; NO-INCLUSIVE:      loop-mssa(licm<no-allowspeculation>,loop-rotate<header-duplication;no-prepare-for-lto>,licm<allowspeculation>,indvars)
+; NO-INCLUSIVE:      loop-mssa(licm<no-allowspeculation>,loop-rotate<header-duplication;no-prepare-for-lto>,licm<allowspeculation>))
+; NO-INCLUSIVE-SAME: function(jeandle-array-length-optimization),function(loop(indvars))
+; NO-INCLUSIVE-SAME: safepoint-loop-limit-versioning
 ; NO-INCLUSIVE-SAME: safepoint-poll-elimination<early;defer-empty-loop-deletion>
 ; NO-INCLUSIVE-NOT:  safepoint-strip-mining<inclusive-loop-versioning>
 ; NO-INCLUSIVE-SAME: safepoint-strip-mining<strip-mining;defer-empty-loop-deletion>

@@ -15,6 +15,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Jeandle/JeandleUtils.h"
 #include <cstdint>
 #include <optional>
 
@@ -36,7 +37,6 @@ class DominatorTree;
 
 namespace jeandle {
 
-bool isSafepointPoll(const Instruction &I);
 bool isSafepoint(const Instruction &I);
 bool isGuaranteedSafepointCall(const Instruction &I);
 

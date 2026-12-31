@@ -200,4 +200,113 @@ declare i64 @llvm.smax.i64(i64, i64)
 declare i8 @llvm.smin.i8(i8, i8)
 declare i8 @llvm.smax.i8(i8, i8)
 
+; A loop counter that starts at zero and is stepped by a no-signed-wrap
+; increment is nonnegative on every iteration.
+define i32 @count_up(i32 noundef %end, i32 noundef range(i32 1, -2147483648) %length) {
+; CHECK-LABEL: define i32 @count_up(
+; CHECK-NOT: icmp ult
+; CHECK: call void @effect
+entry:
+  %enter = icmp sgt i32 %end, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  %last = add i32 %length, -1
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %preheader ], [ %next, %body ]
+  %index = call i32 @llvm.smin.i32(i32 %i, i32 %last)
+  %ok = icmp ult i32 %index, %length
+  br i1 %ok, label %body, label %fail
+body:
+  call void @effect(i32 %index)
+  %next = add nsw i32 %i, 1
+  %more = icmp slt i32 %next, %end
+  br i1 %more, label %loop, label %exit
+fail:
+  ret i32 -1
+exit:
+  ret i32 0
+}
+
+; The counter may wrap to a negative value; the check is then needed.
+define i32 @count_up_wrapping(i32 noundef %end, i32 noundef range(i32 1, -2147483648) %length) {
+; CHECK-LABEL: define i32 @count_up_wrapping(
+; UPSTREAM-LABEL: define i32 @count_up_wrapping(
+; CHECK: icmp ult
+; UPSTREAM: icmp ult
+entry:
+  %enter = icmp sgt i32 %end, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  %last = add i32 %length, -1
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %preheader ], [ %next, %body ]
+  %index = call i32 @llvm.smin.i32(i32 %i, i32 %last)
+  %ok = icmp ult i32 %index, %length
+  br i1 %ok, label %body, label %fail
+body:
+  call void @effect(i32 %index)
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %end
+  br i1 %more, label %loop, label %exit
+fail:
+  ret i32 -1
+exit:
+  ret i32 0
+}
+
+; A loop counter that starts at zero and is decremented reaches negative values;
+; the check is then needed.
+define i32 @count_down_from_zero(i32 noundef %end, i32 noundef range(i32 1, -2147483648) %length) {
+; CHECK-LABEL: define i32 @count_down_from_zero(
+; CHECK: icmp ult
+entry:
+  %enter = icmp slt i32 %end, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  %last = add i32 %length, -1
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %preheader ], [ %next, %body ]
+  %index = call i32 @llvm.smin.i32(i32 %i, i32 %last)
+  %ok = icmp ult i32 %index, %length
+  br i1 %ok, label %body, label %fail
+body:
+  call void @effect(i32 %index)
+  %next = add nsw i32 %i, -1
+  %more = icmp sgt i32 %next, %end
+  br i1 %more, label %loop, label %exit
+fail:
+  ret i32 -1
+exit:
+  ret i32 0
+}
+
+; The first value is negative.
+define i32 @count_up_negative_start(i32 noundef %end, i32 noundef range(i32 1, -2147483648) %length) {
+; CHECK-LABEL: define i32 @count_up_negative_start(
+; CHECK: icmp ult
+entry:
+  %enter = icmp sgt i32 %end, 0
+  br i1 %enter, label %preheader, label %exit
+preheader:
+  %last = add i32 %length, -1
+  br label %loop
+loop:
+  %i = phi i32 [ -1, %preheader ], [ %next, %body ]
+  %index = call i32 @llvm.smin.i32(i32 %i, i32 %last)
+  %ok = icmp ult i32 %index, %length
+  br i1 %ok, label %body, label %fail
+body:
+  call void @effect(i32 %index)
+  %next = add nsw i32 %i, 1
+  %more = icmp slt i32 %next, %end
+  br i1 %more, label %loop, label %exit
+fail:
+  ret i32 -1
+exit:
+  ret i32 0
+}
+
 !java-method-compilation = !{}
